@@ -1,0 +1,12 @@
+/target
+**/node_modules
+**/dist
+*.log
+.jx-browser
+benchmarks/results/
+tests/fixtures/downloads/
+.DS_Store
+**/.venv/
+**/__pycache__/
+**/*.egg-info/
+**/package-lock.json

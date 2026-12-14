@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/jx-core",
+    "crates/jx-platform",
+    "crates/jx-process",
+    "crates/jx-cdp",
+    "crates/jx-dom",
+    "crates/jx-network",
+    "crates/jx-resource",
+    "crates/jx-permission",
+    "crates/jx-session",
+    "apps/cli",
+    "tests/integration",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+jx-core = { path = "crates/jx-core" }
+jx-platform = { path = "crates/jx-platform" }
+jx-process = { path = "crates/jx-process" }
+jx-cdp = { path = "crates/jx-cdp" }
+jx-dom = { path = "crates/jx-dom" }
+jx-network = { path = "crates/jx-network" }
+jx-resource = { path = "crates/jx-resource" }
+jx-permission = { path = "crates/jx-permission" }
+jx-session = { path = "crates/jx-session" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

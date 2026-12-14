@@ -1,0 +1,458 @@
+/**
+ * @jx-browser/sdk: TypeScript client for the JX Browser MCP server.
+ *
+ * The SDK spawns `jx-browser mcp start` (or connects to a command you
+ * provide), speaks MCP over stdio, and exposes the browser operations as
+ * typed async methods. It never re-implements browser logic: everything is
+ * executed by the Rust engine.
+ *
+ * Usage:
+ * ```ts
+ * import { JXBrowser } from "@jx-browser/sdk";
+ *
+ * const browser = await JXBrowser.launch({ mode: "lightweight", owner: "my-agent" });
+ * const session = await browser.newSession();
+ * await session.navigate("https://example.com");
+ * console.log(await session.text());
+ * await browser.close();
+ * ```
+ */
+
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import type {
+  BrowserMode,
+  ContentBlock,
+  ElementInfo,
+  InteractiveQuery,
+  Locator,
+  LocatorOutcome,
+  NetworkEvent,
+  Permission,
+  ScreenshotOptions,
+  SessionInfo,
+  TabInfo,
+} from "@jx-browser/shared-types";
+
+export type * from "@jx-browser/shared-types";
+
+/** Error returned by the engine or the protocol layer. */
+export class JXError extends Error {
+  /** Machine-readable category when the engine reported one. */
+  readonly kind: string | undefined;
+
+  constructor(message: string, kind?: string) {
+    super(message);
+    this.name = "JXError";
+    this.kind = kind;
+  }
+}
+
+/** A screenshot returned as raw bytes plus mime type. */
+export interface Screenshot {
+  data: Buffer;
+  mimeType: string;
+}
+
+interface RpcRequest {
+  jsonrpc: "2.0";
+  id?: number;
+  method: string;
+  params?: unknown;
+}
+
+interface RpcResponse {
+  jsonrpc: "2.0";
+  id?: number | null;
+  result?: unknown;
+  error?: { code: number; message: string };
+}
+
+interface ToolCallResult {
+  content: ContentBlock[];
+  isError?: boolean;
+}
+
+const PROTOCOL_VERSION = "2025-06-18";
+
+export interface LaunchOptions {
+  /** Execution profile. Defaults to the CLI default (lightweight). */
+  mode?: BrowserMode;
+  /** Agent that owns the session. */
+  owner?: string;
+  /** Permission level granted to the owner. */
+  permission?: Permission;
+  /** Override the command that starts the MCP server. */
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+}
+
+/**
+ * Low-level MCP stdio client: newline-delimited JSON-RPC 2.0.
+ */
+export class McpClient {
+  private child: ChildProcessWithoutNullStreams;
+  private nextId = 1;
+  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  private buffer = "";
+  private closed = false;
+
+  constructor(command: string, args: string[], env?: Record<string, string>) {
+    this.child = spawn(command, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, ...(env ?? {}) },
+    });
+    this.child.stdout.setEncoding("utf8");
+    this.child.stdout.on("data", (chunk: string) => this.onData(chunk));
+    this.child.stderr.setEncoding("utf8");
+    this.child.stderr.on("data", () => {
+      /* diagnostics only; not surfaced to avoid log noise */
+    });
+    this.child.on("exit", (code) => {
+      this.closed = true;
+      const err = new JXError(`MCP server exited with code ${code ?? "null"}`);
+      for (const p of this.pending.values()) p.reject(err);
+      this.pending.clear();
+    });
+  }
+
+  private onData(chunk: string): void {
+    this.buffer += chunk;
+    let idx: number;
+    while ((idx = this.buffer.indexOf("\n")) >= 0) {
+      const line = this.buffer.slice(0, idx).trim();
+      this.buffer = this.buffer.slice(idx + 1);
+      if (!line) continue;
+      let msg: RpcResponse;
+      try {
+        msg = JSON.parse(line) as RpcResponse;
+      } catch {
+        continue;
+      }
+      if (typeof msg.id === "number") {
+        const p = this.pending.get(msg.id);
+        if (!p) continue;
+        this.pending.delete(msg.id);
+        if (msg.error) p.reject(new JXError(msg.error.message));
+        else p.resolve(msg.result);
+      }
+      // Server-initiated notifications (no id) are ignored by this client.
+    }
+  }
+
+  /** Send a request and await its result. */
+  request<T = unknown>(method: string, params?: unknown): Promise<T> {
+    if (this.closed) return Promise.reject(new JXError("MCP server is closed"));
+    const id = this.nextId++;
+    const req: RpcRequest = { jsonrpc: "2.0", id, method, params };
+    return new Promise<T>((resolve, reject) => {
+      this.pending.set(id, { resolve: (v) => resolve(v as T), reject });
+      this.child.stdin.write(JSON.stringify(req) + "\n");
+    });
+  }
+
+  /** Send a notification (no id, no reply). */
+  notify(method: string, params?: unknown): void {
+    const req: RpcRequest = { jsonrpc: "2.0", method, params };
+    this.child.stdin.write(JSON.stringify(req) + "\n");
+  }
+
+  /** Initialize the session per MCP. */
+  async initialize(): Promise<void> {
+    await this.request("initialize", {
+      protocolVersion: PROTOCOL_VERSION,
+      capabilities: {},
+      clientInfo: { name: "@jx-browser/sdk", version: "0.1.0" },
+    });
+    this.notify("notifications/initialized");
+  }
+
+  /** List the server's tools. */
+  async listTools(): Promise<{ name: string; description?: string; inputSchema: unknown }[]> {
+    const result = await this.request<{ tools: { name: string; description?: string; inputSchema: unknown }[] }>("tools/list");
+    return result.tools;
+  }
+
+  /** Call a tool; throws JXError on tool-level failure. */
+  async callTool(name: string, args: Record<string, unknown> = {}): Promise<ContentBlock[]> {
+    const result = await this.request<ToolCallResult>("tools/call", { name, arguments: args });
+    if (result.isError) {
+      const message = result.content
+        .map((c) => (c.type === "text" ? c.text : `[${c.mimeType} image]`))
+        .join("\n");
+      throw new JXError(message, parseKind(message));
+    }
+    return result.content;
+  }
+
+  /** Close stdin and wait for exit. */
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.child.stdin.end();
+    await new Promise<void>((resolve) => {
+      if (this.closed) return resolve();
+      this.child.once("exit", () => resolve());
+      setTimeout(() => {
+        if (!this.closed) this.child.kill("SIGKILL");
+        resolve();
+      }, 5000);
+    });
+  }
+}
+
+function parseKind(message: string): string | undefined {
+  const m = /^\[([a-z_]+)\]/.exec(message);
+  return m?.[1];
+}
+
+function jsonOf<T>(blocks: ContentBlock[]): T {
+  const text = blocks.find((b) => b.type === "text");
+  if (!text || text.type !== "text") throw new JXError("expected a text content block");
+  try {
+    return JSON.parse(text.text) as T;
+  } catch {
+    throw new JXError(`expected JSON, got: ${text.text.slice(0, 200)}`);
+  }
+}
+
+function textOf(blocks: ContentBlock[]): string {
+  const text = blocks.find((b) => b.type === "text");
+  return text && text.type === "text" ? text.text : "";
+}
+
+function imageOf(blocks: ContentBlock[]): Screenshot {
+  const img = blocks.find((b) => b.type === "image");
+  if (!img || img.type !== "image") throw new JXError("expected an image content block");
+  return { data: Buffer.from(img.data, "base64"), mimeType: img.mimeType };
+}
+
+/** A browser manager: owns the MCP connection and created sessions. */
+export class JXBrowser {
+  private client: McpClient;
+  private sessions = new Set<Session>();
+  private launchArgs: Record<string, unknown>;
+  private closed = false;
+
+  private constructor(client: McpClient, launchArgs: Record<string, unknown>) {
+    this.client = client;
+    this.launchArgs = launchArgs;
+  }
+
+  /**
+   * Start the MCP server and open a first session.
+   * `command` defaults to `jx-browser` with `mcp start`.
+   */
+  static async launch(options: LaunchOptions = {}): Promise<JXBrowser> {
+    const client = new McpClient(options.command ?? "jx-browser", options.args ?? ["mcp", "start"], options.env);
+    await client.initialize();
+    const browser = new JXBrowser(client, {
+      ...(options.mode ? { mode: options.mode } : {}),
+      ...(options.owner ? { owner: options.owner } : {}),
+      ...(options.permission ? { permission: options.permission } : {}),
+    });
+    await browser.newSession();
+    return browser;
+  }
+
+  /** Open a new isolated session. */
+  async newSession(overrides: Partial<LaunchOptions> = {}): Promise<Session> {
+    if (this.closed) throw new JXError("browser is closed");
+    const args = {
+      ...this.launchArgs,
+      ...(overrides.mode ? { mode: overrides.mode } : {}),
+      ...(overrides.owner ? { owner: overrides.owner } : {}),
+      ...(overrides.permission ? { permission: overrides.permission } : {}),
+    };
+    const result = jsonOf<{ session_id: string; mode: BrowserMode }>(
+      await this.client.callTool("browser_launch", args),
+    );
+    const session = new Session(this, this.client, result.session_id);
+    this.sessions.add(session);
+    return session;
+  }
+
+  /** List all sessions known to the server. */
+  async listSessions(): Promise<SessionInfo[]> {
+    return jsonOf<SessionInfo[]>(await this.client.callTool("browser_get_status"));
+  }
+
+  /** Access an existing session by id (e.g. one created earlier). */
+  async attach(sessionId: string): Promise<Session> {
+    const list = await this.listSessions();
+    if (!list.some((s) => s.id === sessionId)) throw new JXError(`no session ${sessionId}`);
+    const session = new Session(this, this.client, sessionId);
+    this.sessions.add(session);
+    return session;
+  }
+
+  /** The raw MCP client, for tools not wrapped by the SDK. */
+  get mcp(): McpClient {
+    return this.client;
+  }
+
+  /** Close every session and stop the server. */
+  async close(): Promise<void> {
+    if (this.closed) return;
+    for (const session of [...this.sessions]) {
+      try {
+        await session.close();
+      } catch {
+        // best effort during shutdown
+      }
+    }
+    this.closed = true;
+    await this.client.close();
+  }
+}
+
+/** One isolated browser session. */
+export class Session {
+  readonly id: string;
+  private browser: JXBrowser;
+  private client: McpClient;
+  private closed = false;
+
+  /** @internal use JXBrowser.newSession */
+  constructor(browser: JXBrowser, client: McpClient, id: string) {
+    this.browser = browser;
+    this.client = client;
+    this.id = id;
+  }
+
+  private call(name: string, args: object = {}): Promise<ContentBlock[]> {
+    if (this.closed) return Promise.reject(new JXError(`session ${this.id} is closed`));
+    return this.client.callTool(name, { session_id: this.id, ...args });
+  }
+
+  // ----- Navigation -----
+
+  /** Navigate the active tab and wait for load. Returns the final url/title. */
+  async goto(url: string): Promise<{ url: string; title: string }> {
+    return jsonOf(await this.call("browser_navigate", { url }));
+  }
+
+  /** Alias of {@link goto}. */
+  navigate(url: string): Promise<{ url: string; title: string }> {
+    return this.goto(url);
+  }
+
+  async back(): Promise<{ url: string }> {
+    return jsonOf(await this.call("browser_back"));
+  }
+
+  async forward(): Promise<{ url: string }> {
+    return jsonOf(await this.call("browser_forward"));
+  }
+
+  // ----- Tabs -----
+
+  /** Open a new tab; returns its id. */
+  async newPage(): Promise<string> {
+    const r = jsonOf<{ tab_id: string }>(await this.call("browser_new_tab"));
+    return r.tab_id;
+  }
+
+  async closePage(tabId: string): Promise<void> {
+    await this.call("browser_close_tab", { tab_id: tabId });
+  }
+
+  async listTabs(): Promise<TabInfo[]> {
+    return jsonOf(await this.call("browser_list_tabs"));
+  }
+
+  // ----- Interaction -----
+
+  async click(locator: Locator): Promise<LocatorOutcome> {
+    const r = jsonOf<{ clicked: ElementInfo; strategy: string }>(
+      await this.call("browser_click", { locator }),
+    );
+    return { element: r.clicked, strategy: r.strategy };
+  }
+
+  async fill(locator: Locator, text: string): Promise<LocatorOutcome> {
+    const r = jsonOf<{ element: ElementInfo }>(await this.call("browser_fill", { locator, text }));
+    return { element: r.element, strategy: "fill" };
+  }
+
+  async type(locator: Locator, text: string): Promise<LocatorOutcome> {
+    const r = jsonOf<{ element: ElementInfo }>(await this.call("browser_type", { locator, text }));
+    return { element: r.element, strategy: "type" };
+  }
+
+  async hover(locator: Locator): Promise<LocatorOutcome> {
+    const r = jsonOf<{ element: ElementInfo }>(await this.call("browser_hover", { locator }));
+    return { element: r.element, strategy: "hover" };
+  }
+
+  async press(key: string): Promise<void> {
+    await this.call("browser_press_key", { key });
+  }
+
+  async scroll(options: { selector?: string; dx?: number; dy?: number } = {}): Promise<void> {
+    await this.call("browser_scroll", options);
+  }
+
+  // ----- Inspection -----
+
+  /** Serialized HTML of the page or a selector. */
+  async content(selector?: string): Promise<string> {
+    return textOf(await this.call("browser_get_dom", selector ? { selector } : {}));
+  }
+
+  /** Visible text of the page or a selector. */
+  async text(selector?: string): Promise<string> {
+    return textOf(await this.call("browser_extract_text", selector ? { selector } : {}));
+  }
+
+  /** Simplified accessibility tree. */
+  async accessibilityTree(): Promise<unknown> {
+    return jsonOf(await this.call("browser_get_accessibility_tree"));
+  }
+
+  async interactiveElements(query: InteractiveQuery = {}): Promise<ElementInfo[]> {
+    return jsonOf(await this.call("browser_get_interactive_elements", query));
+  }
+
+  async links(): Promise<{ text: string; href: string }[]> {
+    return jsonOf(await this.call("browser_extract_links"));
+  }
+
+  async tables(): Promise<string[][][]> {
+    return jsonOf(await this.call("browser_extract_tables"));
+  }
+
+  // ----- Visual -----
+
+  /** Capture a screenshot as raw bytes. */
+  async screenshot(options: ScreenshotOptions = {}): Promise<Screenshot> {
+    return imageOf(await this.call("browser_screenshot", options));
+  }
+
+  /** Alias for full-page capture. */
+  async fullPageScreenshot(options: Omit<ScreenshotOptions, "full_page"> = {}): Promise<Screenshot> {
+    return this.screenshot({ ...options, full_page: true });
+  }
+
+  // ----- Network -----
+
+  async networkLogs(options: { clear?: boolean } = {}): Promise<NetworkEvent[]> {
+    return jsonOf(await this.call("browser_get_network_logs", options));
+  }
+
+  async consoleLogs(): Promise<unknown[]> {
+    return jsonOf(await this.call("browser_get_console_logs"));
+  }
+
+  // ----- Status -----
+
+  async status(): Promise<SessionInfo> {
+    return jsonOf(await this.call("browser_get_status"));
+  }
+
+  /** Close this session's browser. */
+  async close(): Promise<void> {
+    if (this.closed) return;
+    await this.call("browser_close");
+    this.closed = true;
+  }
+}

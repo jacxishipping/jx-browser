@@ -1,0 +1,197 @@
+//! CDP connection: request/response correlation and an event queue.
+//!
+//! `CdpConnection` owns one WebSocket to one CDP target. `call` sends a
+//! command and blocks until the matching response id arrives, buffering any
+//! events that arrive in between. `next_event` returns buffered events first,
+//! then reads from the socket.
+//!
+//! Not `Send`-shared: use one connection per thread (the process manager runs
+//! one browser thread per session).
+
+use crate::ws::WebSocket;
+use jx_core::{ErrorKind, JxError, JxResult};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+/// One CDP event.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CdpEvent {
+    pub method: String,
+    pub params: Value,
+    /// Session id for flat-mode targets.
+    pub session_id: Option<String>,
+}
+
+/// Description of a CDP target from `/json/list`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CdpTarget {
+    pub id: String,
+    pub target_type: String,
+    pub url: String,
+    pub title: String,
+    pub web_socket_debugger_url: Option<String>,
+}
+
+/// A live CDP connection.
+pub struct CdpConnection {
+    ws: WebSocket,
+    next_id: u64,
+    events: VecDeque<CdpEvent>,
+}
+
+impl std::fmt::Debug for CdpConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CdpConnection")
+            .field("next_id", &self.next_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CdpConnection {
+    /// Connect to a target's `webSocketDebuggerUrl` (`ws://host:port/path`).
+    pub fn connect(addr: SocketAddr, path: &str, timeout: Duration) -> JxResult<Self> {
+        let ws = WebSocket::connect(addr, path, timeout)?;
+        Ok(Self {
+            ws,
+            next_id: 1,
+            events: VecDeque::new(),
+        })
+    }
+
+    /// Connect directly to a page target's browser-level socket.
+    pub fn connect_to_target(
+        target: &CdpTarget,
+        addr: SocketAddr,
+        timeout: Duration,
+    ) -> JxResult<Self> {
+        let ws_url = target.web_socket_debugger_url.as_deref().ok_or_else(|| {
+            JxError::protocol(format!("target {} has no webSocketDebuggerUrl", target.id))
+        })?;
+        let path = ws_url
+            .strip_prefix("ws://")
+            .and_then(|rest| rest.find('/').map(|i| &rest[i..]))
+            .ok_or_else(|| JxError::protocol(format!("unsupported DevTools URL: {ws_url}")))?;
+        Self::connect(addr, path, timeout)
+    }
+
+    /// Send a CDP command and wait for its response.
+    pub fn call(&mut self, method: &str, params: Value) -> JxResult<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let msg = json!({ "id": id, "method": method, "params": params });
+        self.ws.send_text(&msg.to_string())?;
+        loop {
+            let text = self.ws.read_text()?.ok_or_else(|| {
+                JxError::new(
+                    ErrorKind::BrowserUnavailable,
+                    format!("CDP socket closed during {method}"),
+                )
+            })?;
+            let value: Value = serde_json::from_str(&text)?;
+            if let Some(msg_id) = value.get("id").and_then(Value::as_u64) {
+                if msg_id != id {
+                    // Response to a command we did not send (should not happen
+                    // on a single-threaded connection); ignore it.
+                    continue;
+                }
+                if let Some(err) = value.get("error") {
+                    return Err(JxError::protocol(format!(
+                        "{method} failed: {}",
+                        err.get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown CDP error")
+                    ))
+                    .with_details(err.clone()));
+                }
+                return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+            }
+            self.push_event_value(&value);
+        }
+    }
+
+    /// Send a command without waiting for the response. Useful for
+    /// fire-and-forget actions such as `Page.close`.
+    pub fn send_raw(&mut self, method: &str, params: Value) -> JxResult<()> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let msg = json!({ "id": id, "method": method, "params": params });
+        self.ws.send_text(&msg.to_string())
+    }
+
+    fn push_event_value(&mut self, value: &Value) {
+        if let Some(method) = value.get("method").and_then(Value::as_str) {
+            self.events.push_back(CdpEvent {
+                method: method.to_string(),
+                params: value.get("params").cloned().unwrap_or(Value::Null),
+                session_id: value
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            });
+        }
+    }
+
+    /// Next event: buffered first, then read from the socket.
+    /// `timeout` bounds the socket read; returns `Ok(None)` on timeout with no event.
+    pub fn next_event(&mut self, timeout: Duration) -> JxResult<Option<CdpEvent>> {
+        if let Some(ev) = self.events.pop_front() {
+            return Ok(Some(ev));
+        }
+        self.ws.set_read_timeout(Some(timeout))?;
+        let read = self.ws.read_text();
+        // Restore a generous default for subsequent calls.
+        self.ws.set_read_timeout(Some(Duration::from_secs(60)))?;
+        match read {
+            Ok(Some(text)) => {
+                let value: Value = serde_json::from_str(&text)?;
+                self.push_event_value(&value);
+                Ok(self.events.pop_front())
+            }
+            Ok(None) => Err(JxError::new(
+                ErrorKind::BrowserUnavailable,
+                "CDP socket closed",
+            )),
+            Err(e) => {
+                // A timeout surfaces as an io error on the socket.
+                if e.message.contains("timed out") || e.message.contains("WouldBlock") {
+                    Ok(None)
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    /// Drain events that are already buffered.
+    pub fn take_buffered_events(&mut self) -> Vec<CdpEvent> {
+        self.events.drain(..).collect()
+    }
+
+    /// Wait for the first event whose method matches any of `methods`,
+    /// discarding other events (they remain available to the network engine
+    /// only if it was draining them; see `wait_event_keep`).
+    pub fn wait_event(&mut self, methods: &[&str], timeout: Duration) -> JxResult<CdpEvent> {
+        let start = std::time::Instant::now();
+        loop {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(JxError::new(
+                    ErrorKind::Timeout,
+                    format!("timed out waiting for CDP events {methods:?}"),
+                ));
+            }
+            match self.next_event(remaining.min(Duration::from_millis(500)))? {
+                Some(ev) if methods.contains(&ev.method.as_str()) => return Ok(ev),
+                Some(_) => continue,
+                None => continue,
+            }
+        }
+    }
+
+    /// Close the socket.
+    pub fn close(&mut self) {
+        self.ws.close();
+    }
+}

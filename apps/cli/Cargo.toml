@@ -1,0 +1,25 @@
+[package]
+name = "jx-browser"
+description = "JX Browser command-line interface and MCP server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "jx-browser"
+path = "src/main.rs"
+
+[dependencies]
+jx-core = { workspace = true }
+jx-platform = { workspace = true }
+jx-process = { workspace = true }
+jx-cdp = { workspace = true }
+jx-dom = { workspace = true }
+jx-network = { workspace = true }
+jx-resource = { workspace = true }
+jx-permission = { workspace = true }
+jx-session = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

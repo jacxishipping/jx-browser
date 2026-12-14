@@ -1,0 +1,383 @@
+//! Navigation security policy: SSRF and local-network protection.
+//!
+//! Rules are decided on the parsed URL *and* on every resolved address, so a
+//! hostname that resolves to a private IP (DNS rebinding) is caught as well.
+//!
+//! Blocked unless explicitly allowed:
+//! - loopback (127.0.0.0/8, ::1)
+//! - private (10/8, 172.16/12, 192.168/16, fc00::/7)
+//! - link-local (169.254/16, fe80::/10) including cloud metadata 169.254.169.254
+//! - unspecified (0.0.0.0, ::), multicast, broadcast
+//! - the metadata hostnames `metadata.google.internal`, `metadata`, and
+//!   `169.254.169.254` even when written as a domain.
+
+use jx_core::NetworkPolicy as PolicyConfig;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+
+/// Result of a policy check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckOutcome {
+    Allow,
+    Block(String),
+}
+
+impl CheckOutcome {
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, CheckOutcome::Allow)
+    }
+}
+
+/// A compiled navigation policy.
+#[derive(Debug, Clone)]
+pub struct NavigationPolicy {
+    config: PolicyConfig,
+}
+
+impl NavigationPolicy {
+    pub fn new(config: PolicyConfig) -> Self {
+        Self { config }
+    }
+
+    /// Check a URL including DNS resolution.
+    pub fn check(&self, url: &str) -> CheckOutcome {
+        self.check_parts(url, resolve_host)
+    }
+
+    /// Check a URL with a caller-supplied resolver (tests, or cached DNS).
+    pub fn check_parts(
+        &self,
+        url: &str,
+        resolve: impl Fn(&str, u16) -> Vec<IpAddr>,
+    ) -> CheckOutcome {
+        let parsed = match ParsedUrl::parse(url) {
+            Ok(p) => p,
+            Err(e) => return CheckOutcome::Block(e),
+        };
+        // Non-web schemes allowed for browser internals.
+        if matches!(
+            parsed.scheme.as_str(),
+            "about" | "data" | "blob" | "chrome" | "devtools"
+        ) {
+            return CheckOutcome::Allow;
+        }
+        if parsed.scheme != "http"
+            && parsed.scheme != "https"
+            && parsed.scheme != "ws"
+            && parsed.scheme != "wss"
+        {
+            return CheckOutcome::Block(format!("scheme not allowed: {}", parsed.scheme));
+        }
+        let host = parsed.host.to_ascii_lowercase();
+        if host.is_empty() {
+            return CheckOutcome::Block("URL has no host".into());
+        }
+        for allowed in &self.config.allowed_domains {
+            if domain_matches(&host, allowed) {
+                return CheckOutcome::Allow;
+            }
+        }
+        if !self.config.allowed_domains.is_empty() {
+            return CheckOutcome::Block(format!("host {host} not in allowed_domains"));
+        }
+        for blocked in &self.config.blocked_domains {
+            if domain_matches(&host, blocked) {
+                return CheckOutcome::Block(format!("host {host} is in blocked_domains"));
+            }
+        }
+        if !self.config.block_private_addresses {
+            return CheckOutcome::Allow;
+        }
+        if is_metadata_host(&host) {
+            return CheckOutcome::Block(format!("cloud metadata host blocked: {host}"));
+        }
+        // Literal IP in the URL.
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+            if is_blocked_ip(&ip) {
+                return CheckOutcome::Block(format!("private/reserved address blocked: {ip}"));
+            }
+        }
+        // Resolved addresses: block if ANY resolved address is private, and
+        // fail closed when nothing resolves (except for public literal IPs).
+        let port = parsed
+            .port
+            .unwrap_or(if parsed.scheme == "https" || parsed.scheme == "wss" {
+                443
+            } else {
+                80
+            });
+        let literal_public = host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .map(|ip| !is_blocked_ip(&ip))
+            .unwrap_or(false);
+        let resolved = resolve(&host, port);
+        for ip in &resolved {
+            if is_blocked_ip(ip) {
+                return CheckOutcome::Block(format!(
+                    "{host} resolves to private/reserved address {ip}"
+                ));
+            }
+        }
+        if resolved.is_empty() && !literal_public {
+            return CheckOutcome::Block(format!("{host} did not resolve to any address"));
+        }
+        CheckOutcome::Allow
+    }
+}
+
+/// Resolve `host:port` to every address, deduplicated.
+///
+/// Fails closed: an empty result is treated as a resolution failure by the
+/// policy, which blocks the URL unless the host was an allowlisted domain or
+/// a literal public IP. Resolution errors are never treated as "public".
+pub fn resolve_host(host: &str, port: u16) -> Vec<IpAddr> {
+    match (host, port).to_socket_addrs() {
+        Ok(addrs) => {
+            let mut out: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
+            out.sort();
+            out.dedup();
+            out
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+/// One-shot check with default policy.
+pub fn check_url(url: &str, config: &PolicyConfig) -> CheckOutcome {
+    NavigationPolicy::new(config.clone()).check(url)
+}
+
+fn domain_matches(host: &str, suffix: &str) -> bool {
+    let s = suffix.trim_start_matches('.').to_ascii_lowercase();
+    host == s || host.ends_with(&format!(".{s}"))
+}
+
+fn is_metadata_host(host: &str) -> bool {
+    matches!(
+        host,
+        "metadata.google.internal" | "metadata" | "169.254.169.254" | "fd00:ec2::254"
+    )
+}
+
+/// Whether an IP is loopback, private, link-local, multicast, unspecified or
+/// otherwise not a public unicast address.
+pub fn is_blocked_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_v4(v4),
+        IpAddr::V6(v6) => is_blocked_v6(v6),
+    }
+}
+
+fn is_blocked_v4(ip: &Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.octets()[0] == 0
+        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xC0) == 64) // 100.64/10 CGNAT
+        || (ip.octets()[0] == 192 && ip.octets()[1] == 0 && ip.octets()[2] == 0) // 192.0.0/24
+        || (ip.octets()[0] == 198 && (ip.octets()[1] & 0xFE) == 18) // 198.18/15 benchmarking
+}
+
+fn is_blocked_v6(ip: &Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_blocked_v4(&v4);
+    }
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (ip.segments()[0] & 0xFE00) == 0xFC00 // unique local fc00::/7
+        || (ip.segments()[0] & 0xFFC0) == 0xFE80 // link local fe80::/10
+}
+
+/// Minimal URL parser for policy purposes (scheme, host, port).
+#[derive(Debug, Clone, PartialEq)]
+struct ParsedUrl {
+    scheme: String,
+    host: String,
+    port: Option<u16>,
+}
+
+impl ParsedUrl {
+    fn parse(url: &str) -> Result<Self, String> {
+        let url = url.trim();
+        let Some((scheme, rest)) = url.split_once(':') else {
+            return Err(format!("invalid URL (no scheme): {url}"));
+        };
+        let scheme = scheme.to_ascii_lowercase();
+        if scheme == "about"
+            || scheme == "data"
+            || scheme == "blob"
+            || scheme == "chrome"
+            || scheme == "devtools"
+        {
+            return Ok(Self {
+                scheme,
+                host: String::new(),
+                port: None,
+            });
+        }
+        if !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
+        {
+            return Err("invalid URL scheme".into());
+        }
+        let rest = rest.trim_start_matches("//");
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        let authority = authority.rsplit('@').next().unwrap_or(authority);
+        let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+            // IPv6 literal.
+            let end = stripped.find(']').ok_or("unterminated IPv6 literal")?;
+            let host = &stripped[..end];
+            let port = stripped[end + 1..]
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok());
+            (host.to_string(), port)
+        } else if let Some((h, p)) = authority.rsplit_once(':') {
+            if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() {
+                (
+                    h.to_string(),
+                    Some(p.parse::<u16>().map_err(|_| "invalid port")?),
+                )
+            } else {
+                (authority.to_string(), None)
+            }
+        } else {
+            (authority.to_string(), None)
+        };
+        Ok(Self { scheme, host, port })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn no_dns(_: &str, _: u16) -> Vec<IpAddr> {
+        Vec::new()
+    }
+
+    fn policy() -> NavigationPolicy {
+        NavigationPolicy::new(PolicyConfig::default())
+    }
+
+    #[test]
+    fn public_urls_allowed() {
+        // Literal public IP needs no DNS; unresolvable names fail closed.
+        assert!(policy()
+            .check_parts("http://93.184.216.34/", no_dns)
+            .is_allowed());
+        assert!(policy().check_parts("about:blank", no_dns).is_allowed());
+        assert!(policy()
+            .check_parts("https://example.com/page", |_, _| vec![IpAddr::V4(
+                Ipv4Addr::new(93, 184, 216, 34)
+            )])
+            .is_allowed());
+    }
+
+    #[test]
+    fn unresolvable_host_fails_closed() {
+        let out = policy().check_parts("https://does-not-exist.invalid/", no_dns);
+        assert!(!out.is_allowed());
+        assert!(matches!(out, CheckOutcome::Block(ref m) if m.contains("did not resolve")));
+    }
+
+    #[test]
+    fn private_and_metadata_blocked() {
+        for url in [
+            "http://127.0.0.1:8080/",
+            "http://localhost/",
+            "http://10.0.0.5/",
+            "http://192.168.1.1/",
+            "http://172.16.0.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]/",
+            "http://[fd00::1]/",
+            "http://0.0.0.0/",
+            "http://metadata.google.internal/",
+        ] {
+            let out = policy().check_parts(url, no_dns);
+            assert!(!out.is_allowed(), "should block {url}, got {out:?}");
+        }
+    }
+
+    #[test]
+    fn localhost_blocked_through_real_resolution() {
+        // Uses the system resolver: localhost maps to 127.0.0.1/::1 here.
+        let out = policy().check("http://localhost:8080/");
+        assert!(!out.is_allowed(), "localhost must be blocked, got {out:?}");
+    }
+
+    #[test]
+    fn dns_rebinding_to_private_ip_blocked() {
+        let out = policy().check_parts("https://evil.example/", |_, _| {
+            vec![IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))]
+        });
+        assert!(!out.is_allowed());
+        let out = policy().check_parts("https://good.example/", |_, _| {
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]
+        });
+        assert!(out.is_allowed());
+    }
+
+    #[test]
+    fn allowlists_override_private_blocks_only_explicitly() {
+        let cfg = PolicyConfig {
+            allowed_domains: vec!["example.com".into()],
+            ..Default::default()
+        };
+        let p = NavigationPolicy::new(cfg);
+        assert!(p
+            .check_parts("https://sub.example.com/", |_, _| vec![IpAddr::V4(
+                Ipv4Addr::new(10, 0, 0, 1)
+            )])
+            .is_allowed());
+        assert!(!p.check_parts("https://other.com/", no_dns).is_allowed());
+        assert!(
+            !p.check_parts("https://notexample.com/", no_dns)
+                .is_allowed(),
+            "suffix match must respect dot boundary"
+        );
+    }
+
+    #[test]
+    fn blocklist_wins_for_public_hosts() {
+        let cfg = PolicyConfig {
+            blocked_domains: vec!["ads.example".into()],
+            ..Default::default()
+        };
+        let p = NavigationPolicy::new(cfg);
+        assert!(!p.check_parts("https://ads.example/x", no_dns).is_allowed());
+        assert!(p
+            .check_parts("https://example.org/", |_, _| vec![IpAddr::V4(
+                Ipv4Addr::new(93, 184, 216, 34)
+            )])
+            .is_allowed());
+    }
+
+    #[test]
+    fn scheme_rules() {
+        assert!(!policy()
+            .check_parts("file:///etc/passwd", no_dns)
+            .is_allowed());
+        assert!(!policy()
+            .check_parts("javascript:alert(1)", no_dns)
+            .is_allowed());
+        assert!(policy()
+            .check_parts("data:text/html,<b>x</b>", no_dns)
+            .is_allowed());
+    }
+
+    #[test]
+    fn cgnat_and_benchmark_ranges_blocked() {
+        for ip in ["100.64.0.1", "198.18.0.1", "255.255.255.255", "224.0.0.1"] {
+            let out = policy().check_parts(&format!("http://{ip}/"), no_dns);
+            assert!(!out.is_allowed(), "{ip} should be blocked");
+        }
+    }
+}

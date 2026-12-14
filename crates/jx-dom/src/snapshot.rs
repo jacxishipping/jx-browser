@@ -1,0 +1,505 @@
+//! Interactive-element snapshot and the multi-strategy locator engine.
+//!
+//! The snapshot runs a single self-contained JavaScript function in the page.
+//! It walks the DOM, keeps elements that are visible and interactive, assigns
+//! each a stable `data-jx-ref` attribute (`e1`, `e2`, ...), and returns
+//! structured metadata. References survive until the next snapshot, so an
+//! agent can inspect and then act on `ref: "e3"` without re-deriving selectors.
+//!
+//! All page content is untrusted data: the extractor only reads attributes and
+//! text, never evaluates page-provided strings.
+
+use jx_cdp::CdpConnection;
+use jx_core::{
+    BoundingBox, ElementInfo, ElementType, ErrorKind, InteractiveQuery, JxError, JxResult, Locator,
+};
+use serde_json::Value;
+
+use crate::dom::evaluate;
+
+/// Result of one snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElementSnapshot {
+    pub url: String,
+    pub title: String,
+    pub elements: Vec<ElementInfo>,
+}
+
+/// How a locator was satisfied.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocatorOutcome {
+    /// The element that matched.
+    pub element: ElementInfo,
+    /// Which locator strategy matched (e.g. "css", "text", "role").
+    pub strategy: String,
+}
+
+/// The snapshot script. Kept as one function so page state cannot leak
+/// between calls; it returns JSON-serializable data only.
+const SNAPSHOT_JS: &str = r#"
+(() => {
+  const INTERACTIVE_TAGS = new Set(['A','BUTTON','INPUT','TEXTAREA','SELECT','OPTION','SUMMARY','DETAILS']);
+  const INTERACTIVE_ROLES = new Set(['button','link','checkbox','radio','textbox','combobox','menuitem','tab','switch','slider','spinbutton','searchbox','dialog','alertdialog','navigation']);
+  const isVisible = (el) => {
+    if (typeof el.checkVisibility === 'function') {
+      if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+    }
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
+    if (parseFloat(cs.opacity || '1') === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const cssPath = (el) => {
+    if (el.id) return '#' + CSS.escape(el.id);
+    const dataTest = el.getAttribute('data-testid');
+    if (dataTest) return '[data-testid="' + CSS.escape(dataTest) + '"]';
+    const name = el.getAttribute('name');
+    if (name && el.tagName) return el.tagName.toLowerCase() + '[name="' + CSS.escape(name) + '"]';
+    const parts = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1 && parts.length < 5) {
+      let part = cur.tagName.toLowerCase();
+      const parent = cur.parentElement;
+      if (parent) {
+        const siblings = Array.from(parent.children).filter(s => s.tagName === cur.tagName);
+        if (siblings.length > 1) part += ':nth-of-type(' + (siblings.indexOf(cur) + 1) + ')';
+      }
+      parts.unshift(part);
+      cur = parent;
+    }
+    return parts.join(' > ');
+  };
+  const accessibleName = (el) => {
+    const aria = el.getAttribute('aria-label');
+    if (aria) return aria.trim();
+    const labelledby = el.getAttribute('aria-labelledby');
+    if (labelledby) {
+      const parts = labelledby.split(/\s+/).map(id => {
+        const t = document.getElementById(id);
+        return t ? (t.innerText || t.textContent || '') : '';
+      }).filter(Boolean);
+      if (parts.length) return parts.join(' ').trim();
+    }
+    if (el.id) {
+      const lab = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+      if (lab) return (lab.innerText || '').trim();
+    }
+    const alt = el.getAttribute('alt') || el.getAttribute('title');
+    if (alt) return alt.trim();
+    if (el.tagName === 'INPUT') {
+      const type = (el.type || '').toLowerCase();
+      if (['submit','button','reset'].includes(type)) return (el.value || '').trim();
+      if (el.placeholder) return el.placeholder.trim();
+    }
+    const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+    return text.slice(0, 200);
+  };
+  const classify = (el) => {
+    const tag = el.tagName.toLowerCase();
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    if (role === 'dialog' || role === 'alertdialog' || tag === 'dialog') return 'dialog';
+    if (role === 'navigation' || tag === 'nav') return 'navigation';
+    if (tag === 'a' && el.getAttribute('href')) return 'link';
+    if (tag === 'button' || (role === 'button' && tag !== 'input')) return 'button';
+    if (tag === 'input') {
+      if (type === 'checkbox') return 'checkbox';
+      if (type === 'radio') return 'radio';
+      return 'input';
+    }
+    if (tag === 'textarea') return 'textarea';
+    if (tag === 'select') return 'select';
+    if (tag === 'form') return 'form';
+    if (role) return 'custom';
+    return 'other';
+  };
+  const results = [];
+  let n = 0;
+  const all = document.querySelectorAll('body *');
+  for (const el of all) {
+    const tag = el.tagName.toLowerCase();
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    const tabindex = el.getAttribute('tabindex');
+    const contentEditable = el.isContentEditable;
+    const interactive = INTERACTIVE_TAGS.has(el.tagName) || INTERACTIVE_ROLES.has(role) || contentEditable || (tabindex !== null && tabindex !== '-1');
+    if (!interactive) continue;
+    if (tag === 'option') continue;
+    if (!isVisible(el)) continue;
+    const r = el.getBoundingClientRect();
+    n += 1;
+    const ref = 'e' + n;
+    el.setAttribute('data-jx-ref', ref);
+    const disabled = el.disabled === true || el.getAttribute('aria-disabled') === 'true';
+    const label = el.id ? document.querySelector('label[for="' + CSS.escape(el.id) + '"]') : null;
+    results.push({
+      ref,
+      element_type: classify(el),
+      tag,
+      text: (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 500) || null,
+      role: role || null,
+      accessible_name: accessibleName(el) || null,
+      label: label ? (label.innerText || '').trim() : null,
+      placeholder: el.getAttribute('placeholder'),
+      name_attr: el.getAttribute('name'),
+      input_type: tag === 'input' ? (el.getAttribute('type') || 'text') : null,
+      href: tag === 'a' ? el.getAttribute('href') : null,
+      selector: cssPath(el),
+      visible: true,
+      enabled: !disabled,
+      bounding_box: { x: r.x, y: r.y, width: r.width, height: r.height }
+    });
+  }
+  return { url: location.href, title: document.title, elements: results };
+})()
+"#;
+
+/// Run the snapshot on the current page.
+pub fn build_snapshot(conn: &mut CdpConnection) -> JxResult<ElementSnapshot> {
+    let v = evaluate(conn, SNAPSHOT_JS)?;
+    let url = v
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let title = v
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let elements = v
+        .get("elements")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(parse_element).collect())
+        .unwrap_or_default();
+    Ok(ElementSnapshot {
+        url,
+        title,
+        elements,
+    })
+}
+
+fn parse_element(v: &Value) -> Option<ElementInfo> {
+    let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    Some(ElementInfo {
+        reference: s("ref")?,
+        element_type: ElementType::parse(
+            v.get("element_type")
+                .and_then(Value::as_str)
+                .unwrap_or("other"),
+        ),
+        tag: s("tag").unwrap_or_default(),
+        text: s("text"),
+        role: s("role"),
+        accessible_name: s("accessible_name"),
+        label: s("label"),
+        placeholder: s("placeholder"),
+        name_attr: s("name_attr"),
+        input_type: s("input_type"),
+        href: s("href"),
+        selector: s("selector"),
+        visible: v.get("visible").and_then(Value::as_bool).unwrap_or(false),
+        enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+        bounding_box: v.get("bounding_box").and_then(|b| {
+            Some(BoundingBox {
+                x: b.get("x")?.as_f64()?,
+                y: b.get("y")?.as_f64()?,
+                width: b.get("width")?.as_f64()?,
+                height: b.get("height")?.as_f64()?,
+            })
+        }),
+    })
+}
+
+/// Filter a snapshot by an [`InteractiveQuery`]. Server-side clamp: at most
+/// 500 elements are returned regardless of `limit`.
+pub fn filter_snapshot(snapshot: &ElementSnapshot, query: &InteractiveQuery) -> Vec<ElementInfo> {
+    let text = query.text.as_deref().map(|t| t.to_lowercase());
+    snapshot
+        .elements
+        .iter()
+        .filter(|e| {
+            if let Some(want) = query.element_type {
+                if e.element_type != want {
+                    return false;
+                }
+            }
+            if query.visible_only && !e.visible {
+                return false;
+            }
+            if let Some(t) = &text {
+                let hay = [
+                    e.text.as_deref(),
+                    e.accessible_name.as_deref(),
+                    e.label.as_deref(),
+                    e.placeholder.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+                if !hay.contains(t.as_str()) {
+                    return false;
+                }
+            }
+            true
+        })
+        .take(query.limit.unwrap_or(500).min(500))
+        .cloned()
+        .collect()
+}
+
+/// Escape a JS string literal safely.
+fn js_str(s: &str) -> JxResult<String> {
+    Ok(serde_json::to_string(s)?)
+}
+
+fn strategy_js(strategy: &str, value: &str) -> JxResult<Option<String>> {
+    let v = js_str(value)?;
+    let js = match strategy {
+        "css" => format!("document.querySelector({v})"),
+        "xpath" => format!(
+            "document.evaluate({v}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue"
+        ),
+        // Exact, whitespace-normalized match; when several ancestors match
+        // (a wrapper's innerText equals its child's), keep the deepest one.
+        "text" => format!(
+            "(() => {{ const want = {v}.replace(/\\s+/g,' ').trim(); const els = Array.from(document.querySelectorAll('body *')).filter(el => !['SCRIPT','STYLE','TEMPLATE','NOSCRIPT'].includes(el.tagName) && ((el.innerText||'').replace(/\\s+/g,' ').trim()) === want); const deepest = els.filter(el => !els.some(other => other !== el && el.contains(other))); return deepest[0] || null; }})()"
+        ),
+        "role" => format!(
+            "(() => {{ const want = {v}.toLowerCase(); return Array.from(document.querySelectorAll('[role], body *')).find(el => {{ const r = (el.getAttribute('role') || '').toLowerCase(); if (r === want) return true; const tag = el.tagName.toLowerCase(); return (want === 'button' && tag === 'button') || (want === 'link' && tag === 'a') || (want === 'textbox' && (tag === 'input' || tag === 'textarea')); }}) || null; }})()"
+        ),
+        "accessible_name" => format!(
+            "(() => {{ const want = {v}.trim(); const el = document.querySelector('[aria-label]'); const all = Array.from(document.querySelectorAll('body *')); return all.find(e => ((e.getAttribute('aria-label')||'').trim() === want)) || null; }})()"
+        ),
+        "label" => format!(
+            "(() => {{ const want = {v}.trim(); const labels = Array.from(document.querySelectorAll('label')); for (const l of labels) {{ if ((l.innerText||'').trim() === want) {{ if (l.control) return l.control; const forId = l.getAttribute('for'); if (forId) {{ const c = document.getElementById(forId); if (c) return c; }} return l; }} }} return null; }})()"
+        ),
+        "placeholder" => format!("document.querySelector('[placeholder=' + JSON.stringify({v}) + ']') || Array.from(document.querySelectorAll('[placeholder]')).find(e => e.getAttribute('placeholder') === {v})"),
+        "test_id" => format!("document.querySelector('[data-testid=' + JSON.stringify({v}) + ']') || Array.from(document.querySelectorAll('[data-testid]')).find(e => e.getAttribute('data-testid') === {v})"),
+        "ref" => format!("document.querySelector('[data-jx-ref=' + JSON.stringify({v}) + ']') || Array.from(document.querySelectorAll('[data-jx-ref]')).find(e => e.getAttribute('data-jx-ref') === {v})"),
+        _ => return Ok(None),
+    };
+    Ok(Some(js))
+}
+
+/// Try each locator field that is set, in a fixed fallback order:
+/// ref, css, test_id, label, placeholder, role, accessible_name, xpath, text.
+/// Returns the first visible match, or an `ElementNotFound` error that lists
+/// every strategy attempted.
+pub fn resolve_locator(conn: &mut CdpConnection, locator: &Locator) -> JxResult<LocatorOutcome> {
+    if locator.field_count() == 0 {
+        return Err(JxError::invalid_argument("empty locator: provide at least one of css, xpath, text, role, accessible_name, label, placeholder, test_id, reference or coordinates"));
+    }
+    let mut attempts: Vec<(&str, String)> = Vec::new();
+    for (strategy, field) in [
+        ("ref", locator.reference.as_deref()),
+        ("css", locator.css.as_deref()),
+        ("test_id", locator.test_id.as_deref()),
+        ("label", locator.label.as_deref()),
+        ("placeholder", locator.placeholder.as_deref()),
+        ("role", locator.role.as_deref()),
+        ("accessible_name", locator.accessible_name.as_deref()),
+        ("xpath", locator.xpath.as_deref()),
+        ("text", locator.text.as_deref()),
+    ] {
+        if let Some(value) = field {
+            attempts.push((strategy, value.to_string()));
+        }
+    }
+    for (strategy, value) in &attempts {
+        let Some(js) = strategy_js(strategy, value)? else {
+            continue;
+        };
+        // The matched element is tagged with a unique hit attribute so the
+        // returned selector is unambiguous regardless of the strategy used.
+        let expr = format!(
+            "(() => {{ const el = {js}; if (!el || el.nodeType !== 1) return null; const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); const visible = r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden'; const hit = 'h' + Math.random().toString(36).slice(2); el.setAttribute('data-jx-hit', hit); return {{ visible, ref: el.getAttribute('data-jx-ref'), tag: el.tagName.toLowerCase(), text: ((el.innerText||'').replace(/\\s+/g,' ').trim()).slice(0,200), role: el.getAttribute('role'), selector: '[data-jx-hit=\"' + hit + '\"]', bbox: {{ x: r.x, y: r.y, width: r.width, height: r.height }} }}; }})()"
+        );
+        let v = evaluate(conn, &expr)?;
+        if v.is_null() {
+            continue;
+        }
+        if !v.get("visible").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let element = ElementInfo {
+            reference: v
+                .get("ref")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            element_type: ElementType::parse(
+                v.get("role").and_then(Value::as_str).unwrap_or("other"),
+            ),
+            tag: v
+                .get("tag")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            text: v.get("text").and_then(Value::as_str).map(str::to_string),
+            role: v.get("role").and_then(Value::as_str).map(str::to_string),
+            accessible_name: None,
+            label: None,
+            placeholder: None,
+            name_attr: None,
+            input_type: None,
+            href: None,
+            selector: v
+                .get("selector")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            visible: true,
+            enabled: true,
+            bounding_box: v.get("bbox").and_then(|b| {
+                Some(BoundingBox {
+                    x: b.get("x")?.as_f64()?,
+                    y: b.get("y")?.as_f64()?,
+                    width: b.get("width")?.as_f64()?,
+                    height: b.get("height")?.as_f64()?,
+                })
+            }),
+        };
+        return Ok(LocatorOutcome {
+            element,
+            strategy: strategy.to_string(),
+        });
+    }
+    Err(JxError::new(
+        ErrorKind::ElementNotFound,
+        format!(
+            "no visible element matched locator [{}]; tried: {}",
+            locator.describe(),
+            attempts
+                .iter()
+                .map(|(s, _)| *s)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    ))
+}
+
+/// Scroll an element into view and return its center point (viewport CSS px).
+pub fn scroll_into_view_center(conn: &mut CdpConnection, selector: &str) -> JxResult<(f64, f64)> {
+    let sel = js_str(selector)?;
+    let expr = format!(
+        "(() => {{ const el = document.querySelector({sel}); if (!el) return null; el.scrollIntoView({{ block: 'center', inline: 'center' }}); const r = el.getBoundingClientRect(); return {{ x: r.x + r.width / 2, y: r.y + r.height / 2 }}; }})()"
+    );
+    let v = evaluate(conn, &expr)?;
+    if v.is_null() {
+        return Err(JxError::new(
+            ErrorKind::ElementNotFound,
+            format!("selector not found: {selector}"),
+        ));
+    }
+    Ok((
+        v.get("x").and_then(Value::as_f64).unwrap_or(0.0),
+        v.get("y").and_then(Value::as_f64).unwrap_or(0.0),
+    ))
+}
+
+/// Focus an element (used before typing).
+pub fn focus_element(conn: &mut CdpConnection, selector: &str) -> JxResult<()> {
+    let sel = js_str(selector)?;
+    let expr = format!("(() => {{ const el = document.querySelector({sel}); if (!el) return false; el.focus(); return true; }})()");
+    let v = evaluate(conn, &expr)?;
+    if v.as_bool() == Some(true) {
+        Ok(())
+    } else {
+        Err(JxError::new(
+            ErrorKind::ElementNotFound,
+            format!("selector not found: {selector}"),
+        ))
+    }
+}
+
+/// Check whether a selector matches anything on the page.
+pub fn exists(conn: &mut CdpConnection, selector: &str) -> JxResult<bool> {
+    let sel = js_str(selector)?;
+    Ok(evaluate(conn, &format!("!!document.querySelector({sel})"))?
+        .as_bool()
+        .unwrap_or(false))
+}
+
+/// Helper used by tests and callers that already hold JSON.
+pub fn element_from_json(v: &Value) -> Option<ElementInfo> {
+    parse_element(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn el(t: ElementType, ref_: &str, text: &str) -> ElementInfo {
+        ElementInfo {
+            reference: ref_.into(),
+            element_type: t,
+            tag: "button".into(),
+            text: Some(text.into()),
+            role: None,
+            accessible_name: None,
+            label: None,
+            placeholder: None,
+            name_attr: None,
+            input_type: None,
+            href: None,
+            selector: None,
+            visible: true,
+            enabled: true,
+            bounding_box: None,
+        }
+    }
+
+    #[test]
+    fn filters_by_type_text_and_limit() {
+        let snap = ElementSnapshot {
+            url: "https://example.com/".into(),
+            title: "Example".into(),
+            elements: vec![
+                el(ElementType::Button, "e1", "Sign in"),
+                el(ElementType::Link, "e2", "Sign up"),
+                el(ElementType::Button, "e3", "Cancel"),
+            ],
+        };
+        let q = InteractiveQuery {
+            element_type: Some(ElementType::Button),
+            text: Some("sign".into()),
+            visible_only: true,
+            limit: None,
+        };
+        let got = filter_snapshot(&snap, &q);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].reference, "e1");
+
+        let all = filter_snapshot(&snap, &InteractiveQuery::default());
+        assert_eq!(all.len(), 3);
+        let limited = filter_snapshot(
+            &snap,
+            &InteractiveQuery {
+                limit: Some(2),
+                ..Default::default()
+            },
+        );
+        assert_eq!(limited.len(), 2);
+    }
+
+    #[test]
+    fn snapshot_script_is_balanced_and_json_safe() {
+        // The script must be self-contained and parse as an expression; a
+        // lightweight syntactic check catches accidental unterminated strings.
+        assert!(SNAPSHOT_JS.trim().starts_with("(() =>"));
+        assert!(SNAPSHOT_JS.trim().ends_with("})()"));
+        let quotes = SNAPSHOT_JS.chars().filter(|c| *c == '`').count();
+        assert_eq!(quotes % 2, 0, "unbalanced template literals");
+    }
+
+    #[test]
+    fn empty_locator_is_invalid_argument() {
+        let loc = Locator::default();
+        assert_eq!(loc.field_count(), 0);
+        // resolve_locator needs a connection, so only the guard is tested here;
+        // the guard runs before any CDP call by construction.
+        assert!(Locator::default().describe().contains("empty"));
+    }
+}

@@ -1,0 +1,226 @@
+//! Browser configuration. Every limit is explicit and configurable.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+fn default_idle_timeout() -> u64 {
+    300
+}
+fn default_max_sessions() -> usize {
+    10
+}
+fn default_memory_budget() -> u64 {
+    2048
+}
+fn default_nav_timeout() -> u64 {
+    30_000
+}
+fn default_action_timeout() -> u64 {
+    10_000
+}
+fn default_true() -> bool {
+    true
+}
+
+/// Resource-optimization settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptimizationConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Seconds an idle session may live before suspension/cleanup.
+    #[serde(default = "default_idle_timeout")]
+    pub idle_session_timeout: u64,
+    #[serde(default = "default_max_sessions")]
+    pub max_concurrent_sessions: usize,
+    /// Soft budget across all browser processes on this runtime.
+    #[serde(default = "default_memory_budget")]
+    pub memory_budget_mb: u64,
+    #[serde(default = "default_true")]
+    pub suspend_idle_sessions: bool,
+    /// `enabled` or `disabled`. Disabling images is a compatibility tradeoff;
+    /// the default keeps them on.
+    #[serde(default = "default_images")]
+    pub image_loading: String,
+    /// JavaScript is always `enabled` in supported configurations; kept for
+    /// forward compatibility and validated at startup.
+    #[serde(default = "default_enabled")]
+    pub javascript: String,
+    #[serde(default = "default_true")]
+    pub cache: bool,
+    /// Disk cache limit in MB for each browser process.
+    #[serde(default)]
+    pub cache_max_mb: Option<u64>,
+}
+
+fn default_images() -> String {
+    "enabled".into()
+}
+fn default_enabled() -> String {
+    "enabled".into()
+}
+
+impl Default for OptimizationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            idle_session_timeout: default_idle_timeout(),
+            max_concurrent_sessions: default_max_sessions(),
+            memory_budget_mb: default_memory_budget(),
+            suspend_idle_sessions: true,
+            image_loading: default_images(),
+            javascript: default_enabled(),
+            cache: true,
+            cache_max_mb: None,
+        }
+    }
+}
+
+/// Network security policy applied to navigations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkPolicy {
+    /// Refuse requests to private/loopback/link-local IPs and metadata hosts.
+    #[serde(default = "default_true")]
+    pub block_private_addresses: bool,
+    /// Allowlist of domain suffixes. When non-empty, everything else is blocked.
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+    /// Denylist of domain suffixes.
+    #[serde(default)]
+    pub blocked_domains: Vec<String>,
+    /// Extra URLs that may reach private addresses (explicit opt-in).
+    #[serde(default)]
+    pub allow_private_urls: Vec<String>,
+}
+
+impl Default for NetworkPolicy {
+    fn default() -> Self {
+        Self {
+            block_private_addresses: true,
+            allowed_domains: Vec::new(),
+            blocked_domains: Vec::new(),
+            allow_private_urls: Vec::new(),
+        }
+    }
+}
+
+/// Top-level configuration, serializable to `jx-browser.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserConfig {
+    #[serde(default)]
+    pub optimization: OptimizationConfig,
+    #[serde(default)]
+    pub network: NetworkPolicy,
+    /// Explicit Chromium executable. Discovery is used when absent.
+    #[serde(default)]
+    pub executable: Option<PathBuf>,
+    #[serde(default)]
+    pub no_sandbox: bool,
+    #[serde(default = "default_nav_timeout")]
+    pub navigation_timeout_ms: u64,
+    #[serde(default = "default_action_timeout")]
+    pub action_timeout_ms: u64,
+    /// Root directory for profiles, downloads and session metadata.
+    #[serde(default)]
+    pub data_dir: Option<PathBuf>,
+    /// Extra Chromium switches.
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self {
+            optimization: OptimizationConfig::default(),
+            network: NetworkPolicy::default(),
+            executable: None,
+            no_sandbox: false,
+            navigation_timeout_ms: default_nav_timeout(),
+            action_timeout_ms: default_action_timeout(),
+            data_dir: None,
+            extra_args: Vec::new(),
+        }
+    }
+}
+
+impl BrowserConfig {
+    /// Validate cross-field invariants. Returns a human-readable error.
+    pub fn validate(&self) -> Result<(), String> {
+        let o = &self.optimization;
+        if o.max_concurrent_sessions == 0 {
+            return Err("optimization.max_concurrent_sessions must be >= 1".into());
+        }
+        if o.memory_budget_mb < 64 {
+            return Err("optimization.memory_budget_mb must be >= 64".into());
+        }
+        if o.javascript != "enabled" {
+            return Err(
+                "optimization.javascript must be \"enabled\": JX Browser does not disable JavaScript"
+                    .into(),
+            );
+        }
+        if o.image_loading != "enabled" && o.image_loading != "disabled" {
+            return Err("optimization.image_loading must be \"enabled\" or \"disabled\"".into());
+        }
+        if self.navigation_timeout_ms == 0 || self.action_timeout_ms == 0 {
+            return Err("timeouts must be > 0".into());
+        }
+        Ok(())
+    }
+
+    /// Parse from JSON, rejecting unknown fields so typos are surfaced.
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let cfg: BrowserConfig =
+            serde_json::from_str(json).map_err(|e| format!("invalid config: {e}"))?;
+        cfg.validate().map(|_| cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_valid_and_match_spec() {
+        let c = BrowserConfig::default();
+        c.validate().unwrap();
+        assert_eq!(c.optimization.idle_session_timeout, 300);
+        assert_eq!(c.optimization.max_concurrent_sessions, 10);
+        assert_eq!(c.optimization.memory_budget_mb, 2048);
+        assert_eq!(c.optimization.image_loading, "enabled");
+        assert!(c.network.block_private_addresses);
+    }
+
+    #[test]
+    fn spec_json_roundtrips() {
+        let json = r#"{
+          "optimization": {
+            "enabled": true,
+            "idle_session_timeout": 120,
+            "max_concurrent_sessions": 4,
+            "memory_budget_mb": 1024,
+            "suspend_idle_sessions": true,
+            "image_loading": "disabled",
+            "javascript": "enabled",
+            "cache": true
+          }
+        }"#;
+        let c = BrowserConfig::from_json(json).unwrap();
+        assert_eq!(c.optimization.idle_session_timeout, 120);
+        assert_eq!(c.optimization.image_loading, "disabled");
+        // Unspecified sections fall back to defaults.
+        assert!(c.network.block_private_addresses);
+    }
+
+    #[test]
+    fn invalid_values_rejected() {
+        assert!(BrowserConfig::from_json(r#"{"optimization":{"javascript":"disabled"}}"#).is_err());
+        assert!(
+            BrowserConfig::from_json(r#"{"optimization":{"max_concurrent_sessions":0}}"#).is_err()
+        );
+        assert!(BrowserConfig::from_json(r#"{"optimization":{"image_loading":"maybe"}}"#).is_err());
+        assert!(BrowserConfig::from_json(r#"{"unknown_field":1}"#).is_err());
+    }
+}

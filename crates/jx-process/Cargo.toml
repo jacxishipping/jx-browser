@@ -1,0 +1,18 @@
+[package]
+name = "jx-process"
+description = "Chromium process lifecycle: spawn, readiness, graceful shutdown, crash detection"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+jx-core = { workspace = true }
+jx-platform = { workspace = true }
+jx-cdp = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+jx-cdp = { workspace = true }

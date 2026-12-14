@@ -1,0 +1,142 @@
+# JX Browser
+
+**The Web, Built for Agents.**
+
+JX Browser is a cross-platform Chromium-based browser runtime designed for AI
+agents: it exposes the browser as a programmable, observable, isolated
+resource instead of a human-only GUI.
+
+```
+Rust core ──► Chromium (headless shell / full) ──► CDP
+    │
+    ├── session manager (isolation, ownership, resources)
+    ├── agent intelligence (DOM, accessibility, interactive elements, locators)
+    ├── network intelligence (monitoring, redaction, SSRF policy)
+    ├── MCP server (stdio) ──► TypeScript / Python SDKs
+    └── CLI (jx-browser)
+```
+
+## Status
+
+Early engineering preview (`0.1.0`). Everything below is implemented and
+tested against a real Chromium on Linux:
+
+| Area | State |
+|---|---|
+| Chromium discovery, spawn, clean shutdown, crash detection | Implemented, integration-tested |
+| CDP client (own WebSocket + HTTP implementation, no deps) | Implemented, unit-tested |
+| Session isolation (cookies, storage, auth per session) | Implemented, integration-tested |
+| Navigation, click, fill, type, keys, scroll, select, check | Implemented, integration-tested |
+| DOM / accessibility / interactive-element snapshot, multi-strategy locators | Implemented, integration-tested |
+| Screenshots (viewport, full page, element; PNG/JPEG) | Implemented, integration-tested |
+| Network monitoring with header/URL redaction | Implemented, integration-tested |
+| SSRF / private-network / metadata-endpoint navigation policy | Implemented, unit + integration-tested |
+| Permissions (READ/INTERACT/DOWNLOAD/NETWORK/ADMIN) and ownership | Implemented, integration-tested |
+| Resource controller (idle suspension, memory pressure, concurrency cap) | Implemented, unit + integration-tested |
+| MCP server with 24 tools | Implemented, e2e-tested through the shipped binary |
+| TypeScript SDK `@jx-browser/sdk` | Implemented, e2e-tested against real Chromium |
+| Python SDK `jx-browser` | Implemented, e2e-tested against real Chromium |
+| Benchmark harness with JSON output | Implemented, measured on Linux x64 |
+| REST/WebSocket API service, desktop UI, installers | Not built yet (roadmap) |
+
+Windows and macOS support is written behind the platform abstraction but has
+not been executed on those hosts yet; only Linux x64 has been tested.
+
+## Measured performance
+
+Measured on this host (Ubuntu 26.04, x86_64, 2 vCPU, 7.7 GiB RAM; Chromium
+160.0.8195.19), 3 rounds, p50, `jx-browser benchmark`:
+
+| Metric | Lightweight (headless shell) | Full compatibility mode |
+|---|---|---|
+| Startup | **111 ms** | 343 ms |
+| Idle RSS (one session) | **366 MB** | 1095 MB |
+| Navigation | 31 ms | – |
+| Screenshot | 57 ms | – |
+| DOM snapshot | 112 ms | – |
+
+Lightweight mode uses the Chromium headless shell when installed; Full mode
+always uses the full browser. Numbers are host- and page-specific; reproduce
+them with `jx-browser benchmark` (see `benchmarks/README.md`).
+
+## Requirements
+
+- Linux x64 (tested), macOS, or Windows (see `docs/deployment/linux.md`)
+- A Chromium-compatible browser. `jx-browser doctor` finds one, or set
+  `JX_BROWSER_EXECUTABLE=/path/to/chrome`.
+- Rust 1.85+ to build from source; Node 20+ for the TS SDK; Python 3.10+ for the Python SDK.
+
+## Build and test
+
+```bash
+cargo build --release --workspace
+cargo test --workspace            # unit + real-Chromium integration tests
+./target/release/jx-browser doctor
+```
+
+Tests that need a browser skip with a message when none is installed.
+
+## Quick start (CLI)
+
+```bash
+jx-browser doctor                 # find Chromium, show config and paths
+jx-browser screenshot https://example.com --out example.png
+jx-browser extract https://example.com --interactive
+jx-browser benchmark --json bench.json
+```
+
+## Quick start (MCP)
+
+`jx-browser mcp start` speaks MCP over stdio. Any MCP-capable agent can drive it:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"agent","version":"1"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser_launch","arguments":{"owner":"my-agent","permission":"NETWORK"}}}
+```
+
+See `docs/api/mcp.md` for the full tool list.
+
+## Quick start (TypeScript)
+
+```ts
+import { JXBrowser } from "@jx-browser/sdk";
+
+const browser = await JXBrowser.launch({ owner: "my-agent", permission: "NETWORK" });
+const session = await browser.newSession();
+await session.goto("https://example.com");
+console.log(await session.text());
+const shot = await session.screenshot({ full_page: true });
+console.log(shot.mimeType, shot.data.length);
+await browser.close();
+```
+
+## Repository layout
+
+```
+apps/cli            jx-browser CLI + MCP server
+crates/jx-core      shared types, errors, ids, configuration
+crates/jx-platform  the only OS-specific code: paths, process control, discovery
+crates/jx-process   Chromium lifecycle + /proc metrics
+crates/jx-cdp       CDP client (own WebSocket + HTTP, zero deps)
+crates/jx-dom       DOM/accessibility/interactive snapshot, locators
+crates/jx-network   network recorder, redaction, SSRF policy
+crates/jx-resource  adaptive resource controller
+crates/jx-permission ownership and permission guard
+crates/jx-session   Browser/Session/Page automation API
+packages/…          TypeScript and Python SDKs
+tests/integration   end-to-end tests of the shipped binary over MCP
+docs/               architecture, API, security, SDK, deployment
+benchmarks/         methodology and reproducible measurements
+```
+
+## Security
+
+Browser automation is security-sensitive infrastructure. Defaults: session
+isolation per agent, private-network navigation blocked, credentials redacted
+from logs, downloads denied unless allowed, page content treated as untrusted.
+See `docs/security/security-model.md`.
+
+## License
+
+Apache-2.0. Chromium is not bundled: JX Browser runs an existing
+Chromium-compatible browser on the host; see `NOTICE` for third-party terms.

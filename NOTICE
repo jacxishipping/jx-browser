@@ -1,0 +1,8 @@
+JX Browser
+Copyright 2026 the JX Browser authors
+
+This product runs a separately installed Chromium-compatible browser. It does
+not include or redistribute Chromium source or binaries. Chromium is provided
+under its own licenses (BSD-style plus third-party licenses); see
+https://www.chromium.org/ for details. Google Chrome is proprietary and is not
+redistributed by this project.

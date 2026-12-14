@@ -1,0 +1,22 @@
+{
+  "by_mode": {
+    "full": {
+      "idle_rss_mb_p50": 1095.44921875,
+      "startup_ms_p50": 342.907197
+    },
+    "lightweight": {
+      "idle_rss_mb_p50": 366.3828125,
+      "startup_ms_p50": 111.14460700000001
+    }
+  },
+  "chromium": "/home/ubuntu/.cache/ms-playwright/chromium-1259/chrome-linux64/chrome",
+  "dom_snapshot_ms_p50": 111.900565,
+  "generated_at": 1797216922,
+  "idle_rss_mb_p50": 366.66796875,
+  "navigation_ms_p50": 31.384463,
+  "page_url": "http://127.0.0.1:34233/",
+  "platform": "linux x64",
+  "rounds": 3,
+  "screenshot_ms_p50": 57.464847999999996,
+  "startup_ms_p50": 134.638734
+}

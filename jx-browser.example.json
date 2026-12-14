@@ -1,0 +1,25 @@
+{
+  "optimization": {
+    "enabled": true,
+    "idle_session_timeout": 300,
+    "max_concurrent_sessions": 10,
+    "memory_budget_mb": 2048,
+    "suspend_idle_sessions": true,
+    "image_loading": "enabled",
+    "javascript": "enabled",
+    "cache": true,
+    "cache_max_mb": null
+  },
+  "network": {
+    "block_private_addresses": true,
+    "allowed_domains": [],
+    "blocked_domains": [],
+    "allow_private_urls": []
+  },
+  "executable": null,
+  "no_sandbox": false,
+  "navigation_timeout_ms": 30000,
+  "action_timeout_ms": 10000,
+  "data_dir": null,
+  "extra_args": []
+}

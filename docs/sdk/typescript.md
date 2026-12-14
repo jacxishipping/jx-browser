@@ -1,0 +1,53 @@
+# TypeScript SDK (`@jx-browser/sdk`)
+
+Client for the JX Browser MCP server. It spawns `jx-browser mcp start` (or a
+command you provide), speaks MCP over stdio, and exposes typed async methods.
+All browser behavior is implemented by the Rust engine.
+
+## Install and build
+
+```bash
+cd packages/shared-types && npm install && npm run build
+cd ../typescript-sdk && npm install && npm run build
+```
+
+## Usage
+
+```ts
+import { JXBrowser } from "@jx-browser/sdk";
+
+const browser = await JXBrowser.launch({
+  owner: "my-agent",
+  permission: "NETWORK",        // READ | INTERACT | DOWNLOAD | NETWORK | ADMIN
+  mode: "lightweight",          // lightweight | full | headed
+});
+
+const session = await browser.newSession();
+await session.goto("https://example.com");
+
+const elements = await session.interactiveElements({ element_type: "link" });
+await session.click({ text: "More information..." });
+
+const shot = await session.screenshot({ full_page: true });
+await shot.data; // Buffer of PNG bytes
+
+await session.close();
+await browser.close();
+```
+
+## API
+
+- `JXBrowser.launch(options)` / `newSession()` / `listSessions()` / `attach(id)` / `close()`
+- `Session`: `goto`, `back`, `forward`, `newPage`, `closePage`, `listTabs`,
+  `click`, `fill`, `type`, `hover`, `press`, `scroll`, `content`, `text`,
+  `accessibilityTree`, `interactiveElements`, `links`, `tables`, `screenshot`,
+  `fullPageScreenshot`, `networkLogs`, `consoleLogs`, `status`, `close`
+- `McpClient`: lower-level access for tools the SDK does not wrap.
+
+Errors throw `JXError` with an optional machine-readable `kind`.
+
+## Tests
+
+`node --test dist/test/e2e.test.js` runs against the real MCP server and
+Chromium (`JX_BROWSER_EXECUTABLE` must point at a browser; the CLI must be on
+`PATH`).

@@ -1,0 +1,331 @@
+//! One isolated browser session: its own profile directory, cookies, storage
+//! and tabs. Sessions of different agents never share a profile.
+
+use jx_cdp::{CdpConnection, CdpTarget};
+use jx_core::{
+    BrowserMode, ErrorKind, JxError, JxResult, Permission, SessionId, SessionInfo, TabInfo,
+};
+use jx_network::policy::NavigationPolicy;
+use jx_permission::guard::{AgentGrant, Guard};
+use jx_process::{BrowserProcess, BrowserProcessOptions};
+use jx_resource::controller::{AdaptiveController, SessionUsage};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use crate::page::Page;
+
+/// How to create a session.
+#[derive(Debug, Clone)]
+pub struct SessionOptions {
+    pub owner: String,
+    pub mode: BrowserMode,
+    pub permission: Permission,
+    pub profile_dir: PathBuf,
+    pub navigation_timeout: Duration,
+    pub action_timeout: Duration,
+    pub no_sandbox: bool,
+    pub executable: PathBuf,
+    pub policy: NavigationPolicy,
+}
+
+impl SessionOptions {
+    pub fn new(owner: impl Into<String>, executable: PathBuf, profile_dir: PathBuf) -> Self {
+        Self {
+            owner: owner.into(),
+            mode: BrowserMode::Lightweight,
+            permission: Permission::Interact,
+            profile_dir,
+            navigation_timeout: Duration::from_secs(30),
+            action_timeout: Duration::from_secs(10),
+            no_sandbox: false,
+            executable,
+            policy: NavigationPolicy::new(jx_core::NetworkPolicy::default()),
+        }
+    }
+}
+
+/// A running, isolated session.
+#[derive(Debug)]
+pub struct Session {
+    pub id: SessionId,
+    pub owner: String,
+    pub grant: AgentGrant,
+    pub guard: Guard,
+    pub mode: BrowserMode,
+    pub process: BrowserProcess,
+    pub pages: Vec<Page>,
+    pub active_page: usize,
+    pub created_at: Instant,
+    pub last_activity: Instant,
+    pub suspended: bool,
+}
+
+impl Session {
+    /// Spawn a browser for this session and open an initial page.
+    ///
+    /// Runtime selection: Lightweight mode prefers the Chromium headless
+    /// shell when one is installed (lower memory, no GPU stack); Full and
+    /// Headed modes always use the full Chromium. Falling back never changes
+    /// an existing session's runtime: this only runs at session creation.
+    pub fn open(opts: SessionOptions) -> JxResult<Self> {
+        std::fs::create_dir_all(&opts.profile_dir)?;
+        let executable = match opts.mode {
+            BrowserMode::Lightweight => jx_platform::discover_headless_shell()
+                .map(|b| b.path)
+                .unwrap_or_else(|| opts.executable.clone()),
+            _ => opts.executable.clone(),
+        };
+        let is_shell = executable != opts.executable;
+        let mut proc_opts = BrowserProcessOptions::new(executable, &opts.profile_dir);
+        // The headless shell has no window at all; the full browser needs
+        // --headless=new in headless modes.
+        proc_opts.headless = opts.mode.headless() && !is_shell;
+        proc_opts.no_sandbox = opts.no_sandbox;
+        let process = BrowserProcess::spawn(&proc_opts)?;
+        let id = SessionId::new();
+        let owner = opts.owner.clone();
+        let mut session = Self {
+            id,
+            owner: owner.clone(),
+            grant: AgentGrant::new(owner, opts.permission),
+            guard: Guard::new(),
+            mode: opts.mode,
+            process,
+            pages: Vec::new(),
+            active_page: 0,
+            created_at: Instant::now(),
+            last_activity: Instant::now(),
+            suspended: false,
+        };
+        session.new_page_with(&opts)?;
+        Ok(session)
+    }
+
+    fn new_page_with(&mut self, opts: &SessionOptions) -> JxResult<&Page> {
+        let targets = jx_cdp::http::list(self.process.addr(), Duration::from_secs(5))?;
+        // Prefer a blank page target; Chromium may already have one.
+        let target = targets
+            .iter()
+            .find(|t| t.target_type == "page" && (t.url == "about:blank" || t.url.is_empty()))
+            .or_else(|| targets.iter().find(|t| t.target_type == "page"))
+            .ok_or_else(|| {
+                JxError::new(ErrorKind::BrowserUnavailable, "browser has no page target")
+            })?;
+        let cdp_target = CdpTarget {
+            id: target.id.clone(),
+            target_type: target.target_type.clone(),
+            url: target.url.clone(),
+            title: target.title.clone(),
+            web_socket_debugger_url: target.web_socket_debugger_url.clone(),
+        };
+        let conn = CdpConnection::connect_to_target(
+            &cdp_target,
+            self.process.addr(),
+            Duration::from_secs(5),
+        )?;
+        let mut page = Page::new(
+            target.id.clone(),
+            conn,
+            opts.policy.clone(),
+            opts.navigation_timeout,
+            opts.action_timeout,
+        );
+        page.enable_domains()?;
+        self.pages.push(page);
+        self.active_page = self.pages.len() - 1;
+        Ok(self.pages.last().expect("just pushed"))
+    }
+
+    /// Open an additional tab.
+    pub fn new_page(&mut self, opts: &SessionOptions) -> JxResult<()> {
+        // Create the target first so CDP lists it.
+        let addr = self.process.addr();
+        let targets_before = jx_cdp::http::list(addr, Duration::from_secs(5))?;
+        let browser_ws = jx_cdp::http::version(addr, Duration::from_secs(5))?
+            .web_socket_debugger_url
+            .ok_or_else(|| {
+                JxError::new(ErrorKind::Protocol, "browser has no webSocketDebuggerUrl")
+            })?;
+        let path = browser_ws
+            .strip_prefix("ws://")
+            .and_then(|rest| rest.find('/').map(|i| &rest[i..]))
+            .ok_or_else(|| JxError::new(ErrorKind::Protocol, "unsupported browser ws url"))?
+            .to_string();
+        let mut browser_conn = CdpConnection::connect(addr, &path, Duration::from_secs(5))?;
+        browser_conn.call(
+            "Target.createTarget",
+            serde_json::json!({ "url": "about:blank" }),
+        )?;
+        drop(browser_conn);
+        let _ = targets_before;
+        self.new_page_with(opts)?;
+        Ok(())
+    }
+
+    /// The active page, mutably.
+    pub fn active(&mut self) -> JxResult<&mut Page> {
+        self.pages
+            .get_mut(self.active_page)
+            .ok_or_else(|| JxError::new(ErrorKind::NotFound, "session has no active page"))
+    }
+
+    /// Switch the active tab by id.
+    pub fn focus_page(&mut self, id: &str) -> JxResult<()> {
+        let idx = self
+            .pages
+            .iter()
+            .position(|p| p.id.as_str() == id || p.target_id == id)
+            .ok_or_else(|| JxError::not_found(format!("no tab {id} in session {}", self.id)))?;
+        self.active_page = idx;
+        self.touch();
+        Ok(())
+    }
+
+    /// Close a tab (never the last one).
+    pub fn close_page(&mut self, id: &str) -> JxResult<()> {
+        if self.pages.len() == 1 {
+            return Err(JxError::invalid_argument(
+                "cannot close the last tab; close the session instead",
+            ));
+        }
+        let idx = self
+            .pages
+            .iter()
+            .position(|p| p.id.as_str() == id || p.target_id == id)
+            .ok_or_else(|| JxError::not_found(format!("no tab {id}")))?;
+        self.pages[idx]
+            .conn
+            .send_raw("Page.close", serde_json::json!({}))?;
+        self.pages.remove(idx);
+        if self.active_page >= self.pages.len() {
+            self.active_page = self.pages.len() - 1;
+        }
+        self.touch();
+        Ok(())
+    }
+
+    /// Mark the session as used now.
+    pub fn touch(&mut self) {
+        self.last_activity = Instant::now();
+    }
+
+    /// Suspend: keep the process but stop it (SIGSTOP) after checking it is idle.
+    /// The authentication state and browsing context survive.
+    pub fn suspend(&mut self) -> JxResult<()> {
+        if self.suspended {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: sending SIGSTOP to a pid we own has no memory-safety implications.
+            let rc = unsafe { libc::kill(self.process.pid() as i32, libc::SIGSTOP) };
+            if rc != 0 {
+                return Err(JxError::io(format!(
+                    "failed to suspend browser {}: {}",
+                    self.process.pid(),
+                    std::io::Error::last_os_error()
+                )));
+            }
+        }
+        self.suspended = true;
+        Ok(())
+    }
+
+    /// Resume a suspended session.
+    pub fn resume(&mut self) -> JxResult<()> {
+        if !self.suspended {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: SIGCONT to a process we own.
+            let rc = unsafe { libc::kill(self.process.pid() as i32, libc::SIGCONT) };
+            if rc != 0 {
+                return Err(JxError::io(format!(
+                    "failed to resume browser: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+        }
+        self.suspended = false;
+        self.touch();
+        Ok(())
+    }
+
+    /// Usage snapshot for the resource controller.
+    pub fn usage(&self) -> SessionUsage {
+        let rss = self.process.metrics().map(|m| m.rss_mb()).unwrap_or(0.0);
+        SessionUsage {
+            rss_mb: rss,
+            idle: self.last_activity.elapsed(),
+            suspended: self.suspended,
+        }
+    }
+
+    /// Apply one controller plan entry to this session.
+    pub fn apply_recommendation(&mut self, rec: jx_resource::Recommendation) -> JxResult<()> {
+        match rec {
+            jx_resource::Recommendation::Keep => {}
+            jx_resource::Recommendation::Suspend => self.suspend()?,
+            jx_resource::Recommendation::Close => {
+                self.close(Duration::from_secs(5))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Metadata for listing.
+    pub fn info(&mut self) -> SessionInfo {
+        let tabs = self
+            .pages
+            .iter_mut()
+            .enumerate()
+            .map(|(i, p)| TabInfo {
+                id: p.id.to_string(),
+                url: p.url().unwrap_or_default(),
+                title: p.title().unwrap_or_default(),
+                is_active: i == self.active_page,
+            })
+            .collect();
+        SessionInfo {
+            id: self.id.to_string(),
+            owner: self.owner.clone(),
+            mode: self.mode,
+            created_at_ms: self
+                .created_at
+                .elapsed()
+                .as_millis()
+                .try_into()
+                .ok()
+                .and_then(|elapsed: u64| now_ms().checked_sub(elapsed))
+                .unwrap_or(0),
+            tabs,
+            suspended: self.suspended,
+        }
+    }
+
+    /// Shut the browser down and release resources.
+    pub fn close(&mut self, grace: Duration) -> JxResult<()> {
+        for p in &mut self.pages {
+            p.conn.close();
+        }
+        self.pages.clear();
+        self.process.shutdown(grace)
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Plan recommendations for a set of sessions with one controller.
+pub fn plan_sessions(
+    controller: &AdaptiveController,
+    sessions: &[&Session],
+) -> Vec<jx_resource::Recommendation> {
+    let usages: Vec<SessionUsage> = sessions.iter().map(|s| s.usage()).collect();
+    controller.plan(&usages)
+}

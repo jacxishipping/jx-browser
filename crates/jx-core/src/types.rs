@@ -1,0 +1,462 @@
+//! Serializable domain types: modes, elements, locators, screenshots, network.
+//!
+//! These types are the contract between the Rust engine, the MCP server and the
+//! SDKs. Field names are snake_case on the wire.
+
+use serde::{Deserialize, Serialize};
+
+/// Execution profile for a browser session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserMode {
+    /// Headless; optimized for agent browsing.
+    #[default]
+    Lightweight,
+    /// Headless but with full feature set (WebGL, media, extensions...).
+    Full,
+    /// Headed Chromium for human observation.
+    Headed,
+}
+
+impl BrowserMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BrowserMode::Lightweight => "lightweight",
+            BrowserMode::Full => "full",
+            BrowserMode::Headed => "headed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "lightweight" => Some(Self::Lightweight),
+            "full" => Some(Self::Full),
+            "headed" => Some(Self::Headed),
+            _ => None,
+        }
+    }
+
+    pub fn headless(self) -> bool {
+        !matches!(self, BrowserMode::Headed)
+    }
+}
+
+/// Options accepted by `browser launch`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LaunchOptions {
+    #[serde(default)]
+    pub mode: BrowserMode,
+    /// Explicit Chromium/Chrome executable. Falls back to discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<String>,
+    /// Extra Chromium command-line switches.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Run Chromium without its sandbox. Only for hosts where the kernel
+    /// sandbox is unavailable (e.g. restricted containers); see security docs.
+    #[serde(default)]
+    pub no_sandbox: bool,
+    /// Fixed remote debugging port; 0/None picks a free port.
+    #[serde(default)]
+    pub remote_debugging_port: Option<u16>,
+}
+
+/// Axis-aligned rectangle in CSS pixels relative to the viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BoundingBox {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Classified type of an interactive element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElementType {
+    Button,
+    Link,
+    Input,
+    Textarea,
+    Select,
+    Checkbox,
+    Radio,
+    Dialog,
+    Navigation,
+    Form,
+    Custom,
+    Other,
+}
+
+impl ElementType {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "button" => Self::Button,
+            "link" => Self::Link,
+            "input" => Self::Input,
+            "textarea" => Self::Textarea,
+            "select" => Self::Select,
+            "checkbox" => Self::Checkbox,
+            "radio" => Self::Radio,
+            "dialog" => Self::Dialog,
+            "navigation" => Self::Navigation,
+            "form" => Self::Form,
+            "custom" => Self::Custom,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Structured description of one interactive element.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElementInfo {
+    /// Stable reference for this page snapshot (`ref` attribute value).
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub element_type: ElementType,
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessible_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_attr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub href: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    pub visible: bool,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounding_box: Option<BoundingBox>,
+}
+
+/// Filters for `get_interactive_elements`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InteractiveQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_type: Option<ElementType>,
+    /// Case-insensitive substring match against text/accessible name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub visible_only: bool,
+    /// Max elements to return; server clamps to a sane maximum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// A way to find an element. Exactly one field should be set; the locator
+/// engine reports an error when zero or several are provided, and can try a
+/// fallback chain when asked.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Locator {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub css: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xpath: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessible_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_id: Option<String>,
+    /// Element reference from a previous snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    /// Viewport coordinates (only for coordinate clicks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinates: Option<(f64, f64)>,
+}
+
+impl Locator {
+    pub fn css(selector: impl Into<String>) -> Self {
+        Self {
+            css: Some(selector.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: Some(text.into()),
+            ..Default::default()
+        }
+    }
+
+    /// Number of locator fields that are set.
+    pub fn field_count(&self) -> usize {
+        [
+            self.css.is_some(),
+            self.xpath.is_some(),
+            self.text.is_some(),
+            self.role.is_some(),
+            self.accessible_name.is_some(),
+            self.label.is_some(),
+            self.placeholder.is_some(),
+            self.test_id.is_some(),
+            self.reference.is_some(),
+            self.coordinates.is_some(),
+        ]
+        .iter()
+        .filter(|x| **x)
+        .count()
+    }
+
+    /// Human-readable description of the locator for error messages.
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(v) = &self.css {
+            parts.push(format!("css={v}"));
+        }
+        if let Some(v) = &self.xpath {
+            parts.push(format!("xpath={v}"));
+        }
+        if let Some(v) = &self.text {
+            parts.push(format!("text={v}"));
+        }
+        if let Some(v) = &self.role {
+            parts.push(format!("role={v}"));
+        }
+        if let Some(v) = &self.accessible_name {
+            parts.push(format!("accessible_name={v}"));
+        }
+        if let Some(v) = &self.label {
+            parts.push(format!("label={v}"));
+        }
+        if let Some(v) = &self.placeholder {
+            parts.push(format!("placeholder={v}"));
+        }
+        if let Some(v) = &self.test_id {
+            parts.push(format!("test_id={v}"));
+        }
+        if let Some(v) = &self.reference {
+            parts.push(format!("ref={v}"));
+        }
+        if let Some((x, y)) = &self.coordinates {
+            parts.push(format!("coordinates=({x},{y})"));
+        }
+        if parts.is_empty() {
+            "empty locator".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+/// Image encoding for screenshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenshotFormat {
+    #[default]
+    Png,
+    Jpeg,
+}
+
+impl ScreenshotFormat {
+    pub fn mime(self) -> &'static str {
+        match self {
+            ScreenshotFormat::Png => "image/png",
+            ScreenshotFormat::Jpeg => "image/jpeg",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            ScreenshotFormat::Png => "png",
+            ScreenshotFormat::Jpeg => "jpg",
+        }
+    }
+}
+
+/// Options for screenshots.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenshotOptions {
+    #[serde(default)]
+    pub format: ScreenshotFormat,
+    /// JPEG quality 0-100. Ignored for PNG.
+    #[serde(default = "default_quality")]
+    pub quality: u8,
+    #[serde(default)]
+    pub full_page: bool,
+    /// Optional CSS selector; captures the element's box instead of the page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element: Option<String>,
+    /// Clip region in CSS pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<BoundingBox>,
+}
+
+fn default_quality() -> u8 {
+    80
+}
+
+impl Default for ScreenshotOptions {
+    fn default() -> Self {
+        Self {
+            format: ScreenshotFormat::Png,
+            quality: 80,
+            full_page: false,
+            element: None,
+            clip: None,
+        }
+    }
+}
+
+/// Permission levels an agent can hold on a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Permission {
+    Read,
+    Interact,
+    Download,
+    Network,
+    Admin,
+}
+
+impl Permission {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_uppercase().as_str() {
+            "READ" => Some(Self::Read),
+            "INTERACT" => Some(Self::Interact),
+            "DOWNLOAD" => Some(Self::Download),
+            "NETWORK" => Some(Self::Network),
+            "ADMIN" => Some(Self::Admin),
+            _ => None,
+        }
+    }
+}
+
+/// Policy for downloads.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DownloadPolicy {
+    /// Downloads are denied unless explicitly allowed.
+    #[serde(default)]
+    pub allowed: bool,
+    /// Directory files are written to. Must exist or be creatable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<String>,
+    /// Reject files larger than this many bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    /// Reject files whose extension is not in this list (when non-empty).
+    #[serde(default)]
+    pub allowed_extensions: Vec<String>,
+}
+
+/// Information about an open tab.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TabInfo {
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    pub is_active: bool,
+}
+
+/// Information about an open session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: String,
+    pub owner: String,
+    pub mode: BrowserMode,
+    pub created_at_ms: u64,
+    pub tabs: Vec<TabInfo>,
+    pub suspended: bool,
+}
+
+/// One network event captured by the network engine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkEvent {
+    /// `request` or `response`.
+    pub event: String,
+    pub request_id: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_type: Option<String>,
+    #[serde(default)]
+    pub failed: bool,
+    /// Redacted headers, safe to log.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub headers: std::collections::BTreeMap<String, String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locator_counts_fields() {
+        let l = Locator::css("#a");
+        assert_eq!(l.field_count(), 1);
+        assert_eq!(l.describe(), "css=#a");
+        assert_eq!(Locator::default().field_count(), 0);
+        assert_eq!(Locator::default().describe(), "empty locator");
+    }
+
+    #[test]
+    fn mode_roundtrip() {
+        for m in [
+            BrowserMode::Lightweight,
+            BrowserMode::Full,
+            BrowserMode::Headed,
+        ] {
+            assert_eq!(BrowserMode::parse(m.as_str()), Some(m));
+        }
+        assert!(!BrowserMode::Headed.headless());
+    }
+
+    #[test]
+    fn snapshot_serde_wire_format() {
+        let el = ElementInfo {
+            reference: "e1".into(),
+            element_type: ElementType::Button,
+            tag: "button".into(),
+            text: Some("Sign in".into()),
+            role: Some("button".into()),
+            accessible_name: Some("Sign in".into()),
+            label: None,
+            placeholder: None,
+            name_attr: None,
+            input_type: None,
+            href: None,
+            selector: Some("button.login".into()),
+            visible: true,
+            enabled: true,
+            bounding_box: Some(BoundingBox {
+                x: 100.0,
+                y: 200.0,
+                width: 120.0,
+                height: 40.0,
+            }),
+        };
+        let v = serde_json::to_value(&el).unwrap();
+        assert_eq!(v["ref"], "e1");
+        assert_eq!(v["element_type"], "button");
+        assert_eq!(v["bounding_box"]["width"], 120.0);
+        assert!(v.get("label").is_none(), "None fields are omitted");
+        let back: ElementInfo = serde_json::from_value(v).unwrap();
+        assert_eq!(back, el);
+    }
+}

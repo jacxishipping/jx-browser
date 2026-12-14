@@ -1,0 +1,11 @@
+[package]
+name = "jx-integration"
+description = "End-to-end tests that spawn the shipped jx-browser binary"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+serde_json = { workspace = true }

@@ -1,0 +1,86 @@
+//! Platform path conventions.
+
+use crate::Platform;
+use std::path::PathBuf;
+
+/// Resolved, per-user directories used by JX Browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformPaths {
+    /// Root for profiles, downloads, metadata.
+    pub data: PathBuf,
+    /// Per-session browser profiles.
+    pub profiles: PathBuf,
+    /// Downloaded files.
+    pub downloads: PathBuf,
+    /// Logs.
+    pub logs: PathBuf,
+}
+
+impl PlatformPaths {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            profiles: root.join("profiles"),
+            downloads: root.join("downloads"),
+            logs: root.join("logs"),
+            data: root,
+        }
+    }
+
+    /// Create every directory if missing.
+    pub fn ensure(&self) -> std::io::Result<()> {
+        for d in [&self.data, &self.profiles, &self.downloads, &self.logs] {
+            std::fs::create_dir_all(d)?;
+        }
+        Ok(())
+    }
+}
+
+/// Default data directory:
+/// - Linux/macOS: `$XDG_DATA_HOME/jx-browser` or `~/.local/share/jx-browser`
+/// - Windows: `%LOCALAPPDATA%\jx-browser`
+pub fn data_dir() -> PathBuf {
+    match Platform::current() {
+        Platform::Windows => std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("jx-browser"),
+        _ => {
+            if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+                PathBuf::from(xdg).join("jx-browser")
+            } else if let Some(home) = std::env::var_os("HOME") {
+                PathBuf::from(home).join(".local/share/jx-browser")
+            } else {
+                PathBuf::from(".jx-browser")
+            }
+        }
+    }
+}
+
+/// Executable file name with platform extension.
+pub fn executable_name(base: &str) -> String {
+    if Platform::current() == Platform::Windows {
+        format!("{base}.exe")
+    } else {
+        base.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_are_under_root() {
+        let p = PlatformPaths::new(PathBuf::from("/tmp/jx"));
+        assert_eq!(p.profiles, PathBuf::from("/tmp/jx/profiles"));
+        assert_eq!(p.downloads, PathBuf::from("/tmp/jx/downloads"));
+    }
+
+    #[test]
+    fn data_dir_is_absolute_when_home_is_set() {
+        // HOME is set in every normal test environment.
+        if std::env::var_os("HOME").is_some() {
+            assert!(data_dir().is_absolute());
+        }
+    }
+}

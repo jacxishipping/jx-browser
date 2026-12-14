@@ -1,0 +1,14 @@
+[package]
+name = "jx-network"
+description = "Network monitoring, header redaction and navigation policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+jx-core = { workspace = true }
+jx-cdp = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

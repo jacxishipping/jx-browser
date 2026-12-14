@@ -1,0 +1,804 @@
+//! MCP server over stdio: newline-delimited JSON-RPC 2.0.
+//!
+//! Implements the Model Context Protocol subset agents need:
+//! `initialize`, `ping`, `tools/list`, `tools/call`.
+//!
+//! Every tool call is authorized against the session's permission level and
+//! every result is plain JSON (images are returned as base64 content blocks).
+//! Tool input schemas are declared in `tools()` and validated by the
+//! individual tool handlers.
+
+use jx_core::{
+    ElementType, InteractiveQuery, JxResult, Locator, Permission, ScreenshotFormat,
+    ScreenshotOptions,
+};
+use jx_permission::guard::Operation;
+use jx_platform::discover_chromium;
+use jx_session::browser::{Browser, BrowserHandle};
+use serde_json::{json, Value};
+use std::io::{BufRead, Write};
+use std::time::Duration;
+
+const PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// One MCP tool definition.
+pub struct ToolDef {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub input_schema: Value,
+}
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false })
+}
+
+fn session_id_prop() -> Value {
+    json!({ "type": "string", "description": "Session id returned by browser_launch" })
+}
+
+/// The full tool catalog.
+pub fn tools() -> Vec<ToolDef> {
+    let sid = session_id_prop();
+    vec![
+        ToolDef {
+            name: "browser_launch",
+            description: "Launch a new isolated browser session for the calling agent.",
+            input_schema: obj(json!({
+                "mode": { "type": "string", "enum": ["lightweight", "full", "headed"], "description": "Execution profile" },
+                "owner": { "type": "string", "description": "Agent id that owns the session" },
+                "permission": { "type": "string", "enum": ["READ","INTERACT","DOWNLOAD","NETWORK","ADMIN"], "description": "Permission level granted to the owner" }
+            }), &[]),
+        },
+        ToolDef {
+            name: "browser_close",
+            description: "Close a session and shut down its browser process.",
+            input_schema: obj(json!({ "session_id": sid }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_navigate",
+            description: "Navigate the active tab and wait for load.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "url": { "type": "string" } }), &["session_id", "url"]),
+        },
+        ToolDef {
+            name: "browser_back",
+            description: "Go back in history.",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_forward",
+            description: "Go forward in history.",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_new_tab",
+            description: "Open a new tab in the session.",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_close_tab",
+            description: "Close a tab (not the last one).",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "tab_id": { "type": "string" } }), &["session_id", "tab_id"]),
+        },
+        ToolDef {
+            name: "browser_list_tabs",
+            description: "List the session's tabs with url and title.",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_click",
+            description: "Click an element. Provide at least one locator field.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "locator": locator_schema() }), &["session_id", "locator"]),
+        },
+        ToolDef {
+            name: "browser_type",
+            description: "Type text into an element without clearing it first.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "locator": locator_schema(), "text": { "type": "string" } }), &["session_id", "locator", "text"]),
+        },
+        ToolDef {
+            name: "browser_fill",
+            description: "Clear an input and fill it with text.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "locator": locator_schema(), "text": { "type": "string" } }), &["session_id", "locator", "text"]),
+        },
+        ToolDef {
+            name: "browser_scroll",
+            description: "Scroll the window by dx/dy pixels, or scroll an element into view.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "selector": { "type": "string" }, "dx": { "type": "number" }, "dy": { "type": "number" } }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_press_key",
+            description: "Press a key: Enter, Tab, Escape, ArrowDown, a single character...",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "key": { "type": "string" } }), &["session_id", "key"]),
+        },
+        ToolDef {
+            name: "browser_hover",
+            description: "Move the mouse over an element.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "locator": locator_schema() }), &["session_id", "locator"]),
+        },
+        ToolDef {
+            name: "browser_screenshot",
+            description: "Capture the viewport, full page or an element. Returns a PNG/JPEG image content block.",
+            input_schema: obj(json!({
+                "session_id": session_id_prop(),
+                "format": { "type": "string", "enum": ["png", "jpeg"] },
+                "quality": { "type": "integer", "minimum": 0, "maximum": 100 },
+                "full_page": { "type": "boolean" },
+                "element": { "type": "string", "description": "CSS selector to capture" }
+            }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_get_dom",
+            description: "Serialized HTML of the document or of a selector.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "selector": { "type": "string" } }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_get_accessibility_tree",
+            description: "Simplified accessibility tree (role, name, value).",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_get_interactive_elements",
+            description: "Interactive elements with stable refs, bounding boxes and metadata.",
+            input_schema: obj(json!({
+                "session_id": session_id_prop(),
+                "element_type": { "type": "string", "enum": ["button","link","input","textarea","select","checkbox","radio","dialog","navigation","form","custom","other"] },
+                "text": { "type": "string", "description": "Case-insensitive substring filter" },
+                "visible_only": { "type": "boolean" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+            }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_extract_text",
+            description: "Visible text of the page (innerText).",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "selector": { "type": "string" } }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_extract_links",
+            description: "All links with text and absolute href.",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_extract_tables",
+            description: "Tables as arrays of rows (header cells included).",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_get_network_logs",
+            description: "Recorded network events (requests, responses, failures, websockets). Header values are redacted.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "clear": { "type": "boolean" } }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_get_console_logs",
+            description: "Console messages and page exceptions captured so far.",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_download",
+            description: "Click a download link and wait for the file. Requires DOWNLOAD permission and an allowed download policy.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "locator": locator_schema() }), &["session_id", "locator"]),
+        },
+        ToolDef {
+            name: "browser_get_status",
+            description: "Status of one session (or all sessions when session_id is omitted).",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &[]),
+        },
+    ]
+}
+
+fn locator_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Element locator: set at least one field. Multiple fields are tried in a fixed fallback order.",
+        "properties": {
+            "css": { "type": "string" },
+            "xpath": { "type": "string" },
+            "text": { "type": "string" },
+            "role": { "type": "string" },
+            "accessible_name": { "type": "string" },
+            "label": { "type": "string" },
+            "placeholder": { "type": "string" },
+            "test_id": { "type": "string" },
+            "ref": { "type": "string" },
+            "coordinates": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+        },
+        "additionalProperties": false
+    })
+}
+
+/// Handle one `tools/call` request. Returns (content blocks, is_error).
+pub fn call_tool(browser: &mut Browser, name: &str, args: &Value) -> (Vec<Value>, bool) {
+    match call_tool_inner(browser, name, args) {
+        Ok(content) => (content, false),
+        Err(e) => (vec![json!({ "type": "text", "text": e.to_string() })], true),
+    }
+}
+
+fn require_str<'a>(args: &'a Value, key: &str) -> JxResult<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| jx_core::JxError::invalid_argument(format!("missing string argument {key}")))
+}
+
+fn parse_locator(args: &Value) -> JxResult<Locator> {
+    let v = args
+        .get("locator")
+        .ok_or_else(|| jx_core::JxError::invalid_argument("missing locator"))?;
+    let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    let coordinates = v
+        .get("coordinates")
+        .and_then(Value::as_array)
+        .and_then(|a| Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?)));
+    let loc = Locator {
+        css: s("css"),
+        xpath: s("xpath"),
+        text: s("text"),
+        role: s("role"),
+        accessible_name: s("accessible_name"),
+        label: s("label"),
+        placeholder: s("placeholder"),
+        test_id: s("test_id"),
+        reference: s("ref"),
+        coordinates,
+    };
+    if loc.field_count() == 0 {
+        return Err(jx_core::JxError::invalid_argument(
+            "locator must set at least one field",
+        ));
+    }
+    Ok(loc)
+}
+
+fn text(v: impl Into<String>) -> Vec<Value> {
+    vec![json!({ "type": "text", "text": v.into() })]
+}
+
+fn json_text(v: &Value) -> Vec<Value> {
+    text(v.to_string())
+}
+
+fn call_tool_inner(browser: &mut Browser, name: &str, args: &Value) -> JxResult<Vec<Value>> {
+    // browser_launch and browser_get_status (all) need no session id.
+    if name == "browser_launch" {
+        let owner = args
+            .get("owner")
+            .and_then(Value::as_str)
+            .unwrap_or("mcp-agent");
+        let session = browser.new_session(owner)?;
+        let permission = args
+            .get("permission")
+            .and_then(Value::as_str)
+            .and_then(Permission::parse);
+        if let Some(p) = permission {
+            session.grant = jx_permission::AgentGrant::new(owner, p);
+        }
+        if let Some(mode) = args
+            .get("mode")
+            .and_then(Value::as_str)
+            .and_then(jx_core::BrowserMode::parse)
+        {
+            session.mode = mode;
+        }
+        let id = session.id.to_string();
+        return Ok(json_text(
+            &json!({ "session_id": id, "mode": session.mode }),
+        ));
+    }
+    if name == "browser_get_status" && args.get("session_id").and_then(Value::as_str).is_none() {
+        let list = browser.list();
+        return Ok(json_text(&serde_json::to_value(list)?));
+    }
+
+    let session_id_str = require_str(args, "session_id")?;
+    let session_id = jx_core::SessionId::parse(session_id_str)
+        .ok_or_else(|| jx_core::JxError::invalid_argument("invalid session_id"))?;
+    // The MCP server acts for the session owner by default.
+    let agent = args
+        .get("agent")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            browser
+                .sessions
+                .get(&session_id)
+                .map(|s| s.owner.clone())
+                .unwrap_or_default()
+        });
+
+    match name {
+        "browser_close" => {
+            browser.get(&session_id, &agent, Operation::ManageSession)?;
+            browser.close_session(&session_id, Duration::from_secs(5))?;
+            Ok(text("closed"))
+        }
+        "browser_navigate" => {
+            let url = require_str(args, "url")?.to_string();
+            let s = browser.get(&session_id, &agent, Operation::Navigate)?;
+            let page = s.active()?;
+            page.goto(&url)?;
+            let (title, current) = (page.title()?, page.url()?);
+            Ok(json_text(&json!({ "url": current, "title": title })))
+        }
+        "browser_back" => {
+            let s = browser.get(&session_id, &agent, Operation::Navigate)?;
+            let page = s.active()?;
+            page.back()?;
+            Ok(json_text(&json!({ "url": page.url()? })))
+        }
+        "browser_forward" => {
+            let s = browser.get(&session_id, &agent, Operation::Navigate)?;
+            let page = s.active()?;
+            page.forward()?;
+            Ok(json_text(&json!({ "url": page.url()? })))
+        }
+        "browser_new_tab" => {
+            // Opening a tab is page-level browsing, not session administration.
+            browser.get(&session_id, &agent, Operation::Navigate)?;
+            let exe = browser.handle.binary.path.clone();
+            let policy = browser.handle.policy.clone();
+            let mut opts = jx_session::session::SessionOptions::new(
+                agent.clone(),
+                exe,
+                std::env::temp_dir().join("jx-mcp-unused"),
+            );
+            opts.policy = policy;
+            let s = browser.sessions.get_mut(&session_id).expect("checked");
+            s.new_page(&opts)?;
+            Ok(json_text(
+                &json!({ "tab_id": s.pages.last().map(|p| p.id.to_string()) }),
+            ))
+        }
+        "browser_close_tab" => {
+            let tab = require_str(args, "tab_id")?.to_string();
+            let s = browser.get(&session_id, &agent, Operation::Navigate)?;
+            s.close_page(&tab)?;
+            Ok(text("closed"))
+        }
+        "browser_list_tabs" => {
+            let s = browser.get(&session_id, &agent, Operation::GetStatus)?;
+            let info = s.info();
+            Ok(json_text(&serde_json::to_value(info.tabs)?))
+        }
+        "browser_click" => {
+            let loc = parse_locator(args)?;
+            let s = browser.get(&session_id, &agent, Operation::Click)?;
+            let out = s.active()?.click(&loc)?;
+            Ok(json_text(
+                &json!({ "clicked": out.element, "strategy": out.strategy }),
+            ))
+        }
+        "browser_type" => {
+            let loc = parse_locator(args)?;
+            let txt = require_str(args, "text")?.to_string();
+            let s = browser.get(&session_id, &agent, Operation::Type)?;
+            let out = s.active()?.type_text(&loc, &txt)?;
+            Ok(json_text(&json!({ "element": out.element })))
+        }
+        "browser_fill" => {
+            let loc = parse_locator(args)?;
+            let txt = require_str(args, "text")?.to_string();
+            let s = browser.get(&session_id, &agent, Operation::Fill)?;
+            let out = s.active()?.fill(&loc, &txt)?;
+            Ok(json_text(&json!({ "element": out.element })))
+        }
+        "browser_scroll" => {
+            let selector = args
+                .get("selector")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let dx = args.get("dx").and_then(Value::as_f64).unwrap_or(0.0);
+            let dy = args.get("dy").and_then(Value::as_f64).unwrap_or(0.0);
+            let s = browser.get(&session_id, &agent, Operation::Scroll)?;
+            s.active()?.scroll(selector.as_deref(), dx, dy)?;
+            Ok(text("scrolled"))
+        }
+        "browser_press_key" => {
+            let key = require_str(args, "key")?.to_string();
+            let s = browser.get(&session_id, &agent, Operation::Press)?;
+            s.active()?.press(&key)?;
+            Ok(text("pressed"))
+        }
+        "browser_hover" => {
+            let loc = parse_locator(args)?;
+            let s = browser.get(&session_id, &agent, Operation::Hover)?;
+            let out = s.active()?.hover(&loc)?;
+            Ok(json_text(&json!({ "element": out.element })))
+        }
+        "browser_screenshot" => {
+            let opts = ScreenshotOptions {
+                format: match args.get("format").and_then(Value::as_str) {
+                    Some("jpeg") => ScreenshotFormat::Jpeg,
+                    _ => ScreenshotFormat::Png,
+                },
+                quality: args.get("quality").and_then(Value::as_u64).unwrap_or(80) as u8,
+                full_page: args
+                    .get("full_page")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                element: args
+                    .get("element")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                clip: None,
+            };
+            let s = browser.get(&session_id, &agent, Operation::Screenshot)?;
+            let (bytes, mime) = s.active()?.screenshot(&opts)?;
+            let encoded = base64_encode(&bytes);
+            Ok(vec![
+                json!({ "type": "image", "data": encoded, "mimeType": mime }),
+            ])
+        }
+        "browser_get_dom" => {
+            let selector = args
+                .get("selector")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let s = browser.get(&session_id, &agent, Operation::GetDom)?;
+            let html = s.active()?.get_dom(selector.as_deref())?;
+            Ok(text(html))
+        }
+        "browser_get_accessibility_tree" => {
+            let s = browser.get(&session_id, &agent, Operation::GetAccessibilityTree)?;
+            let tree = s.active()?.get_accessibility_tree()?;
+            Ok(json_text(&tree))
+        }
+        "browser_get_interactive_elements" => {
+            let query = InteractiveQuery {
+                element_type: args
+                    .get("element_type")
+                    .and_then(Value::as_str)
+                    .map(ElementType::parse),
+                text: args.get("text").and_then(Value::as_str).map(str::to_string),
+                visible_only: args
+                    .get("visible_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                limit: args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|l| l as usize),
+            };
+            let s = browser.get(&session_id, &agent, Operation::GetInteractiveElements)?;
+            let elements = s.active()?.get_interactive_elements(&query)?;
+            Ok(json_text(&serde_json::to_value(elements)?))
+        }
+        "browser_extract_text" => {
+            let selector = args
+                .get("selector")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let s = browser.get(&session_id, &agent, Operation::GetText)?;
+            let txt = match selector {
+                Some(sel) => jx_dom::dom::get_text(&mut s.active()?.conn, Some(&sel))?,
+                None => s.active()?.text()?,
+            };
+            Ok(text(txt))
+        }
+        "browser_extract_links" => {
+            let s = browser.get(&session_id, &agent, Operation::GetDom)?;
+            let links = s.active()?.get_links()?;
+            Ok(json_text(&serde_json::to_value(links)?))
+        }
+        "browser_extract_tables" => {
+            let s = browser.get(&session_id, &agent, Operation::GetDom)?;
+            let v = s.active()?.evaluate(
+                "Array.from(document.querySelectorAll('table')).map(t => Array.from(t.rows).map(r => Array.from(r.cells).map(c => (c.innerText||'').trim())))",
+            )?;
+            Ok(json_text(&v))
+        }
+        "browser_get_network_logs" => {
+            let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
+            let s = browser.get(&session_id, &agent, Operation::GetNetworkLogs)?;
+            let events = s.active()?.network_events();
+            if clear {
+                s.active()?.clear_network_log();
+            }
+            Ok(json_text(&serde_json::to_value(events)?))
+        }
+        "browser_get_console_logs" => {
+            let s = browser.get(&session_id, &agent, Operation::GetDom)?;
+            let logs = s.active()?.console_logs();
+            Ok(json_text(&serde_json::to_value(logs)?))
+        }
+        "browser_download" => {
+            let loc = parse_locator(args)?;
+            let s = browser.get(&session_id, &agent, Operation::Download)?;
+            let page = s.active()?;
+            let out = page.click(&loc)?;
+            let dir = browser.handle.paths.downloads.clone();
+            let before: std::collections::BTreeSet<_> = std::fs::read_dir(&dir)
+                .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
+                .unwrap_or_default();
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                std::thread::sleep(Duration::from_millis(250));
+                let now: std::collections::BTreeSet<_> = std::fs::read_dir(&dir)
+                    .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
+                    .unwrap_or_default();
+                if let Some(new) = now.difference(&before).next() {
+                    let path = dir.join(new);
+                    // Chromium writes `.crdownload` while in progress.
+                    if !new.to_string_lossy().ends_with(".crdownload") {
+                        return Ok(json_text(
+                            &json!({ "element": out.element, "file": path.display().to_string() }),
+                        ));
+                    }
+                }
+                if std::time::Instant::now() > deadline {
+                    return Err(jx_core::JxError::new(
+                        jx_core::ErrorKind::Timeout,
+                        "download did not complete within 30s",
+                    ));
+                }
+            }
+        }
+        "browser_get_status" => {
+            let s = browser.get(&session_id, &agent, Operation::GetStatus)?;
+            let info = s.info();
+            Ok(json_text(&serde_json::to_value(info)?))
+        }
+        other => Err(jx_core::JxError::invalid_argument(format!(
+            "unknown tool: {other}"
+        ))),
+    }
+}
+
+/// Standard base64 encoder.
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Build the default MCP browser from the environment.
+pub fn default_browser() -> JxResult<Browser> {
+    let binary = discover_chromium(None)?;
+    let paths = jx_session::browser::default_paths();
+    let policy = jx_network::policy::NavigationPolicy::new(jx_core::NetworkPolicy::default());
+    let handle = BrowserHandle {
+        binary,
+        paths,
+        no_sandbox: std::env::var("JX_BROWSER_NO_SANDBOX")
+            .map(|v| v == "1")
+            .unwrap_or(false),
+        optimization: jx_core::OptimizationConfig::default(),
+        policy,
+        navigation_timeout: Duration::from_secs(30),
+        action_timeout: Duration::from_secs(10),
+        default_mode: jx_core::BrowserMode::Lightweight,
+    };
+    Browser::new(handle)
+}
+
+/// Handle one JSON-RPC message. `None` means no response (notification).
+pub fn handle_message(browser: &mut Browser, msg: &Value) -> Option<Value> {
+    let id = msg.get("id").cloned();
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    // Notifications (no id) are never answered.
+    let id = id?;
+    let reply = |result: Value| json!({ "jsonrpc": "2.0", "id": id.clone(), "result": result });
+    let error = |code: i64, message: String| json!({ "jsonrpc": "2.0", "id": id.clone(), "error": { "code": code, "message": message } });
+    match method {
+        "initialize" => Some(reply(json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": { "tools": { "listChanged": false } },
+            "serverInfo": { "name": "jx-browser", "version": env!("CARGO_PKG_VERSION") }
+        }))),
+        "ping" => Some(reply(json!({}))),
+        "tools/list" => {
+            let list: Vec<Value> = tools()
+                .into_iter()
+                .map(|t| json!({ "name": t.name, "description": t.description, "inputSchema": t.input_schema }))
+                .collect();
+            Some(reply(json!({ "tools": list })))
+        }
+        "tools/call" => {
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return Some(error(-32602, "tools/call requires params.name".into()));
+            };
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            let (content, is_error) = call_tool(browser, name, &args);
+            Some(reply(json!({ "content": content, "isError": is_error })))
+        }
+        other => Some(error(-32601, format!("method not found: {other}"))),
+    }
+}
+
+/// Serve MCP over stdin/stdout until EOF.
+pub fn serve_stdio() -> JxResult<()> {
+    let mut browser = default_browser()?;
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let msg: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = json!({ "jsonrpc": "2.0", "id": Value::Null, "error": { "code": -32700, "message": format!("parse error: {e}") } });
+                writeln!(stdout, "{err}")?;
+                stdout.flush()?;
+                continue;
+            }
+        };
+        if let Some(reply) = handle_message(&mut browser, &msg) {
+            writeln!(stdout, "{reply}")?;
+            stdout.flush()?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_known_vectors() {
+        assert_eq!(base64_encode(b"hello world"), "aGVsbG8gd29ybGQ=");
+        assert_eq!(base64_encode(b"\x89PNG\r\n\x1a\n"), "iVBORw0KGgo=");
+        assert_eq!(base64_encode(b"a"), "YQ==");
+        assert_eq!(base64_encode(b"ab"), "YWI=");
+        // Roundtrip against the decoder in jx-session.
+        for data in [
+            b"".as_slice(),
+            b"a",
+            b"ab",
+            b"abc",
+            b"hello world",
+            &[0u8, 255, 128, 1],
+        ] {
+            assert_eq!(
+                jx_session::page::base64_decode(&base64_encode(data)).unwrap(),
+                data
+            );
+        }
+    }
+
+    #[test]
+    fn initialize_and_ping_roundtrip() {
+        let mut b = test_browser();
+        let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+        let reply = handle_message(&mut b, &init).unwrap();
+        assert_eq!(reply["result"]["serverInfo"]["name"], "jx-browser");
+        assert_eq!(reply["result"]["protocolVersion"], PROTOCOL_VERSION);
+        let ping = json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" });
+        assert_eq!(handle_message(&mut b, &ping).unwrap()["result"], json!({}));
+    }
+
+    #[test]
+    fn notifications_get_no_reply() {
+        let mut b = test_browser();
+        let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        assert!(handle_message(&mut b, &notif).is_none());
+    }
+
+    #[test]
+    fn unknown_method_is_32601() {
+        let mut b = test_browser();
+        let msg = json!({ "jsonrpc": "2.0", "id": 3, "method": "nope" });
+        let reply = handle_message(&mut b, &msg).unwrap();
+        assert_eq!(reply["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn tools_list_has_unique_names_and_schemas() {
+        let list = tools();
+        let mut names: Vec<&str> = list.iter().map(|t| t.name).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), list.len(), "tool names are unique");
+        for t in &list {
+            assert_eq!(
+                t.input_schema["type"], "object",
+                "{} schema is an object",
+                t.name
+            );
+            assert!(
+                t.input_schema["properties"].is_object(),
+                "{} has properties",
+                t.name
+            );
+            assert!(!t.description.is_empty());
+        }
+        // The spec's core tool set is present.
+        for required in [
+            "browser_launch",
+            "browser_close",
+            "browser_navigate",
+            "browser_click",
+            "browser_fill",
+            "browser_screenshot",
+            "browser_get_dom",
+            "browser_get_accessibility_tree",
+            "browser_get_interactive_elements",
+            "browser_extract_text",
+            "browser_extract_links",
+            "browser_extract_tables",
+            "browser_get_network_logs",
+            "browser_get_console_logs",
+            "browser_download",
+            "browser_get_status",
+        ] {
+            assert!(names.contains(&required), "missing tool {required}");
+        }
+    }
+
+    #[test]
+    fn invalid_locator_is_rejected_before_any_browser_work() {
+        let err = parse_locator(&json!({ "locator": {} })).unwrap_err();
+        assert_eq!(err.kind, jx_core::ErrorKind::InvalidArgument);
+        let err = parse_locator(&json!({})).unwrap_err();
+        assert_eq!(err.kind, jx_core::ErrorKind::InvalidArgument);
+        let loc =
+            parse_locator(&json!({ "locator": { "css": "#a", "coordinates": [10, 20] } })).unwrap();
+        assert_eq!(loc.field_count(), 2);
+        assert_eq!(loc.coordinates, Some((10.0, 20.0)));
+    }
+
+    #[test]
+    fn missing_session_id_is_invalid_argument() {
+        let mut b = test_browser();
+        let (content, is_error) = call_tool(&mut b, "browser_navigate", &json!({}));
+        assert!(is_error);
+        assert!(content[0]["text"].as_str().unwrap().contains("session_id"));
+    }
+
+    #[test]
+    fn unknown_session_is_not_found() {
+        let mut b = test_browser();
+        let (content, is_error) = call_tool(
+            &mut b,
+            "browser_navigate",
+            &json!({ "session_id": "ses_doesnotexist", "url": "https://example.com" }),
+        );
+        assert!(is_error);
+        assert!(content[0]["text"].as_str().unwrap().contains("no session"));
+    }
+
+    /// A browser manager with no launched browser (tools that need Chromium
+    /// are not exercised here; real-browser tests live in jx-session).
+    fn test_browser() -> Browser {
+        let binary = jx_platform::chromium::ChromiumBinary {
+            path: "/nonexistent/chrome".into(),
+            source: jx_platform::chromium::DiscoverySource::Explicit,
+            version: None,
+        };
+        let paths = jx_platform::PlatformPaths::new(
+            std::env::temp_dir().join(format!("jx-mcp-test-{}", std::process::id())),
+        );
+        let handle = BrowserHandle {
+            binary,
+            paths,
+            no_sandbox: true,
+            optimization: jx_core::OptimizationConfig::default(),
+            policy: jx_network::policy::NavigationPolicy::new(jx_core::NetworkPolicy::default()),
+            navigation_timeout: Duration::from_secs(5),
+            action_timeout: Duration::from_secs(5),
+            default_mode: jx_core::BrowserMode::Lightweight,
+        };
+        Browser::new(handle).unwrap()
+    }
+}

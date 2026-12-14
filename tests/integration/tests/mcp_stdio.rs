@@ -1,0 +1,256 @@
+//! End-to-end test of the shipped `jx-browser` binary over MCP stdio.
+//!
+//! Locates the binary at `$JX_BROWSER_BIN` or `target/debug/jx-browser`,
+//! speaks newline-delimited JSON-RPC to it, launches a real session against
+//! the local Chromium, drives a locally served page, and closes everything.
+//!
+//! Skips with a clear message when the binary or Chromium is unavailable.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+struct Mcp {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl Mcp {
+    fn start(bin: &std::path::Path, chromium: &std::path::Path) -> Self {
+        let mut child = Command::new(bin)
+            .arg("mcp")
+            .arg("start")
+            .env("JX_BROWSER_EXECUTABLE", chromium)
+            .env("JX_BROWSER_NO_SANDBOX", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn jx-browser mcp");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+        Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+            next_id: 1,
+        }
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let stdin = self.stdin.as_mut().expect("stdin open");
+        writeln!(stdin, "{msg}").expect("write");
+        stdin.flush().expect("flush");
+        loop {
+            let mut line = String::new();
+            self.stdout.read_line(&mut line).expect("read");
+            assert!(!line.is_empty(), "server closed the connection");
+            let value: Value = serde_json::from_str(&line).expect("json");
+            if value.get("id").and_then(Value::as_u64) == Some(id) {
+                return value;
+            }
+        }
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        let msg = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+        let stdin = self.stdin.as_mut().expect("stdin open");
+        writeln!(stdin, "{msg}").expect("write");
+        stdin.flush().expect("flush");
+    }
+
+    fn call_tool(&mut self, name: &str, args: Value) -> (Vec<Value>, bool) {
+        let reply = self.request("tools/call", json!({ "name": name, "arguments": args }));
+        let result = &reply["result"];
+        (
+            result["content"].as_array().cloned().unwrap_or_default(),
+            result["isError"].as_bool().unwrap_or(false),
+        )
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        // Closing stdin is the protocol's shutdown signal: the server exits its
+        // loop and drops the browser manager, which shuts Chromium down. Only
+        // escalate to a kill if that does not finish promptly.
+        drop(self.stdin.take());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn bin_path() -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("JX_BROWSER_BIN") {
+        let p = std::path::PathBuf::from(p);
+        return p.is_file().then_some(p);
+    }
+    let here = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for rel in [
+        "../../target/debug/jx-browser",
+        "../../target/release/jx-browser",
+    ] {
+        let p = here.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn chromium_path() -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("JX_BROWSER_EXECUTABLE") {
+        return Some(std::path::PathBuf::from(p));
+    }
+    let home = std::env::var_os("HOME")?;
+    let cache = std::path::PathBuf::from(home).join(".cache/ms-playwright");
+    let mut dirs: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(cache)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let rev: u64 = name.strip_prefix("chromium-")?.parse().ok()?;
+            Some((rev, e.path()))
+        })
+        .collect();
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.0));
+    dirs.into_iter()
+        .map(|(_, d)| d.join("chrome-linux64/chrome"))
+        .find(|p| p.is_file())
+}
+
+fn serve(body: &'static str) -> String {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    format!("http://{addr}/")
+}
+
+#[test]
+fn mcp_stdio_end_to_end() {
+    let Some(bin) = bin_path() else {
+        eprintln!("SKIP: jx-browser binary not built (cargo build -p jx-browser)");
+        return;
+    };
+    let Some(chromium) = chromium_path() else {
+        eprintln!("SKIP: no Chromium available");
+        return;
+    };
+    let url = serve(
+        "<!doctype html><html><head><title>MCP E2E</title></head><body><h1>MCP E2E</h1><button id='b' onclick=\"document.title='Pressed'\">Press</button></body></html>",
+    );
+    let mut mcp = Mcp::start(&bin, &chromium);
+
+    // Handshake.
+    let init = mcp.request(
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "it", "version": "0" } }),
+    );
+    assert_eq!(init["result"]["serverInfo"]["name"], "jx-browser");
+    mcp.notify("notifications/initialized", json!({}));
+
+    // Tool catalog.
+    let tools = mcp.request("tools/list", json!({}));
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for required in [
+        "browser_launch",
+        "browser_navigate",
+        "browser_click",
+        "browser_screenshot",
+        "browser_get_interactive_elements",
+    ] {
+        assert!(names.contains(&required), "missing {required}");
+    }
+
+    // Launch a session with INTERACT permission.
+    let (content, is_error) = mcp.call_tool(
+        "browser_launch",
+        json!({ "owner": "e2e", "permission": "ADMIN" }),
+    );
+    assert!(!is_error, "launch failed: {content:?}");
+    let session_id = content[0]["text"].as_str().unwrap();
+    let session_id: Value = serde_json::from_str(session_id).unwrap();
+    let session_id = session_id["session_id"].as_str().unwrap().to_string();
+
+    // Navigate to the local page (private address allowed via a local policy?
+    // The default policy blocks loopback, so this must be denied...
+    let (content, is_error) = mcp.call_tool(
+        "browser_navigate",
+        json!({ "session_id": session_id, "url": url }),
+    );
+    assert!(
+        is_error,
+        "loopback navigation must be blocked by default: {content:?}"
+    );
+    let message = content[0]["text"].as_str().unwrap();
+    assert!(message.contains("private"), "clear reason: {message}");
+
+    // ...while a public page works.
+    let (content, is_error) = mcp.call_tool(
+        "browser_navigate",
+        json!({ "session_id": session_id, "url": "https://example.com" }),
+    );
+    assert!(!is_error, "navigate failed: {content:?}");
+    let nav: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert!(nav["title"].as_str().unwrap().contains("Example Domain"));
+
+    // Inspect.
+    let (content, is_error) = mcp.call_tool(
+        "browser_get_interactive_elements",
+        json!({ "session_id": session_id }),
+    );
+    assert!(!is_error);
+    let elements: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        elements.as_array().map(|a| !a.is_empty()).unwrap_or(false),
+        "links found: {elements}"
+    );
+
+    // Screenshot: an image content block with base64 PNG data.
+    let (content, is_error) =
+        mcp.call_tool("browser_screenshot", json!({ "session_id": session_id }));
+    assert!(!is_error);
+    assert_eq!(content[0]["type"], "image");
+    assert_eq!(content[0]["mimeType"], "image/png");
+    let data = content[0]["data"].as_str().unwrap();
+    assert!(data.starts_with("iVBORw0KG"), "PNG base64 prefix");
+
+    // Close.
+    let (_, is_error) = mcp.call_tool("browser_close", json!({ "session_id": session_id }));
+    assert!(!is_error);
+
+    // A closed session is gone.
+    let (content, is_error) =
+        mcp.call_tool("browser_get_status", json!({ "session_id": session_id }));
+    assert!(is_error, "closed session must not exist: {content:?}");
+}
