@@ -104,6 +104,7 @@ pub fn wait_group_gone(pid: u32, timeout: std::time::Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::process::CommandExt;
 
     #[cfg(unix)]

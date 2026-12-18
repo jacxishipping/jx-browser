@@ -79,9 +79,13 @@ fn spawn_navigate_and_read_title() -> JxResult<()> {
     )?;
     assert_eq!(result["result"]["value"], "JX Test Page");
 
-    let metrics = browser.metrics().expect("metrics on linux");
-    assert!(metrics.rss_mb() > 10.0, "browser uses memory: {metrics:?}");
-    assert!(metrics.processes >= 1);
+    // Resource accounting reads /proc and is Linux-only; other platforms
+    // report it as unavailable rather than as zero usage.
+    if cfg!(target_os = "linux") {
+        let metrics = browser.metrics().expect("metrics on linux");
+        assert!(metrics.rss_mb() > 10.0, "browser uses memory: {metrics:?}");
+        assert!(metrics.processes >= 1);
+    }
 
     conn.close();
     browser.shutdown(Duration::from_secs(5))?;
