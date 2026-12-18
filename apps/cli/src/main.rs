@@ -259,7 +259,19 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> JxResult<()> {
             copy_dir(&src, &dst)?;
         } else if ft.is_symlink() {
             let target = std::fs::read_link(&src)?;
-            std::os::unix::fs::symlink(target, &dst)?;
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&target, &dst)?;
+            }
+            #[cfg(not(unix))]
+            {
+                // Creating symlinks on Windows needs privileges; copy instead.
+                if target.is_dir() {
+                    copy_dir(&target, &dst)?;
+                } else {
+                    std::fs::copy(&target, &dst)?;
+                }
+            }
         } else {
             std::fs::copy(&src, &dst)?;
         }

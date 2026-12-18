@@ -83,8 +83,10 @@ pub fn fill(
     if clear_first {
         // Select all + delete works for inputs, textareas and contenteditable.
         // CDP modifiers: Alt=1, Ctrl=2, Meta=4, Shift=8. macOS uses Cmd (Meta).
+        // `commands` performs the editing action natively, so this does not
+        // depend on the platform's select-all shortcut (Ctrl+A vs Cmd+A).
         let select_all = if cfg!(target_os = "macos") { 4 } else { 2 };
-        conn.call("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": select_all }))?;
+        conn.call("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": select_all, "commands": ["selectAll"] }))?;
         conn.call("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": select_all }))?;
         press_key(conn, "Backspace")?;
     }

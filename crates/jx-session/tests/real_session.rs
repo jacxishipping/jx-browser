@@ -23,27 +23,32 @@ fn serve(routes: &'static [(&'static str, &'static str)]) -> String {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
-            let mut buf = [0u8; 8192];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]).to_string();
-            let path = req
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
-                .unwrap_or("/")
-                .to_string();
-            let path = path.split('?').next().unwrap_or("/");
-            let body = routes
-                .iter()
-                .find(|(p, _)| *p == path)
-                .map(|(_, b)| *b)
-                .unwrap_or("<!doctype html><title>404</title><h1>not found</h1>");
-            let response = format!(
+            // Serve each connection on its own thread: Chromium opens
+            // speculative connections that send nothing, which would
+            // otherwise stall every later request.
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let path = path.split('?').next().unwrap_or("/");
+                let body = routes
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .map(|(_, b)| *b)
+                    .unwrap_or("<!doctype html><title>404</title><h1>not found</h1>");
+                let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
-            let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(response.as_bytes());
+            });
         }
     });
     format!("http://{addr}")
