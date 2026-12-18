@@ -47,20 +47,45 @@ fn browser(name: &str) -> Option<Browser> {
     Some(Browser::new(handle).expect("browser"))
 }
 
-/// Bind on port 0, start the server on a background thread, return its address.
-fn start_server(b: Browser, token: Option<&str>) -> SocketAddr {
+/// Owns a running server; on drop it stops the accept loop and waits for the
+/// port to close so the browser process is reaped before the test ends.
+struct ServerHandle {
+    addr: SocketAddr,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.shutdown.store(true, Ordering::Relaxed);
+        // Wake the accept loop with one throwaway connection.
+        let _ = TcpStream::connect(self.addr);
+        // Wait (bounded) until the listener is gone.
+        for _ in 0..100 {
+            if TcpStream::connect(self.addr).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// Bind on port 0 and start the server on a background thread.
+fn start_server(b: Browser, token: Option<&str>) -> ServerHandle {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let addr = listener.local_addr().expect("addr");
+    let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cfg = ServerConfig {
         addr,
         token: token.map(str::to_string),
+        shutdown: Some(shutdown.clone()),
     };
     std::thread::spawn(move || {
         let _ = serve_on(b, listener, cfg);
     });
     // Give the accept loop a moment.
     std::thread::sleep(Duration::from_millis(50));
-    addr
+    ServerHandle { addr, shutdown }
 }
 
 /// One HTTP exchange; returns (status, body).
@@ -101,7 +126,8 @@ fn request(
 #[test]
 fn rest_api_end_to_end() {
     let Some(b) = browser("rest") else { return };
-    let addr = start_server(b, Some(TOKEN));
+    let server = start_server(b, Some(TOKEN));
+    let addr = server.addr;
 
     // Health is open.
     let (status, body) = request(addr, "GET", "/health", None, None);
@@ -213,7 +239,8 @@ fn rest_api_end_to_end() {
 #[test]
 fn websocket_event_stream_handshake_and_hello() {
     let Some(b) = browser("ws") else { return };
-    let addr = start_server(b, Some(TOKEN));
+    let server = start_server(b, Some(TOKEN));
+    let addr = server.addr;
 
     let mut stream = TcpStream::connect(addr).expect("connect");
     stream
@@ -257,9 +284,114 @@ fn websocket_event_stream_handshake_and_hello() {
 }
 
 #[test]
+fn screencast_streams_jpeg_frames() {
+    let Some(b) = browser("cast") else { return };
+    let server = start_server(b, Some(TOKEN));
+    let addr = server.addr;
+
+    // A session with a visible, changing page.
+    let (status, body) = request(addr, "POST", "/v1/sessions", Some(TOKEN), Some("{}"));
+    assert_eq!(status, 201, "{body}");
+    let session_id = body
+        .split("\"id\":\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("session id")
+        .to_string();
+    let url = "data:text/html,<body style='background:%23fff'><h1 style='font-size:80px'>Screencast</h1><p>live frames</p></body>";
+    let payload = serde_json::json!({ "url": url }).to_string();
+    let (status, body) = request(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{session_id}/navigate"),
+        Some(TOKEN),
+        Some(&payload),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    // Connect the screencast socket.
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let handshake = format!(
+        "GET /v1/sessions/{session_id}/screencast HTTP/1.1\r\nHost: localhost\r\n\
+         Authorization: Bearer {TOKEN}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream.write_all(handshake.as_bytes()).unwrap();
+
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&head).to_string();
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+
+    // Collect frames: expect the start notice, then at least one JPEG image.
+    let mut saw_start = false;
+    let mut jpeg = None;
+    for _ in 0..20 {
+        let (opcode, payload) = read_server_frame(&mut stream);
+        match opcode {
+            0x1 => {
+                let text = String::from_utf8_lossy(&payload).to_string();
+                if text.contains("screencast.started") {
+                    saw_start = true;
+                } else if text.contains("\"error\"") {
+                    panic!("server error: {text}");
+                }
+            }
+            0x2 => {
+                assert!(
+                    payload.starts_with(&[0xFF, 0xD8]),
+                    "JPEG magic bytes, got {:02X?}",
+                    &payload[..payload.len().min(4)]
+                );
+                jpeg = Some(payload);
+                break;
+            }
+            0x8 => break,
+            _ => {}
+        }
+    }
+    assert!(saw_start, "start notice received");
+    let jpeg = jpeg.expect("at least one JPEG frame");
+    assert!(jpeg.len() > 100, "frame has content: {} bytes", jpeg.len());
+    eprintln!("SCREENCAST first frame: {} bytes", jpeg.len());
+
+    // Leave with a masked close frame.
+    stream.write_all(&[0x88, 0x80, 1, 2, 3, 4]).unwrap();
+}
+
+/// Read one unmasked server frame: (opcode, payload).
+fn read_server_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+    let mut head = [0u8; 2];
+    stream.read_exact(&mut head).unwrap();
+    let opcode = head[0] & 0x0F;
+    assert_eq!(head[1] & 0x80, 0, "server frames are unmasked");
+    let mut len = (head[1] & 0x7F) as usize;
+    if len == 126 {
+        let mut b = [0u8; 2];
+        stream.read_exact(&mut b).unwrap();
+        len = u16::from_be_bytes(b) as usize;
+    } else if len == 127 {
+        let mut b = [0u8; 8];
+        stream.read_exact(&mut b).unwrap();
+        len = u64::from_be_bytes(b) as usize;
+    }
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).unwrap();
+    (opcode, payload)
+}
+
+#[test]
 fn websocket_requires_token() {
     let Some(b) = browser("ws-auth") else { return };
-    let addr = start_server(b, Some(TOKEN));
+    let server = start_server(b, Some(TOKEN));
+    let addr = server.addr;
     let mut stream = TcpStream::connect(addr).expect("connect");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))

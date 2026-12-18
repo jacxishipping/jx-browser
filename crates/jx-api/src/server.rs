@@ -12,6 +12,7 @@ use jx_session::browser::Browser;
 use serde_json::json;
 use std::io::BufReader;
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,6 +22,10 @@ pub struct ServerConfig {
     pub addr: SocketAddr,
     /// Required bearer token; `None` disables auth (loopback development).
     pub token: Option<String>,
+    /// When set and flipped to `true`, the accept loop stops after the next
+    /// connection. Lets embedders and tests shut the service down cleanly so
+    /// the browser process is reaped.
+    pub shutdown: Option<Arc<AtomicBool>>,
 }
 
 /// Serve forever on the configured address.
@@ -45,6 +50,13 @@ pub fn serve(browser: Browser, cfg: ServerConfig) -> JxResult<()> {
 pub fn serve_on(browser: Browser, listener: TcpListener, cfg: ServerConfig) -> JxResult<()> {
     let api = Arc::new(Mutex::new(Api::new(browser, cfg.token)));
     for stream in listener.incoming() {
+        if cfg
+            .shutdown
+            .as_ref()
+            .is_some_and(|s| s.load(Ordering::Relaxed))
+        {
+            break;
+        }
         match stream {
             Ok(stream) => {
                 let api = Arc::clone(&api);
@@ -75,8 +87,14 @@ fn handle_conn(stream: TcpStream, api: Arc<Mutex<Api>>) -> JxResult<()> {
         let Some(req) = Request::read(&mut reader)? else {
             return Ok(());
         };
-        if req.is_websocket_upgrade() && req.path.trim_end_matches('/') == "/v1/events" {
-            return handle_events_socket(req, reader, writer, api);
+        if req.is_websocket_upgrade() {
+            let path = req.path.trim_end_matches('/');
+            if path == "/v1/events" {
+                return handle_events_socket(req, reader, writer, api);
+            }
+            if let Some(session_id) = screencast_session_id(path) {
+                return handle_screencast_socket(req, reader, writer, api, session_id);
+            }
         }
         let keep_alive = req.keep_alive();
         let head_only = req.method == "HEAD";
@@ -92,7 +110,97 @@ fn handle_conn(stream: TcpStream, api: Arc<Mutex<Api>>) -> JxResult<()> {
     }
 }
 
-/// Upgrade to WebSocket and stream events until the peer disconnects.
+/// Extract the session id from `/v1/sessions/{id}/screencast`.
+fn screencast_session_id(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/v1/sessions/")?;
+    let (id, tail) = rest.split_once('/')?;
+    if tail == "screencast" && !id.is_empty() {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+/// Upgrade, then stream JPEG frames from the page until the client leaves.
+///
+/// Each binary frame is one image. A JSON text frame marks the start.
+fn handle_screencast_socket(
+    req: Request,
+    mut reader: BufReader<TcpStream>,
+    mut writer: TcpStream,
+    api: Arc<Mutex<Api>>,
+    session_id: String,
+) -> JxResult<()> {
+    {
+        let api = api.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(e) = api.authorize(&req) {
+            let _ = crate::http::Response::from_jx(&e).write(&mut writer, false, false);
+            return Ok(());
+        }
+    }
+    let resp = match ws::upgrade_response(&req) {
+        Ok(resp) => resp,
+        Err(e) => {
+            let _ = crate::http::Response::from_jx(&e).write(&mut writer, false, false);
+            return Ok(());
+        }
+    };
+    ws::write_upgrade(&mut writer, &resp)
+        .map_err(|e| jx_core::JxError::io(format!("write upgrade: {e}")))?;
+
+    let agent = req.header("x-agent").unwrap_or("api-client").to_string();
+    writer
+        .set_read_timeout(Some(Duration::from_millis(5)))
+        .map_err(|e| jx_core::JxError::io(format!("set timeout: {e}")))?;
+
+    // Start the stream; report a failure as a text frame and close.
+    {
+        let mut api = api.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(e) = api.start_screencast(&session_id, &agent, "jpeg", 60, 1280, 800) {
+            let _ = ws::write_text(
+                &mut writer,
+                &json!({ "event": "error", "message": e.to_string() }).to_string(),
+            );
+            let _ = ws::write_close(&mut writer);
+            return Ok(());
+        }
+    }
+    ws::write_text(
+        &mut writer,
+        &json!({ "event": "screencast.started", "format": "jpeg", "session_id": session_id })
+            .to_string(),
+    )?;
+
+    let result = (|| -> JxResult<()> {
+        loop {
+            // Stop promptly when the client sends a close frame.
+            match ws::read_client_frame(&mut reader) {
+                Ok(Some(frame)) if frame.opcode == 0x8 => return Ok(()),
+                Ok(Some(_)) => {}
+                Ok(None) => return Ok(()),
+                Err(e) if e.kind == ErrorKind::Timeout => {}
+                Err(_) => return Ok(()),
+            }
+
+            let frame = {
+                let mut api = api.lock().unwrap_or_else(|p| p.into_inner());
+                api.next_screencast_frame(&session_id, &agent, Duration::from_millis(150))
+                    .unwrap_or(None)
+            };
+            if let Some(frame) = frame {
+                let bytes = jx_session::page::base64_decode(&frame.data)?;
+                ws::write_binary(&mut writer, &bytes)?;
+            }
+        }
+    })();
+
+    {
+        let mut api = api.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = api.stop_screencast(&session_id, &agent);
+    }
+    let _ = ws::write_close(&mut writer);
+    result
+}
 fn handle_events_socket(
     req: Request,
     mut reader: BufReader<TcpStream>,

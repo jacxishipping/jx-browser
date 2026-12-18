@@ -374,9 +374,53 @@ impl Api {
         }
     }
 
-    fn session(&mut self, id: &str, op: Operation, agent: &str) -> JxResult<&mut Session> {
+    pub(crate) fn session(
+        &mut self,
+        id: &str,
+        op: Operation,
+        agent: &str,
+    ) -> JxResult<&mut Session> {
         let sid = parse_session_id(id)?;
         self.browser.get(&sid, agent, op)
+    }
+
+    /// Start a live screencast for a session's active page.
+    pub(crate) fn start_screencast(
+        &mut self,
+        id: &str,
+        agent: &str,
+        format: &str,
+        quality: u8,
+        max_width: u32,
+        max_height: u32,
+    ) -> JxResult<()> {
+        let s = self.session(id, Operation::Screenshot, agent)?;
+        s.active()?
+            .start_screencast(format, quality, max_width, max_height, 1)
+    }
+
+    /// Wait for the next frame and acknowledge it so more arrive.
+    pub(crate) fn next_screencast_frame(
+        &mut self,
+        id: &str,
+        agent: &str,
+        timeout: std::time::Duration,
+    ) -> JxResult<Option<jx_session::page::ScreencastFrame>> {
+        let s = self.session(id, Operation::Screenshot, agent)?;
+        let page = s.active()?;
+        match page.screencast_frame(timeout)? {
+            Some(frame) => {
+                page.ack_screencast_frame(frame.session_id)?;
+                Ok(Some(frame))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Stop a session's screencast.
+    pub(crate) fn stop_screencast(&mut self, id: &str, agent: &str) -> JxResult<()> {
+        let s = self.session(id, Operation::Screenshot, agent)?;
+        s.active()?.stop_screencast()
     }
 }
 

@@ -309,7 +309,15 @@ fn serve(args: &[String]) -> JxResult<ExitCode> {
         ));
     }
     let browser = make_browser(&cfg)?;
-    jx_api::serve(browser, jx_api::ServerConfig { addr, token }).map(|_| ExitCode::SUCCESS)
+    jx_api::serve(
+        browser,
+        jx_api::ServerConfig {
+            addr,
+            token,
+            shutdown: None,
+        },
+    )
+    .map(|_| ExitCode::SUCCESS)
 }
 
 fn launch(args: &[String]) -> JxResult<ExitCode> {

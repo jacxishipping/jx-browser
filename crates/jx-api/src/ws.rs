@@ -136,6 +136,11 @@ pub fn write_ping(writer: &mut impl Write) -> JxResult<()> {
     write_frame(writer, 0x9, b"")
 }
 
+/// Send a binary frame.
+pub fn write_binary(writer: &mut impl Write, data: &[u8]) -> JxResult<()> {
+    write_frame(writer, 0x2, data)
+}
+
 /// Send a close frame.
 pub fn write_close(writer: &mut impl Write) -> JxResult<()> {
     write_frame(writer, 0x8, &[])

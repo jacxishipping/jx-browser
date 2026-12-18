@@ -27,6 +27,19 @@ pub struct Page {
     next_dialog_handler: bool,
 }
 
+/// One frame from a live screencast.
+#[derive(Debug, Clone)]
+pub struct ScreencastFrame {
+    /// Base64-encoded image data (JPEG or PNG as requested).
+    pub data: String,
+    /// CDP frame id that must be acknowledged before the next frame arrives.
+    pub session_id: i64,
+    /// Capture timestamp in seconds since the epoch, as reported by Chromium.
+    pub timestamp: f64,
+    pub device_width: u32,
+    pub device_height: u32,
+}
+
 impl Page {
     pub fn new(
         target_id: String,
@@ -231,6 +244,83 @@ impl Page {
     ) -> JxResult<jx_compress::CompactPage> {
         let snap = self.snapshot()?;
         Ok(jx_compress::compress(&snap, opts))
+    }
+
+    /// Start streaming frames of this page (JPEG by default). Frames arrive as
+    /// events and must be acknowledged with [`Page::ack_screencast_frame`].
+    pub fn start_screencast(
+        &mut self,
+        format: &str,
+        quality: u8,
+        max_width: u32,
+        max_height: u32,
+        every_nth_frame: u32,
+    ) -> JxResult<()> {
+        self.conn.call(
+            "Page.startScreencast",
+            json!({
+                "format": format,
+                "quality": quality,
+                "maxWidth": max_width,
+                "maxHeight": max_height,
+                "everyNthFrame": every_nth_frame,
+            }),
+        )?;
+        Ok(())
+    }
+
+    /// Stop the screencast.
+    pub fn stop_screencast(&mut self) -> JxResult<()> {
+        self.conn.call("Page.stopScreencast", json!({}))?;
+        Ok(())
+    }
+
+    /// Wait up to `timeout` for the next screencast frame. Other CDP events seen
+    /// meanwhile are put back in the connection's queue so nothing is lost.
+    pub fn screencast_frame(&mut self, timeout: Duration) -> JxResult<Option<ScreencastFrame>> {
+        let deadline = Instant::now() + timeout;
+        let mut skipped = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match self.conn.next_event(remaining)? {
+                Some(ev) if ev.method == "Page.screencastFrame" => {
+                    self.conn.requeue_events(skipped);
+                    let p = ev.params;
+                    let meta = p.get("metadata").cloned().unwrap_or(Value::Null);
+                    return Ok(Some(ScreencastFrame {
+                        data: p
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        session_id: p.get("sessionId").and_then(Value::as_i64).unwrap_or(-1),
+                        timestamp: meta.get("timestamp").and_then(Value::as_f64).unwrap_or(0.0),
+                        device_width: meta.get("deviceWidth").and_then(Value::as_u64).unwrap_or(0)
+                            as u32,
+                        device_height: meta
+                            .get("deviceHeight")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as u32,
+                    }));
+                }
+                Some(ev) => skipped.push(ev),
+                None => break,
+            }
+        }
+        self.conn.requeue_events(skipped);
+        Ok(None)
+    }
+
+    /// Acknowledge a frame so Chromium sends the next one.
+    pub fn ack_screencast_frame(&mut self, session_id: i64) -> JxResult<()> {
+        self.conn.send_raw(
+            "Page.screencastFrameAck",
+            json!({ "sessionId": session_id }),
+        )?;
+        Ok(())
     }
 
     pub fn get_links(&mut self) -> JxResult<Vec<Value>> {

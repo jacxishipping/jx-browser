@@ -169,6 +169,14 @@ impl CdpConnection {
         self.events.drain(..).collect()
     }
 
+    /// Put events back at the front of the queue, preserving their order.
+    /// Used by callers that consumed events they did not want.
+    pub fn requeue_events(&mut self, events: Vec<CdpEvent>) {
+        for ev in events.into_iter().rev() {
+            self.events.push_front(ev);
+        }
+    }
+
     /// Wait for the first event whose method matches any of `methods`,
     /// discarding other events (they remain available to the network engine
     /// only if it was draining them; see `wait_event_keep`).

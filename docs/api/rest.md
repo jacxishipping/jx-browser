@@ -53,6 +53,7 @@ that header, is the security boundary.
 | GET | `/v1/sessions/{id}/network` | Recorded network events |
 | GET | `/v1/sessions/{id}/console` | Console logs |
 | WS | `/v1/events` | Server event stream |
+| WS | `/v1/sessions/{id}/screencast` | Live JPEG frames of the active page |
 
 A locator is any combination of `css`, `xpath`, `text`, `role`,
 `accessible_name`, `label`, `placeholder`, `test_id`, `ref` (from a previous
@@ -82,6 +83,34 @@ per event:
 
 Clients may send ping frames; the server replies with pong and closes on a
 close frame.
+
+## Live screencast
+
+`/v1/sessions/{id}/screencast` upgrades to WebSocket and streams the active
+page as JPEG images using CDP `Page.startScreencast`:
+
+1. The server sends a text frame `{"event":"screencast.started","format":"jpeg",...}`.
+2. Each following **binary** frame is one complete JPEG image (starts with
+   `FF D8`). Frames are acknowledged internally so the stream keeps flowing.
+3. Frames are produced when the page paints, so an idle page sends little; drive
+   the page (navigate, click, scroll) to see motion.
+4. Send a close frame (or drop the socket) to stop; the server calls
+   `Page.stopScreencast` and releases the session.
+
+```js
+const ws = new WebSocket(`ws://127.0.0.1:8080/v1/sessions/${id}/screencast`);
+ws.binaryType = "arraybuffer";
+ws.onmessage = (m) => {
+  if (typeof m.data === "string") return console.log(JSON.parse(m.data));
+  const blob = new Blob([m.data], { type: "image/jpeg" });
+  document.querySelector("img").src = URL.createObjectURL(blob);
+};
+```
+
+Note: browsers cannot set an `Authorization` header on a WebSocket handshake;
+when calling from a browser page use a short-lived token in a query parameter or
+proxy through your own backend. Native clients (Node, Python, Rust) can send the
+header normally.
 
 ## Example
 
