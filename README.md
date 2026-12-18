@@ -33,11 +33,12 @@ tested against a real Chromium on Linux:
 | SSRF / private-network / metadata-endpoint navigation policy | Implemented, unit + integration-tested |
 | Permissions (READ/INTERACT/DOWNLOAD/NETWORK/ADMIN) and ownership | Implemented, integration-tested |
 | Resource controller (idle suspension, memory pressure, concurrency cap) | Implemented, unit + integration-tested |
-| MCP server with 24 tools | Implemented, e2e-tested through the shipped binary |
+| MCP server with 25 tools | Implemented, e2e-tested through the shipped binary |
+| REST/WebSocket API service (`jx-browser serve`) | Implemented, e2e-tested against real Chromium |
 | TypeScript SDK `@jx-browser/sdk` | Implemented, e2e-tested against real Chromium |
 | Python SDK `jx-browser` | Implemented, e2e-tested against real Chromium |
 | Benchmark harness with JSON output | Implemented, measured on Linux x64 |
-| REST/WebSocket API service, desktop UI, installers | Not built yet (roadmap) |
+| Desktop UI, installers | Not built yet (roadmap) |
 
 Windows and macOS support is written behind the platform abstraction but has
 not been executed on those hosts yet; only Linux x64 has been tested.

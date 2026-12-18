@@ -1,0 +1,468 @@
+//! REST routing over the [`Browser`] session API.
+//!
+//! Every route maps to one browser operation. The service is intentionally
+//! synchronous and single-owner: the server holds one [`Browser`] behind a mutex
+//! and the router needs no async runtime, matching the rest of the engine.
+
+use crate::events::EventBus;
+use crate::http::{Request, Response};
+use jx_core::{
+    ElementType, InteractiveQuery, JxError, JxResult, Locator, ScreenshotOptions, SessionId,
+};
+use jx_permission::guard::Operation;
+use jx_session::browser::Browser;
+use jx_session::session::Session;
+use serde_json::{json, Value};
+use std::time::Instant;
+
+/// Version reported by `/v1/status`.
+pub const API_VERSION: &str = "1.0";
+
+/// The API application: one browser plus auth and events.
+pub struct Api {
+    browser: Browser,
+    /// Required bearer token; `None` disables auth (loopback dev only).
+    token: Option<String>,
+    events: EventBus,
+    started: Instant,
+}
+
+impl Api {
+    pub fn new(browser: Browser, token: Option<String>) -> Self {
+        Self {
+            browser,
+            token,
+            events: EventBus::new(),
+            started: Instant::now(),
+        }
+    }
+
+    /// The event bus, for WebSocket subscribers.
+    pub fn events(&self) -> &EventBus {
+        &self.events
+    }
+
+    /// Handle one request. Never panics; errors become JSON responses.
+    pub fn handle(&mut self, req: &Request) -> Response {
+        let resp = match self.route(req) {
+            Ok(r) => r,
+            Err(e) => Response::from_jx(&e),
+        };
+        if req.path.starts_with("/v1/") {
+            self.events.publish(json!({
+                "event": "request",
+                "method": req.method,
+                "path": req.path,
+                "status": resp.status,
+                "at_ms": self.started.elapsed().as_millis() as u64,
+            }));
+        }
+        resp
+    }
+
+    fn route(&mut self, req: &Request) -> JxResult<Response> {
+        let segs: Vec<&str> = req
+            .path
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        // Health is open; everything under /v1 requires the token.
+        if segs.as_slice() == ["health"] {
+            return match req.method.as_str() {
+                "GET" => Ok(Response::json(
+                    200,
+                    &json!({"status": "ok", "version": API_VERSION}),
+                )),
+                _ => Ok(method_not_allowed("GET")),
+            };
+        }
+
+        if segs.first() != Some(&"v1") {
+            return Ok(Response::error(404, "not_found", "no such route"));
+        }
+        self.authorize(req)?;
+
+        let agent = req.header("x-agent").unwrap_or("api-client").to_string();
+        let body = req.json()?;
+
+        match segs.as_slice() {
+            ["v1", "status"] => match req.method.as_str() {
+                "GET" => Ok(Response::json(
+                    200,
+                    &json!({
+                        "version": API_VERSION,
+                        "uptime_ms": self.started.elapsed().as_millis() as u64,
+                        "sessions": self.browser.list(),
+                        "event_subscribers": self.events.subscriber_count(),
+                    }),
+                )),
+                _ => Ok(method_not_allowed("GET")),
+            },
+
+            ["v1", "sessions"] => match req.method.as_str() {
+                "GET" => Ok(Response::json(200, &json!(self.browser.list()))),
+                "POST" => {
+                    let owner = body
+                        .get("owner")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&agent)
+                        .to_string();
+                    let s = self.browser.new_session(&owner)?;
+                    let info = s.info();
+                    self.events
+                        .publish(json!({"event": "session.created", "session_id": info.id}));
+                    Ok(Response::json(201, &json!(info)))
+                }
+                _ => Ok(method_not_allowed("GET, POST")),
+            },
+
+            ["v1", "sessions", id] => {
+                let id = *id;
+                match req.method.as_str() {
+                    "GET" => {
+                        let s = self.session(id, Operation::GetStatus, &agent)?;
+                        Ok(Response::json(200, &json!(s.info())))
+                    }
+                    "DELETE" => {
+                        let sid = parse_session_id(id)?;
+                        self.browser
+                            .close_session(&sid, std::time::Duration::from_secs(5))?;
+                        self.events
+                            .publish(json!({"event": "session.closed", "session_id": id}));
+                        Ok(Response::json(200, &json!({"closed": id})))
+                    }
+                    _ => Ok(method_not_allowed("GET, DELETE")),
+                }
+            }
+
+            ["v1", "sessions", id, "navigate"] => {
+                let url = required_str(&body, "url")?;
+                let s = self.session(id, Operation::Navigate, &agent)?;
+                s.active()?.goto(&url)?;
+                Ok(Response::json(200, &json!({"url": url})))
+            }
+
+            ["v1", "sessions", id, "back"] => {
+                let s = self.session(id, Operation::Navigate, &agent)?;
+                s.active()?.back()?;
+                Ok(Response::json(200, &json!({"ok": true})))
+            }
+
+            ["v1", "sessions", id, "forward"] => {
+                let s = self.session(id, Operation::Navigate, &agent)?;
+                s.active()?.forward()?;
+                Ok(Response::json(200, &json!({"ok": true})))
+            }
+
+            ["v1", "sessions", id, "reload"] => {
+                let s = self.session(id, Operation::Navigate, &agent)?;
+                s.active()?.reload()?;
+                Ok(Response::json(200, &json!({"ok": true})))
+            }
+
+            ["v1", "sessions", id, "url"] => {
+                let s = self.session(id, Operation::GetStatus, &agent)?;
+                let url = s.active()?.url()?;
+                Ok(Response::json(200, &json!({"url": url})))
+            }
+
+            ["v1", "sessions", id, "title"] => {
+                let s = self.session(id, Operation::GetStatus, &agent)?;
+                let title = s.active()?.title()?;
+                Ok(Response::json(200, &json!({"title": title})))
+            }
+
+            ["v1", "sessions", id, "text"] => {
+                let s = self.session(id, Operation::GetText, &agent)?;
+                let text = s.active()?.text()?;
+                Ok(Response::json(200, &json!({"text": text})))
+            }
+
+            ["v1", "sessions", id, "dom"] => {
+                let selector = req.query("selector");
+                let s = self.session(id, Operation::GetDom, &agent)?;
+                let html = s.active()?.get_dom(selector.as_deref())?;
+                Ok(Response::json(
+                    200,
+                    &json!({"html": html, "bytes": html.len()}),
+                ))
+            }
+
+            ["v1", "sessions", id, "compact"] => {
+                let opts = jx_compress::CompressOptions {
+                    max_elements: req
+                        .query("max_elements")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(200),
+                    include_hidden: req.query("include_hidden").as_deref() == Some("true"),
+                    include_hrefs: req.query("include_hrefs").as_deref() != Some("false"),
+                };
+                let markdown = req.query("format").as_deref() == Some("markdown");
+                let s = self.session(id, Operation::GetCompactPage, &agent)?;
+                let page = s.active()?.get_compact_page(&opts)?;
+                let rendered = if markdown {
+                    jx_compress::to_markdown(&page)
+                } else {
+                    jx_compress::to_json(&page)
+                };
+                Ok(Response::json(
+                    200,
+                    &json!({
+                        "format": if markdown { "markdown" } else { "json" },
+                        "elements": page.elements.len(),
+                        "omitted": page.omitted,
+                        "bytes": rendered.len(),
+                        "page": rendered,
+                    }),
+                ))
+            }
+
+            ["v1", "sessions", id, "a11y"] => {
+                let s = self.session(id, Operation::GetAccessibilityTree, &agent)?;
+                let tree = s.active()?.get_accessibility_tree()?;
+                Ok(Response::json(200, &tree))
+            }
+
+            ["v1", "sessions", id, "elements"] => {
+                let query = InteractiveQuery {
+                    element_type: req.query("element_type").map(|t| ElementType::parse(&t)),
+                    text: req.query("text"),
+                    visible_only: req.query("visible_only").as_deref() == Some("true"),
+                    limit: req.query("limit").and_then(|v| v.parse().ok()),
+                };
+                let s = self.session(id, Operation::GetInteractiveElements, &agent)?;
+                let elements = s.active()?.get_interactive_elements(&query)?;
+                Ok(Response::json(200, &json!(elements)))
+            }
+
+            ["v1", "sessions", id, "links"] => {
+                let s = self.session(id, Operation::GetDom, &agent)?;
+                let links = s.active()?.get_links()?;
+                Ok(Response::json(200, &json!(links)))
+            }
+
+            ["v1", "sessions", id, "forms"] => {
+                let s = self.session(id, Operation::GetDom, &agent)?;
+                let forms = s.active()?.get_forms()?;
+                Ok(Response::json(200, &json!(forms)))
+            }
+
+            ["v1", "sessions", id, "tabs"] => match req.method.as_str() {
+                "GET" => {
+                    let s = self.session(id, Operation::GetStatus, &agent)?;
+                    Ok(Response::json(200, &json!(s.info().tabs)))
+                }
+                _ => Ok(method_not_allowed("GET")),
+            },
+
+            ["v1", "sessions", id, "click"] => {
+                let loc = parse_locator(&body)?;
+                let s = self.session(id, Operation::Click, &agent)?;
+                let outcome = s.active()?.click(&loc)?;
+                Ok(Response::json(
+                    200,
+                    &json!({ "element": outcome.element, "strategy": outcome.strategy }),
+                ))
+            }
+
+            ["v1", "sessions", id, "fill"] => {
+                let loc = parse_locator(&body)?;
+                let text = required_str(&body, "text")?;
+                let s = self.session(id, Operation::Fill, &agent)?;
+                let outcome = s.active()?.fill(&loc, &text)?;
+                Ok(Response::json(
+                    200,
+                    &json!({ "element": outcome.element, "strategy": outcome.strategy }),
+                ))
+            }
+
+            ["v1", "sessions", id, "type"] => {
+                let loc = parse_locator(&body)?;
+                let text = required_str(&body, "text")?;
+                let s = self.session(id, Operation::Type, &agent)?;
+                let outcome = s.active()?.type_text(&loc, &text)?;
+                Ok(Response::json(
+                    200,
+                    &json!({ "element": outcome.element, "strategy": outcome.strategy }),
+                ))
+            }
+
+            ["v1", "sessions", id, "press"] => {
+                let key = required_str(&body, "key")?;
+                let s = self.session(id, Operation::Press, &agent)?;
+                s.active()?.press(&key)?;
+                Ok(Response::json(200, &json!({"ok": true})))
+            }
+
+            ["v1", "sessions", id, "scroll"] => {
+                let selector = body.get("selector").and_then(Value::as_str);
+                let dx = body.get("dx").and_then(Value::as_f64).unwrap_or(0.0);
+                let dy = body.get("dy").and_then(Value::as_f64).unwrap_or(0.0);
+                let s = self.session(id, Operation::Scroll, &agent)?;
+                s.active()?.scroll(selector, dx, dy)?;
+                Ok(Response::json(200, &json!({"ok": true})))
+            }
+
+            ["v1", "sessions", id, "select"] => {
+                let loc = parse_locator(&body)?;
+                let value = required_str(&body, "value")?;
+                let s = self.session(id, Operation::SelectOption, &agent)?;
+                let outcome = s.active()?.select_option(&loc, &value)?;
+                Ok(Response::json(
+                    200,
+                    &json!({ "element": outcome.element, "strategy": outcome.strategy }),
+                ))
+            }
+
+            ["v1", "sessions", id, "screenshot"] => {
+                let opts = ScreenshotOptions {
+                    full_page: body
+                        .get("full_page")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    element: body
+                        .get("element")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    ..Default::default()
+                };
+                let s = self.session(id, Operation::Screenshot, &agent)?;
+                let (bytes, mime) = s.active()?.screenshot(&opts)?;
+                Ok(Response::json(
+                    200,
+                    &json!({
+                        "mime_type": mime,
+                        "bytes": bytes.len(),
+                        "data": crate::ws::base64(&bytes),
+                    }),
+                ))
+            }
+
+            ["v1", "sessions", id, "network"] => {
+                let s = self.session(id, Operation::GetNetworkLogs, &agent)?;
+                let events = s.active()?.network_events();
+                Ok(Response::json(200, &json!(events)))
+            }
+
+            ["v1", "sessions", id, "console"] => {
+                let s = self.session(id, Operation::GetStatus, &agent)?;
+                let logs = s.active()?.console_logs();
+                Ok(Response::json(200, &json!(logs)))
+            }
+
+            _ => Ok(Response::error(404, "not_found", "no such route")),
+        }
+    }
+
+    /// Check the bearer token, if one is configured.
+    pub(crate) fn authorize(&self, req: &Request) -> JxResult<()> {
+        let Some(expected) = &self.token else {
+            return Ok(());
+        };
+        let provided = req
+            .header("authorization")
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim);
+        match provided {
+            Some(t) if constant_time_eq(t.as_bytes(), expected.as_bytes()) => Ok(()),
+            Some(_) => Err(JxError::permission_denied("invalid API token")),
+            None => Err(JxError::permission_denied(
+                "missing Authorization: Bearer <token>",
+            )),
+        }
+    }
+
+    fn session(&mut self, id: &str, op: Operation, agent: &str) -> JxResult<&mut Session> {
+        let sid = parse_session_id(id)?;
+        self.browser.get(&sid, agent, op)
+    }
+}
+
+fn parse_session_id(id: &str) -> JxResult<SessionId> {
+    SessionId::parse(id).ok_or_else(|| JxError::invalid_argument("invalid session id"))
+}
+
+fn required_str(body: &Value, field: &str) -> JxResult<String> {
+    body.get(field)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| JxError::invalid_argument(format!("missing string field `{field}`")))
+}
+
+/// Parse a locator object, mirroring the MCP tool's semantics.
+pub fn parse_locator(body: &Value) -> JxResult<Locator> {
+    let v = body
+        .get("locator")
+        .ok_or_else(|| JxError::invalid_argument("missing locator"))?;
+    let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    let coordinates = v
+        .get("coordinates")
+        .and_then(Value::as_array)
+        .and_then(|a| Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?)));
+    let loc = Locator {
+        css: s("css"),
+        xpath: s("xpath"),
+        text: s("text"),
+        role: s("role"),
+        accessible_name: s("accessible_name"),
+        label: s("label"),
+        placeholder: s("placeholder"),
+        test_id: s("test_id"),
+        reference: s("ref"),
+        coordinates,
+    };
+    if loc.field_count() == 0 {
+        return Err(JxError::invalid_argument(
+            "locator must set at least one field",
+        ));
+    }
+    Ok(loc)
+}
+
+fn method_not_allowed(allow: &str) -> Response {
+    let mut r = Response::error(405, "method_not_allowed", format!("allowed: {allow}"));
+    r.headers.push(("Allow".to_string(), allow.to_string()));
+    r
+}
+
+/// Compare in time independent of where the strings differ.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locator_parsing() {
+        let body = json!({"locator": {"css": "#a", "text": "Go"}});
+        let loc = parse_locator(&body).unwrap();
+        assert_eq!(loc.css.as_deref(), Some("#a"));
+        assert_eq!(loc.text.as_deref(), Some("Go"));
+        assert!(parse_locator(&json!({"locator": {}})).is_err());
+        assert!(parse_locator(&json!({})).is_err());
+    }
+
+    #[test]
+    fn constant_time_comparison() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secreT"));
+        assert!(!constant_time_eq(b"secret", b"secre"));
+    }
+
+    #[test]
+    fn session_id_validation() {
+        assert!(parse_session_id("ses_0123456789abcdef").is_ok());
+        assert!(parse_session_id("").is_err());
+    }
+}

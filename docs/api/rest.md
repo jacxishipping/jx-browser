@@ -1,0 +1,97 @@
+# REST and WebSocket API
+
+`jx-browser serve` exposes the same browser operations as the MCP server over
+HTTP, plus a WebSocket event stream. It is built for local agents and SDKs that
+prefer a network interface over stdio.
+
+```bash
+jx-browser serve --addr 127.0.0.1:8080 --token "$JX_API_TOKEN"
+```
+
+- `--addr` defaults to `127.0.0.1:8080`.
+- `--token` (or `JX_API_TOKEN`) is required for every `/v1` route. Serving on a
+  non-loopback address without a token is refused.
+- `--no-sandbox` and `--executable` are accepted like the other commands.
+- There is no TLS: terminate it in front (reverse proxy) if the service is ever
+  reachable beyond loopback.
+
+Requests authenticate with `Authorization: Bearer <token>`. `X-Agent` names the
+calling agent for the permission system (default `api-client`); the token, not
+that header, is the security boundary.
+
+## Routes
+
+| Method | Path | Operation |
+|---|---|---|
+| GET | `/health` | Liveness (no auth) |
+| GET | `/v1/status` | Version, uptime, sessions |
+| GET | `/v1/sessions` | List sessions |
+| POST | `/v1/sessions` | Launch a session (`{"owner"}` optional) |
+| GET | `/v1/sessions/{id}` | One session's info and tabs |
+| DELETE | `/v1/sessions/{id}` | Close a session |
+| POST | `/v1/sessions/{id}/navigate` | `{"url"}` |
+| POST | `/v1/sessions/{id}/back` | History back |
+| POST | `/v1/sessions/{id}/forward` | History forward |
+| POST | `/v1/sessions/{id}/reload` | Reload |
+| GET | `/v1/sessions/{id}/url` | Current URL |
+| GET | `/v1/sessions/{id}/title` | Page title |
+| GET | `/v1/sessions/{id}/text` | Visible text |
+| GET | `/v1/sessions/{id}/dom?selector=` | Serialized HTML and its size |
+| GET | `/v1/sessions/{id}/compact` | Compact page (`max_elements`, `include_hidden`, `include_hrefs`, `format=json\|markdown`) |
+| GET | `/v1/sessions/{id}/a11y` | Accessibility tree |
+| GET | `/v1/sessions/{id}/elements` | Interactive elements (`element_type`, `text`, `visible_only`, `limit`) |
+| GET | `/v1/sessions/{id}/links` | Links |
+| GET | `/v1/sessions/{id}/forms` | Forms |
+| GET | `/v1/sessions/{id}/tabs` | Tabs |
+| POST | `/v1/sessions/{id}/click` | `{"locator": {...}}` |
+| POST | `/v1/sessions/{id}/fill` | `{"locator": {...}, "text"}` |
+| POST | `/v1/sessions/{id}/type` | `{"locator": {...}, "text"}` |
+| POST | `/v1/sessions/{id}/press` | `{"key"}` |
+| POST | `/v1/sessions/{id}/scroll` | `{"selector"?, "dx"?, "dy"?}` |
+| POST | `/v1/sessions/{id}/select` | `{"locator": {...}, "value"}` |
+| POST | `/v1/sessions/{id}/screenshot` | `{"full_page"?, "element"?}`; returns base64 |
+| GET | `/v1/sessions/{id}/network` | Recorded network events |
+| GET | `/v1/sessions/{id}/console` | Console logs |
+| WS | `/v1/events` | Server event stream |
+
+A locator is any combination of `css`, `xpath`, `text`, `role`,
+`accessible_name`, `label`, `placeholder`, `test_id`, `ref` (from a previous
+snapshot) or `coordinates` `[x, y]`.
+
+## Errors
+
+Errors are JSON with an HTTP status that reflects the engine's error kind:
+
+```json
+{ "error": { "kind": "not_found", "message": "no session ses_..." } }
+```
+
+`400` invalid argument, `403` permission denied or bad token, `404` unknown
+session or route, `405` wrong method, `504` timeout.
+
+## WebSocket events
+
+`/v1/events` upgrades after token auth. The server sends an unmasked text frame
+per event:
+
+```json
+{"event": "hello", "api": "1.0"}
+{"event": "session.created", "session_id": "ses_..."}
+{"event": "request", "method": "GET", "path": "/v1/status", "status": 200, "at_ms": 12}
+```
+
+Clients may send ping frames; the server replies with pong and closes on a
+close frame.
+
+## Example
+
+```bash
+curl -s -H "Authorization: Bearer $JX_API_TOKEN" \
+     -H 'Content-Type: application/json' \
+     -d '{"url":"https://example.com"}' \
+     http://127.0.0.1:8080/v1/sessions
+
+# -> {"id":"ses_...","owner":"api-client",...}
+curl -s -H "Authorization: Bearer $JX_API_TOKEN" \
+     "http://127.0.0.1:8080/v1/sessions/ses_.../compact?format=markdown"
+```

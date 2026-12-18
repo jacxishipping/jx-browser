@@ -1,0 +1,275 @@
+//! End-to-end tests of the REST/WebSocket API against a real Chromium.
+//!
+//! Binds the server on an ephemeral port, then drives it with raw HTTP over
+//! loopback. Skipped with a message when no Chromium is installed.
+
+use jx_api::{serve_on, ServerConfig};
+use jx_core::{LaunchOptions, NetworkPolicy, OptimizationConfig};
+use jx_network::policy::NavigationPolicy;
+use jx_platform::{discover_chromium, PlatformPaths};
+use jx_session::browser::{Browser, BrowserHandle};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::time::Duration;
+
+const TOKEN: &str = "test-token";
+
+fn browser(name: &str) -> Option<Browser> {
+    let path = match discover_chromium(None) {
+        Ok(b) => b.path,
+        Err(_) => {
+            eprintln!("SKIP: no Chromium on this host");
+            return None;
+        }
+    };
+    let binary = discover_chromium(Some(&path)).ok()?;
+    let paths = PlatformPaths::new(
+        std::env::temp_dir().join(format!("jx-api-{name}-{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&paths.data);
+    let handle = BrowserHandle {
+        binary,
+        paths,
+        no_sandbox: true,
+        optimization: OptimizationConfig {
+            max_concurrent_sessions: 2,
+            ..Default::default()
+        },
+        policy: NavigationPolicy::new(NetworkPolicy {
+            block_private_addresses: false,
+            ..Default::default()
+        }),
+        navigation_timeout: Duration::from_secs(20),
+        action_timeout: Duration::from_secs(10),
+        default_mode: jx_core::BrowserMode::Lightweight,
+    };
+    let _ = LaunchOptions::default();
+    Some(Browser::new(handle).expect("browser"))
+}
+
+/// Bind on port 0, start the server on a background thread, return its address.
+fn start_server(b: Browser, token: Option<&str>) -> SocketAddr {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let cfg = ServerConfig {
+        addr,
+        token: token.map(str::to_string),
+    };
+    std::thread::spawn(move || {
+        let _ = serve_on(b, listener, cfg);
+    });
+    // Give the accept loop a moment.
+    std::thread::sleep(Duration::from_millis(50));
+    addr
+}
+
+/// One HTTP exchange; returns (status, body).
+fn request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let body = body.unwrap_or("");
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    (status, body.to_string())
+}
+
+#[test]
+fn rest_api_end_to_end() {
+    let Some(b) = browser("rest") else { return };
+    let addr = start_server(b, Some(TOKEN));
+
+    // Health is open.
+    let (status, body) = request(addr, "GET", "/health", None, None);
+    assert_eq!(status, 200);
+    assert!(body.contains("\"ok\""), "{body}");
+
+    // /v1 requires the token.
+    let (status, _) = request(addr, "GET", "/v1/status", None, None);
+    assert_eq!(status, 403, "missing token is rejected");
+    let (status, _) = request(addr, "GET", "/v1/status", Some("wrong"), None);
+    assert_eq!(status, 403, "wrong token is rejected");
+
+    let (status, body) = request(addr, "GET", "/v1/status", Some(TOKEN), None);
+    assert_eq!(status, 200);
+    assert!(body.contains("\"version\""), "{body}");
+
+    // Create a session.
+    let (status, body) = request(addr, "POST", "/v1/sessions", Some(TOKEN), Some("{}"));
+    assert_eq!(status, 201, "{body}");
+    let session_id = body
+        .split("\"id\":\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("session id")
+        .to_string();
+
+    // Navigate to a data: URL and read it back.
+    let url = "data:text/html,<title>API Test</title><h1>Hello</h1><button>Go</button><a href='https://example.com'>Link</a>";
+    let payload = serde_json::json!({ "url": url }).to_string();
+    let (status, body) = request(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{session_id}/navigate"),
+        Some(TOKEN),
+        Some(&payload),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    let (status, body) = request(
+        addr,
+        "GET",
+        &format!("/v1/sessions/{session_id}/title"),
+        Some(TOKEN),
+        None,
+    );
+    assert_eq!(status, 200);
+    assert!(body.contains("API Test"), "{body}");
+
+    // Compact page includes the actionable elements.
+    let (status, body) = request(
+        addr,
+        "GET",
+        &format!("/v1/sessions/{session_id}/compact?format=markdown"),
+        Some(TOKEN),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"format\":\"markdown\""), "{body}");
+    assert!(body.contains("Go"), "button label present: {body}");
+
+    // DOM dump reports its size.
+    let (status, body) = request(
+        addr,
+        "GET",
+        &format!("/v1/sessions/{session_id}/dom"),
+        Some(TOKEN),
+        None,
+    );
+    assert_eq!(status, 200);
+    assert!(body.contains("\"bytes\""), "{body}");
+
+    // Click by text locator.
+    let click = serde_json::json!({ "locator": { "text": "Go" } }).to_string();
+    let (status, body) = request(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{session_id}/click"),
+        Some(TOKEN),
+        Some(&click),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"strategy\""), "{body}");
+
+    // Unknown session is a 404.
+    let (status, _) = request(
+        addr,
+        "GET",
+        "/v1/sessions/ses_0000000000000000/title",
+        Some(TOKEN),
+        None,
+    );
+    assert_eq!(status, 404);
+
+    // Unknown route is a 404.
+    let (status, _) = request(addr, "GET", "/v1/nope", Some(TOKEN), None);
+    assert_eq!(status, 404);
+
+    // Close the session.
+    let (status, body) = request(
+        addr,
+        "DELETE",
+        &format!("/v1/sessions/{session_id}"),
+        Some(TOKEN),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+}
+
+#[test]
+fn websocket_event_stream_handshake_and_hello() {
+    let Some(b) = browser("ws") else { return };
+    let addr = start_server(b, Some(TOKEN));
+
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let handshake = format!(
+        "GET /v1/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\n\
+         Upgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream.write_all(handshake.as_bytes()).unwrap();
+
+    // Read the 101 response headers.
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&head).to_string();
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    assert!(
+        head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        "RFC 6455 accept value: {head}"
+    );
+
+    // The server sends an unmasked text frame: {"event":"hello",...}
+    let mut frame_head = [0u8; 2];
+    stream.read_exact(&mut frame_head).unwrap();
+    assert_eq!(frame_head[0], 0x81, "text frame, FIN");
+    let len = (frame_head[1] & 0x7F) as usize;
+    assert!(frame_head[1] & 0x80 == 0, "server frames are unmasked");
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).unwrap();
+    let text = String::from_utf8(payload).unwrap();
+    assert!(text.contains("\"hello\""), "{text}");
+
+    // A masked close frame from the client ends the stream cleanly.
+    let close = [0x88u8, 0x80, 1, 2, 3, 4]; // close, masked, empty payload
+    stream.write_all(&close).unwrap();
+}
+
+#[test]
+fn websocket_requires_token() {
+    let Some(b) = browser("ws-auth") else { return };
+    let addr = start_server(b, Some(TOKEN));
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let handshake = "GET /v1/events HTTP/1.1\r\nHost: localhost\r\n\
+         Upgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    stream.write_all(handshake.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw).to_string();
+    assert!(text.starts_with("HTTP/1.1 403"), "{text}");
+}

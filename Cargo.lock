@@ -9,9 +9,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jx-api"
+version = "0.1.0"
+dependencies = [
+ "jx-compress",
+ "jx-core",
+ "jx-network",
+ "jx-permission",
+ "jx-platform",
+ "jx-session",
+ "serde_json",
+]
+
+[[package]]
 name = "jx-browser"
 version = "0.1.0"
 dependencies = [
+ "jx-api",
  "jx-cdp",
  "jx-compress",
  "jx-core",

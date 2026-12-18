@@ -18,6 +18,7 @@ jx-process = { workspace = true }
 jx-cdp = { workspace = true }
 jx-dom = { workspace = true }
 jx-compress = { workspace = true }
+jx-api = { workspace = true }
 jx-network = { workspace = true }
 jx-resource = { workspace = true }
 jx-permission = { workspace = true }

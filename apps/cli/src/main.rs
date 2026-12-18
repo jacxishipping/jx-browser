@@ -24,6 +24,8 @@ COMMANDS:
                             Navigate and print text (default), links or interactive elements
   benchmark [--json <file>] Run the local benchmark suite against this host's Chromium
   mcp start                 Serve the MCP tool server over stdio
+  serve [--addr <ip:port>]   Serve the REST/WebSocket API (token via --token or
+                            JX_API_TOKEN; loopback without a token)
   config                    Print the effective configuration
   config validate <file>    Validate a JSON configuration file
 
@@ -118,6 +120,7 @@ fn run(args: &[String]) -> JxResult<ExitCode> {
         "screenshot" => screenshot(&args[1..]),
         "extract" => extract(&args[1..]),
         "benchmark" => bench::run(&args[1..]),
+        "serve" => serve(&args[1..]),
         "mcp" => match args.get(1).map(String::as_str) {
             Some("start") => mcp::serve_stdio().map(|_| ExitCode::SUCCESS),
             _ => Err(jx_core::JxError::invalid_argument(
@@ -284,6 +287,29 @@ fn make_browser(cfg: &BrowserConfig) -> JxResult<jx_session::Browser> {
         default_mode: jx_core::BrowserMode::Lightweight,
     };
     jx_session::Browser::new(handle)
+}
+
+fn serve(args: &[String]) -> JxResult<ExitCode> {
+    let mut cfg = load_config()?;
+    if flag(args, "--no-sandbox") {
+        cfg.no_sandbox = true;
+    }
+    if let Some(exe) = option(args, "--executable") {
+        cfg.executable = Some(PathBuf::from(exe));
+    }
+    let addr_text = option(args, "--addr").unwrap_or_else(|| "127.0.0.1:8080".into());
+    let addr: std::net::SocketAddr = addr_text.parse().map_err(|_| {
+        jx_core::JxError::invalid_argument(format!("invalid --addr {addr_text}; expected ip:port"))
+    })?;
+    let token = option(args, "--token").or_else(|| std::env::var("JX_API_TOKEN").ok());
+    if token.is_none() && !addr.ip().is_loopback() {
+        return Err(jx_core::JxError::invalid_argument(
+            "refusing to serve on a non-loopback address without a token; \
+             pass --token or set JX_API_TOKEN",
+        ));
+    }
+    let browser = make_browser(&cfg)?;
+    jx_api::serve(browser, jx_api::ServerConfig { addr, token }).map(|_| ExitCode::SUCCESS)
 }
 
 fn launch(args: &[String]) -> JxResult<ExitCode> {
