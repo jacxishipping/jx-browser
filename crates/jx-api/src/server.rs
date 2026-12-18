@@ -16,6 +16,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Process-wide shutdown flag, set from a signal handler.
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// Ask any running server (and the CLI's launch loop) to stop.
+///
+/// Safe to call from a signal handler: it only stores an atomic.
+pub fn request_shutdown() {
+    SHUTDOWN.store(true, Ordering::Relaxed);
+}
+
+/// Whether a shutdown has been requested.
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN.load(Ordering::Relaxed)
+}
+
 /// Where to listen and how to authenticate.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -49,16 +64,24 @@ pub fn serve(browser: Browser, cfg: ServerConfig) -> JxResult<()> {
 /// Serve on an already-bound listener. Split out so tests can use port 0.
 pub fn serve_on(browser: Browser, listener: TcpListener, cfg: ServerConfig) -> JxResult<()> {
     let api = Arc::new(Mutex::new(Api::new(browser, cfg.token)));
-    for stream in listener.incoming() {
-        if cfg
-            .shutdown
-            .as_ref()
-            .is_some_and(|s| s.load(Ordering::Relaxed))
+    // Non-blocking accept so a shutdown request (signal or flag) is noticed
+    // promptly instead of waiting for the next connection.
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| jx_core::JxError::io(format!("set nonblocking: {e}")))?;
+    loop {
+        if shutdown_requested()
+            || cfg
+                .shutdown
+                .as_ref()
+                .is_some_and(|s| s.load(Ordering::Relaxed))
         {
             break;
         }
-        match stream {
-            Ok(stream) => {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                // Accepted sockets inherit non-blocking on some platforms.
+                let _ = stream.set_nonblocking(false);
                 let api = Arc::clone(&api);
                 std::thread::spawn(move || {
                     if let Err(e) = handle_conn(stream, api) {
@@ -66,8 +89,17 @@ pub fn serve_on(browser: Browser, listener: TcpListener, cfg: ServerConfig) -> J
                     }
                 });
             }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
             Err(e) => eprintln!("jx-api: accept error: {e}"),
         }
+    }
+    // Reap the browser explicitly: lingering keep-alive threads may still hold
+    // a reference, so relying on Drop would leak Chromium at process exit.
+    {
+        let mut api = api.lock().unwrap_or_else(|p| p.into_inner());
+        api.shutdown();
     }
     Ok(())
 }

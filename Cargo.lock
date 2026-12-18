@@ -36,6 +36,7 @@ dependencies = [
  "jx-process",
  "jx-resource",
  "jx-session",
+ "libc",
  "serde",
  "serde_json",
 ]

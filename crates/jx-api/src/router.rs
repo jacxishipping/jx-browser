@@ -45,6 +45,13 @@ impl Api {
         &self.events
     }
 
+    /// Stop the browser and every session. Idempotent; called when the accept
+    /// loop ends so Chromium is reaped even if connection threads still hold a
+    /// reference to this `Api`.
+    pub fn shutdown(&mut self) {
+        self.browser.shutdown();
+    }
+
     /// Handle one request. Never panics; errors become JSON responses.
     pub fn handle(&mut self, req: &Request) -> Response {
         let resp = match self.route(req) {

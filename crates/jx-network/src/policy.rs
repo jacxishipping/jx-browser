@@ -90,6 +90,16 @@ impl NavigationPolicy {
         if is_metadata_host(&host) {
             return CheckOutcome::Block(format!("cloud metadata host blocked: {host}"));
         }
+        // Explicit opt-in: a URL the operator named may reach private addresses.
+        // Metadata hosts above stay blocked regardless.
+        if self
+            .config
+            .allow_private_urls
+            .iter()
+            .any(|entry| private_url_allowed(entry, &parsed))
+        {
+            return CheckOutcome::Allow;
+        }
         // Literal IP in the URL.
         if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
             if is_blocked_ip(&ip) {
@@ -150,6 +160,34 @@ pub fn check_url(url: &str, config: &PolicyConfig) -> CheckOutcome {
 fn domain_matches(host: &str, suffix: &str) -> bool {
     let s = suffix.trim_start_matches('.').to_ascii_lowercase();
     host == s || host.ends_with(&format!(".{s}"))
+}
+
+/// Whether `entry` (from `allow_private_urls`) covers `target`.
+///
+/// An entry may be a full URL (`http://127.0.0.1:8099/`) or a bare host
+/// (`127.0.0.1`, `localhost`). A URL entry matches the same scheme and host,
+/// and the same port when one is given; a bare host matches on host alone.
+fn private_url_allowed(entry: &str, target: &ParsedUrl) -> bool {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return false;
+    }
+    match ParsedUrl::parse(entry) {
+        Ok(parsed) if !parsed.host.is_empty() => {
+            parsed.host.eq_ignore_ascii_case(&target.host)
+                && parsed.scheme == target.scheme
+                && parsed.port.is_none_or(|p| Some(p) == target.port)
+        }
+        // Not a URL: treat it as a bare host.
+        _ => {
+            let host = entry
+                .trim_start_matches("//")
+                .split('/')
+                .next()
+                .unwrap_or(entry);
+            host.eq_ignore_ascii_case(&target.host)
+        }
+    }
 }
 
 fn is_metadata_host(host: &str) -> bool {
@@ -311,6 +349,41 @@ mod tests {
         // Uses the system resolver: localhost maps to 127.0.0.1/::1 here.
         let out = policy().check("http://localhost:8080/");
         assert!(!out.is_allowed(), "localhost must be blocked, got {out:?}");
+    }
+
+    #[test]
+    fn allow_private_urls_is_honored() {
+        let cfg = PolicyConfig {
+            allow_private_urls: vec!["http://127.0.0.1:8099/".into()],
+            ..Default::default()
+        };
+        let p = NavigationPolicy::new(cfg);
+        // The exact origin is allowed...
+        assert!(p.check_parts("http://127.0.0.1:8099/", no_dns).is_allowed());
+        assert!(p
+            .check_parts("http://127.0.0.1:8099/v1/status?x=1", no_dns)
+            .is_allowed());
+        // ...but not another port, scheme or host.
+        assert!(!p.check_parts("http://127.0.0.1:9999/", no_dns).is_allowed());
+        assert!(!p
+            .check_parts("https://127.0.0.1:8099/", no_dns)
+            .is_allowed());
+        assert!(!p.check_parts("http://10.0.0.1:8099/", no_dns).is_allowed());
+        // Metadata hosts stay blocked even when explicitly listed.
+        let cfg = PolicyConfig {
+            allow_private_urls: vec!["http://169.254.169.254".into()],
+            ..Default::default()
+        };
+        let p = NavigationPolicy::new(cfg);
+        assert!(!p
+            .check_parts("http://169.254.169.254/latest/meta-data/", no_dns)
+            .is_allowed());
+        // A bare host allows any port on it.
+        let p = NavigationPolicy::new(PolicyConfig {
+            allow_private_urls: vec!["localhost".into()],
+            ..Default::default()
+        });
+        assert!(p.check_parts("http://localhost:1234/", no_dns).is_allowed());
     }
 
     #[test]

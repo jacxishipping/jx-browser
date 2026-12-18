@@ -289,6 +289,24 @@ fn make_browser(cfg: &BrowserConfig) -> JxResult<jx_session::Browser> {
     jx_session::Browser::new(handle)
 }
 
+/// Install SIGINT/SIGTERM handlers that request a clean shutdown, so the
+/// browser process is reaped instead of orphaned.
+#[cfg(unix)]
+fn install_shutdown_handlers() {
+    extern "C" fn on_signal(_: libc::c_int) {
+        jx_api::request_shutdown();
+    }
+    // Storing an atomic is async-signal-safe.
+    unsafe {
+        let handler = on_signal as *const () as libc::sighandler_t;
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_shutdown_handlers() {}
+
 fn serve(args: &[String]) -> JxResult<ExitCode> {
     let mut cfg = load_config()?;
     if flag(args, "--no-sandbox") {
@@ -309,6 +327,7 @@ fn serve(args: &[String]) -> JxResult<ExitCode> {
         ));
     }
     let browser = make_browser(&cfg)?;
+    install_shutdown_handlers();
     jx_api::serve(
         browser,
         jx_api::ServerConfig {
@@ -343,10 +362,13 @@ fn launch(args: &[String]) -> JxResult<ExitCode> {
         mode.as_str()
     );
     println!("press Ctrl-C to stop");
-    // Wait forever; Ctrl-C terminates the process and Drop shuts Chromium down.
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(3600));
+    // Wait until a shutdown signal arrives; Drop then stops Chromium.
+    install_shutdown_handlers();
+    while !jx_api::shutdown_requested() {
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    println!("shutting down");
+    Ok(ExitCode::SUCCESS)
 }
 
 fn one_shot(args: &[String]) -> JxResult<(jx_session::Browser, String, jx_core::SessionId)> {

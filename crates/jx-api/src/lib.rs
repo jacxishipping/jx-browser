@@ -21,4 +21,4 @@ pub mod ws;
 
 pub use http::{Request, Response};
 pub use router::Api;
-pub use server::{serve, serve_on, ServerConfig};
+pub use server::{request_shutdown, serve, serve_on, shutdown_requested, ServerConfig};
