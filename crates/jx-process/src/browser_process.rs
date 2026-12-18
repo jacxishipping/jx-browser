@@ -3,7 +3,7 @@
 
 use jx_core::{ErrorKind, JxError, JxResult};
 use jx_platform::{kill_tree, Platform};
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -67,11 +67,34 @@ fn read_log_tail(path: &Path, max: usize) -> String {
     String::from_utf8_lossy(&buf).to_string()
 }
 
-fn pick_port() -> JxResult<u16> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-    Ok(port)
+/// Read the port Chromium actually bound from its `DevToolsActivePort` file.
+///
+/// Chromium writes this when started with `--remote-debugging-port=0`, which
+/// avoids the bind-then-close race of picking a port ourselves (two browsers
+/// started at once could otherwise be handed the same port).
+fn wait_for_devtools_port(
+    user_data_dir: &std::path::Path,
+    deadline: std::time::Instant,
+) -> JxResult<u16> {
+    let path = user_data_dir.join("DevToolsActivePort");
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Some(port) = text
+                .lines()
+                .next()
+                .and_then(|l| l.trim().parse::<u16>().ok())
+            {
+                return Ok(port);
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(JxError::new(
+                ErrorKind::Timeout,
+                "Chromium did not report a DevTools port",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
 }
 
 impl BrowserProcess {
@@ -84,16 +107,12 @@ impl BrowserProcess {
             ));
         }
         std::fs::create_dir_all(&opts.user_data_dir)?;
-        let port = match opts.port {
-            Some(p) => p,
-            None => pick_port()?,
-        };
-        let addr: SocketAddr = format!("127.0.0.1:{port}")
-            .parse()
-            .expect("valid loopback addr");
+        // Port 0 lets Chromium pick and report its own port, race-free.
+        let requested_port = opts.port;
+        let port_arg = requested_port.unwrap_or(0);
 
         let mut cmd = Command::new(&opts.binary);
-        cmd.arg(format!("--remote-debugging-port={port}"))
+        cmd.arg(format!("--remote-debugging-port={port_arg}"))
             .arg("--remote-debugging-address=127.0.0.1")
             .arg(format!("--user-data-dir={}", opts.user_data_dir.display()))
             .arg("--no-first-run")
@@ -145,6 +164,13 @@ impl BrowserProcess {
         let pid = child.id();
 
         let deadline = Instant::now() + opts.startup_timeout;
+        let port = match requested_port {
+            Some(p) => p,
+            None => wait_for_devtools_port(&opts.user_data_dir, deadline)?,
+        };
+        let addr: SocketAddr = format!("127.0.0.1:{port}")
+            .parse()
+            .expect("valid loopback addr");
         let version = loop {
             if let Some(status) = child.try_wait()? {
                 let tail = read_log_tail(&log_path, 2048);
