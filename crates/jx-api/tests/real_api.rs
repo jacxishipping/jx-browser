@@ -97,8 +97,10 @@ fn request(
     body: Option<&str>,
 ) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("connect");
+    // Generous: these tests launch real browsers in parallel, and a busy CI
+    // runner can take a while to answer the first session request.
     stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
+        .set_read_timeout(Some(Duration::from_secs(120)))
         .unwrap();
     let body = body.unwrap_or("");
     let auth = token
