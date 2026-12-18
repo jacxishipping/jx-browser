@@ -186,7 +186,19 @@ impl BrowserProcess {
                 }
                 Err(e) => {
                     let _ = kill_tree(pid, true);
-                    let _ = child.wait();
+                    // Never wait unbounded: on Windows the tree kill can fail
+                    // and wait() would then block forever.
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < deadline {
+                        match child.try_wait() {
+                            Ok(Some(_)) => break,
+                            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                            Err(_) => break,
+                        }
+                    }
+                    if matches!(child.try_wait(), Ok(None)) {
+                        let _ = child.kill();
+                    }
                     return Err(JxError::new(
                         ErrorKind::Timeout,
                         format!("Chromium DevTools endpoint did not come up: {e}"),
