@@ -126,10 +126,6 @@ fn request(
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "windows",
-    ignore = "session info CDP round trip hangs on Windows; see docs/troubleshooting/README.md"
-)]
 fn rest_api_end_to_end() {
     let Some(mut b) = browser("rest") else { return };
     // DIAG: the same operation from the test's main thread, bounded by a join
@@ -312,10 +308,6 @@ fn websocket_event_stream_handshake_and_hello() {
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "windows",
-    ignore = "session info CDP round trip hangs on Windows; see docs/troubleshooting/README.md"
-)]
 fn screencast_streams_jpeg_frames() {
     let Some(b) = browser("cast") else { return };
     let server = start_server(b, Some(TOKEN));

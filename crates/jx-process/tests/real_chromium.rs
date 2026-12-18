@@ -11,23 +11,31 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::Duration;
 
-/// Serve `body` as HTML on a loopback port; returns (url, join handle).
-fn serve_html(body: &'static str) -> (String, std::thread::JoinHandle<()>) {
+/// Serve `body` as HTML on a loopback port; returns the URL.
+///
+/// Every connection is answered on its own thread: Chromium opens speculative
+/// connections that send nothing, and a single-accept server would answer one
+/// of those instead of the real page request (the page then shows an error
+/// page whose title is the host).
+fn serve_html(body: &'static str) -> String {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let addr = listener.local_addr().expect("addr");
-    let handle = std::thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(response.as_bytes());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            });
         }
     });
-    (format!("http://{addr}/"), handle)
+    format!("http://{addr}/")
 }
 
 fn chromium_path() -> Option<std::path::PathBuf> {
@@ -46,7 +54,7 @@ fn spawn_navigate_and_read_title() -> JxResult<()> {
         eprintln!("SKIP: no Chromium available");
         return Ok(());
     };
-    let (url, server) = serve_html(
+    let url = serve_html(
         "<html><head><title>JX Test Page</title></head><body><h1>Hello</h1></body></html>",
     );
     let profile = tmp_profile("title");
@@ -89,7 +97,6 @@ fn spawn_navigate_and_read_title() -> JxResult<()> {
 
     conn.close();
     browser.shutdown(Duration::from_secs(5))?;
-    server.join().ok();
     let _ = std::fs::remove_dir_all(&profile);
     Ok(())
 }
