@@ -67,33 +67,112 @@ fn read_log_tail(path: &Path, max: usize) -> String {
     String::from_utf8_lossy(&buf).to_string()
 }
 
+/// Force-kill a browser that failed to start and reap it, bounded.
+///
+/// Dropping a `Child` does not terminate it, so every startup-failure path
+/// must go through here or the browser (and its renderers) leak. Never wait
+/// unbounded: on Windows the tree kill can fail and `wait()` would then block
+/// forever, so each reap attempt polls against a deadline.
+fn terminate_startup_child(child: &mut Child, pid: u32) {
+    let _ = kill_tree(pid, true);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None) => break,
+        }
+    }
+    // The tree kill did not take; kill the leader directly and reap it,
+    // again bounded so a pathological process cannot hang startup forever.
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// Error for a browser that exited before its DevTools endpoint came up,
+/// carrying the tail of its log so the cause is visible to the caller.
+fn startup_exit_error(status: std::process::ExitStatus, log_path: &Path) -> JxError {
+    let tail = read_log_tail(log_path, 2048);
+    let tail = tail.trim();
+    if tail.is_empty() {
+        JxError::new(
+            ErrorKind::BrowserUnavailable,
+            format!("Chromium exited during startup ({status})"),
+        )
+    } else {
+        JxError::new(
+            ErrorKind::BrowserUnavailable,
+            format!("Chromium exited during startup ({status}): {tail}"),
+        )
+    }
+}
+
 /// Read the port Chromium actually bound from its `DevToolsActivePort` file.
 ///
 /// Chromium writes this when started with `--remote-debugging-port=0`, which
 /// avoids the bind-then-close race of picking a port ourselves (two browsers
 /// started at once could otherwise be handed the same port).
+///
+/// Fails fast when Chromium exits before writing the file (a sandbox or
+/// library failure exits in milliseconds; waiting out the full startup
+/// timeout only delays the same error), and terminates the browser on
+/// timeout so a hung startup does not leak the process tree.
 fn wait_for_devtools_port(
-    user_data_dir: &std::path::Path,
-    deadline: std::time::Instant,
+    child: &mut Child,
+    pid: u32,
+    user_data_dir: &Path,
+    log_path: &Path,
+    deadline: Instant,
 ) -> JxResult<u16> {
     let path = user_data_dir.join("DevToolsActivePort");
     loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // The leader is gone, but renderers it forked may not be.
+                let _ = kill_tree(pid, true);
+                return Err(startup_exit_error(status, log_path));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                terminate_startup_child(child, pid);
+                return Err(JxError::new(
+                    ErrorKind::BrowserUnavailable,
+                    format!("failed to poll Chromium during startup: {e}"),
+                ));
+            }
+        }
         if let Ok(text) = std::fs::read_to_string(&path) {
             if let Some(port) = text
                 .lines()
                 .next()
                 .and_then(|l| l.trim().parse::<u16>().ok())
+                .filter(|port| *port != 0)
             {
                 return Ok(port);
             }
         }
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
+            terminate_startup_child(child, pid);
+            let tail = read_log_tail(log_path, 2048);
+            let tail = tail.trim();
             return Err(JxError::new(
                 ErrorKind::Timeout,
-                "Chromium did not report a DevTools port",
+                if tail.is_empty() {
+                    "Chromium did not report a DevTools port".to_string()
+                } else {
+                    format!("Chromium did not report a DevTools port: {tail}")
+                },
             ));
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -107,6 +186,10 @@ impl BrowserProcess {
             ));
         }
         std::fs::create_dir_all(&opts.user_data_dir)?;
+        // A reused profile still holds the previous browser's
+        // DevToolsActivePort; remove it so startup cannot read a stale port
+        // before this Chromium has bound its own.
+        let _ = std::fs::remove_file(opts.user_data_dir.join("DevToolsActivePort"));
         // Port 0 lets Chromium pick and report its own port, race-free.
         let requested_port = opts.port;
         let port_arg = requested_port.unwrap_or(0);
@@ -166,18 +249,28 @@ impl BrowserProcess {
         let deadline = Instant::now() + opts.startup_timeout;
         let port = match requested_port {
             Some(p) => p,
-            None => wait_for_devtools_port(&opts.user_data_dir, deadline)?,
+            None => {
+                wait_for_devtools_port(&mut child, pid, &opts.user_data_dir, &log_path, deadline)?
+            }
         };
         let addr: SocketAddr = format!("127.0.0.1:{port}")
             .parse()
             .expect("valid loopback addr");
         let version = loop {
-            if let Some(status) = child.try_wait()? {
-                let tail = read_log_tail(&log_path, 2048);
-                return Err(JxError::new(
-                    ErrorKind::BrowserUnavailable,
-                    format!("Chromium exited during startup ({status}): {}", tail.trim()),
-                ));
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    // The leader is gone, but renderers it forked may not be.
+                    let _ = kill_tree(pid, true);
+                    return Err(startup_exit_error(status, &log_path));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    terminate_startup_child(&mut child, pid);
+                    return Err(JxError::new(
+                        ErrorKind::BrowserUnavailable,
+                        format!("failed to poll Chromium during startup: {e}"),
+                    ));
+                }
             }
             match jx_cdp::http::version(addr, Duration::from_millis(500)) {
                 Ok(v) => break v,
@@ -185,23 +278,16 @@ impl BrowserProcess {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 Err(e) => {
-                    let _ = kill_tree(pid, true);
-                    // Never wait unbounded: on Windows the tree kill can fail
-                    // and wait() would then block forever.
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    while Instant::now() < deadline {
-                        match child.try_wait() {
-                            Ok(Some(_)) => break,
-                            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                            Err(_) => break,
-                        }
-                    }
-                    if matches!(child.try_wait(), Ok(None)) {
-                        let _ = child.kill();
-                    }
+                    terminate_startup_child(&mut child, pid);
+                    let tail = read_log_tail(&log_path, 2048);
+                    let tail = tail.trim();
                     return Err(JxError::new(
                         ErrorKind::Timeout,
-                        format!("Chromium DevTools endpoint did not come up: {e}"),
+                        if tail.is_empty() {
+                            format!("Chromium DevTools endpoint did not come up: {e}")
+                        } else {
+                            format!("Chromium DevTools endpoint did not come up: {e}: {tail}")
+                        },
                     ));
                 }
             }
