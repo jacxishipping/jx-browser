@@ -78,6 +78,16 @@ impl CdpConnection {
 
     /// Send a CDP command and wait for its response.
     pub fn call(&mut self, method: &str, params: Value) -> JxResult<Value> {
+        eprintln!("DIAG call start {method}");
+        let out = self.call_inner(method, params);
+        eprintln!(
+            "DIAG call end {method} -> {:?}",
+            out.as_ref().map(|_| "ok").map_err(|e| e.kind)
+        );
+        out
+    }
+
+    fn call_inner(&mut self, method: &str, params: Value) -> JxResult<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let msg = json!({ "id": id, "method": method, "params": params });
