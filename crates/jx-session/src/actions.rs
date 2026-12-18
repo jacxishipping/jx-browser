@@ -82,8 +82,10 @@ pub fn fill(
     focus_element(conn, selector)?;
     if clear_first {
         // Select all + delete works for inputs, textareas and contenteditable.
-        conn.call("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2 }))?;
-        conn.call("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2 }))?;
+        // CDP modifiers: Alt=1, Ctrl=2, Meta=4, Shift=8. macOS uses Cmd (Meta).
+        let select_all = if cfg!(target_os = "macos") { 4 } else { 2 };
+        conn.call("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": select_all }))?;
+        conn.call("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": select_all }))?;
         press_key(conn, "Backspace")?;
     }
     type_text(conn, text)

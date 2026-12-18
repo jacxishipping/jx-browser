@@ -82,13 +82,24 @@ impl CdpConnection {
         self.next_id += 1;
         let msg = json!({ "id": id, "method": method, "params": params });
         self.ws.send_text(&msg.to_string())?;
+        // The socket carries a short read timeout (the connect timeout), so a
+        // slow browser can make one read time out while the reply is still
+        // coming. Keep waiting until a real deadline instead of failing.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
-            let text = self.ws.read_text()?.ok_or_else(|| {
-                JxError::new(
-                    ErrorKind::BrowserUnavailable,
-                    format!("CDP socket closed during {method}"),
-                )
-            })?;
+            let text = match self.ws.read_text() {
+                Ok(Some(text)) => text,
+                Ok(None) => {
+                    return Err(JxError::new(
+                        ErrorKind::BrowserUnavailable,
+                        format!("CDP socket closed during {method}"),
+                    ))
+                }
+                Err(e) if e.kind == ErrorKind::Timeout && std::time::Instant::now() < deadline => {
+                    continue
+                }
+                Err(e) => return Err(e),
+            };
             let value: Value = serde_json::from_str(&text)?;
             if let Some(msg_id) = value.get("id").and_then(Value::as_u64) {
                 if msg_id != id {

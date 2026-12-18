@@ -103,6 +103,8 @@ pub fn wait_group_gone(pid: u32, timeout: std::time::Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // Every test here is Unix-only, so the imports are too.
+    #[cfg(unix)]
     use super::*;
     #[cfg(unix)]
     use std::os::unix::process::CommandExt;
