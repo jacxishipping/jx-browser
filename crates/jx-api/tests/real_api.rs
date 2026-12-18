@@ -96,6 +96,8 @@ fn request(
     token: Option<&str>,
     body: Option<&str>,
 ) -> (u16, String) {
+    eprintln!("DIAG -> {method} {path}");
+    let started = std::time::Instant::now();
     let mut stream = TcpStream::connect(addr).expect("connect");
     // Generous: these tests launch real browsers in parallel, and a busy CI
     // runner can take a while to answer the first session request.
@@ -122,6 +124,10 @@ fn request(
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    eprintln!(
+        "DIAG <- {method} {path} {status} in {:?}",
+        started.elapsed()
+    );
     (status, body.to_string())
 }
 
