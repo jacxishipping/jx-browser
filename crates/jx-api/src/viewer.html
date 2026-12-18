@@ -7,6 +7,7 @@
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body {
     margin: 0; font: 14px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
     background: #0f1115; color: #e6e8ee; display: flex; flex-direction: column; height: 100vh;
@@ -15,6 +16,16 @@
     display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
     padding: 10px 14px; background: #171a21; border-bottom: 1px solid #262b36;
   }
+  #controls {
+    display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+    padding: 8px 14px; background: #12151b; border-bottom: 1px solid #262b36;
+  }
+  #controls .sep { width: 1px; height: 22px; background: #262b36; margin: 0 2px; }
+  #url { flex: 1 1 320px; min-width: 200px; }
+  #locator { width: 200px; }
+  #fillText { width: 130px; }
+  #key { width: 130px; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
   h1 { font-size: 15px; margin: 0 12px 0 0; font-weight: 600; letter-spacing: .2px; }
   input, select, button {
     font: inherit; color: inherit; background: #0f1115;
@@ -51,6 +62,29 @@
   <button id="watch" class="primary">Watch</button>
   <button id="stop">Stop</button>
 </header>
+<div id="controls">
+  <input id="url" placeholder="https://example.com" spellcheck="false">
+  <button id="go" class="primary">Go</button>
+  <button id="back" title="History back">←</button>
+  <button id="reload" title="Reload">⟳</button>
+  <span class="sep"></span>
+  <select id="locatorKind" title="How to find the element">
+    <option value="css">CSS</option>
+    <option value="text">Text</option>
+    <option value="label">Label</option>
+    <option value="placeholder">Placeholder</option>
+    <option value="role">Role</option>
+    <option value="test_id">Test id</option>
+  </select>
+  <input id="locator" placeholder="#submit or Sign in" spellcheck="false">
+  <button id="click">Click</button>
+  <input id="fillText" placeholder="text to fill">
+  <button id="fill">Fill</button>
+  <input id="key" placeholder="Enter">
+  <button id="press">Press</button>
+  <button id="scrollUp" title="Scroll up">↑</button>
+  <button id="scrollDown" title="Scroll down">↓</button>
+</div>
 <main>
   <div id="placeholder">
     Enter the API token, pick a session and press <code>Watch</code>.<br>
@@ -149,6 +183,68 @@
       bytesEl.textContent = bytes >= 1e6 ? (bytes / 1e6).toFixed(2) + " MB" : (bytes / 1e3).toFixed(1) + " kB";
     };
   }
+
+  // ---- page controls ----
+  const currentSession = () => sessionEl.value;
+
+  async function act(path, body) {
+    const id = currentSession();
+    if (!id) { setStatus("no session selected", "err"); return; }
+    const t = tokenEl.value.trim();
+    if (!t) { setStatus("token required", "err"); return; }
+    setStatus("working…");
+    try {
+      const res = await fetch(`/v1/sessions/${encodeURIComponent(id)}/${path}`, {
+        method: "POST",
+        headers: { ...authHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify(body || {}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.error?.message || res.statusText);
+      setStatus(path + " ok", "ok");
+      if (path === "navigate" || path === "back" || path === "reload") refreshUrl();
+    } catch (e) {
+      setStatus(path + " failed: " + e.message, "err");
+    }
+  }
+
+  function locator() {
+    const value = $("locator").value.trim();
+    if (!value) { setStatus("enter a locator first", "err"); return null; }
+    return { [$("locatorKind").value]: value };
+  }
+
+  async function refreshUrl() {
+    const id = currentSession();
+    if (!id) return;
+    try {
+      const res = await fetch(`/v1/sessions/${encodeURIComponent(id)}/url`, { headers: authHeaders() });
+      const data = await res.json();
+      if (res.ok && data.url) $("url").value = data.url;
+    } catch {}
+  }
+
+  function navigate() {
+    let url = $("url").value.trim();
+    if (!url) return;
+    if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) url = "https://" + url;
+    $("url").value = url;
+    act("navigate", { url });
+  }
+
+  $("go").addEventListener("click", navigate);
+  $("url").addEventListener("keydown", (e) => { if (e.key === "Enter") navigate(); });
+  $("back").addEventListener("click", () => act("back", {}));
+  $("reload").addEventListener("click", () => act("reload", {}));
+  $("click").addEventListener("click", () => { const l = locator(); if (l) act("click", { locator: l }); });
+  $("fill").addEventListener("click", () => {
+    const l = locator();
+    if (l) act("fill", { locator: l, text: $("fillText").value });
+  });
+  $("press").addEventListener("click", () => act("press", { key: $("key").value.trim() || "Enter" }));
+  $("scrollUp").addEventListener("click", () => act("scroll", { dy: -400 }));
+  $("scrollDown").addEventListener("click", () => act("scroll", { dy: 400 }));
+  sessionEl.addEventListener("change", refreshUrl);
 
   $("refresh").addEventListener("click", loadSessions);
   $("watch").addEventListener("click", watch);

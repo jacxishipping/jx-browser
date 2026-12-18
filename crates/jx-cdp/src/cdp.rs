@@ -154,8 +154,8 @@ impl CdpConnection {
                 "CDP socket closed",
             )),
             Err(e) => {
-                // A timeout surfaces as an io error on the socket.
-                if e.message.contains("timed out") || e.message.contains("WouldBlock") {
+                // A read timeout surfaces as ErrorKind::Timeout.
+                if e.kind == ErrorKind::Timeout {
                     Ok(None)
                 } else {
                     Err(e)

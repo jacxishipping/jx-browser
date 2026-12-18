@@ -83,11 +83,8 @@ impl Api {
         }
 
         // The viewer is a static page; it asks for the token itself.
-        if matches!(segs.as_slice(), [] | ["viewer"]) {
-            return match req.method.as_str() {
-                "GET" | "HEAD" => Ok(Response::new(200, "text/html; charset=utf-8", VIEWER_HTML)),
-                _ => Ok(method_not_allowed("GET")),
-            };
+        if let Some(resp) = static_response(req) {
+            return Ok(resp);
         }
 
         if segs.first() != Some(&"v1") {
@@ -480,6 +477,21 @@ pub fn parse_locator(body: &Value) -> JxResult<Locator> {
     Ok(loc)
 }
 
+/// Static assets that need no browser access and therefore no lock.
+///
+/// Served before the API mutex is taken so a browser navigating to the viewer
+/// cannot deadlock against the request that is driving it.
+pub fn static_response(req: &Request) -> Option<Response> {
+    let path = req.path.trim_end_matches('/');
+    if !matches!(path, "" | "/viewer") {
+        return None;
+    }
+    Some(match req.method.as_str() {
+        "GET" | "HEAD" => Response::new(200, "text/html; charset=utf-8", VIEWER_HTML),
+        _ => method_not_allowed("GET"),
+    })
+}
+
 fn method_not_allowed(allow: &str) -> Response {
     let mut r = Response::error(405, "method_not_allowed", format!("allowed: {allow}"));
     r.headers.push(("Allow".to_string(), allow.to_string()));
@@ -517,6 +529,23 @@ mod tests {
         assert!(constant_time_eq(b"secret", b"secret"));
         assert!(!constant_time_eq(b"secret", b"secreT"));
         assert!(!constant_time_eq(b"secret", b"secre"));
+    }
+
+    #[test]
+    fn static_assets_are_recognized() {
+        let get = |path: &str, method: &str| {
+            let raw = format!("{method} {path} HTTP/1.1\r\nHost: x\r\n\r\n");
+            let mut c = std::io::Cursor::new(raw.into_bytes());
+            crate::http::Request::read(&mut c).unwrap().unwrap()
+        };
+        // Served without the browser lock.
+        assert!(static_response(&get("/", "GET")).is_some());
+        assert!(static_response(&get("/viewer", "GET")).is_some());
+        // Everything else takes the normal route.
+        assert!(static_response(&get("/v1/status", "GET")).is_none());
+        assert!(static_response(&get("/health", "GET")).is_none());
+        // Wrong method is rejected, not silently served.
+        assert_eq!(static_response(&get("/", "POST")).unwrap().status, 405);
     }
 
     #[test]

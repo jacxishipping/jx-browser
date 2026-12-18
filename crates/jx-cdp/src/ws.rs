@@ -278,7 +278,17 @@ impl WebSocket {
                 continue;
             }
             let mut chunk = [0u8; 16 * 1024];
-            let n = self.stream.read(&mut chunk)?;
+            let n = match self.stream.read(&mut chunk) {
+                Ok(n) => n,
+                // A read timeout is not a failure: callers use it to poll.
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return Err(JxError::new(ErrorKind::Timeout, "CDP read timed out"))
+                }
+                Err(e) => return Err(JxError::from(e)),
+            };
             if n == 0 {
                 self.closed = true;
                 return Ok(None);

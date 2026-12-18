@@ -98,6 +98,15 @@ fn handle_conn(stream: TcpStream, api: Arc<Mutex<Api>>) -> JxResult<()> {
         }
         let keep_alive = req.keep_alive();
         let head_only = req.method == "HEAD";
+        // Static assets are served without the browser lock.
+        if let Some(resp) = crate::router::static_response(&req) {
+            resp.write(&mut writer, keep_alive, head_only)
+                .map_err(|e| jx_core::JxError::io(format!("write response: {e}")))?;
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
+        }
         let resp = {
             let mut api = api.lock().unwrap_or_else(|p| p.into_inner());
             api.handle(&req)
