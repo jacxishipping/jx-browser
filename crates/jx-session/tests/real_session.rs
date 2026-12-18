@@ -72,6 +72,51 @@ static ROUTES: &[(&str, &str)] = &[
         r#"<!doctype html><html><head><title>Other Page</title></head><body><h2>other</h2><a href="/form">back</a></body></html>"#,
     ),
     (
+        "/rich",
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Dashboard - Acme Console</title>
+        <style>.card{padding:12px}.muted{color:#888}nav a{margin-right:8px}</style>
+        <script>window.__STATE__ = {"user":"ada","features":["a","b","c"]};</script>
+        </head><body>
+        <header><nav>
+          <a href="/">Home</a> <a href="/projects">Projects</a> <a href="/billing">Billing</a>
+          <a href="/team">Team</a> <a href="/settings">Settings</a> <a href="/help">Help</a>
+        </nav></header>
+        <main>
+          <h1>Projects overview</h1>
+          <p class="muted">Welcome back, Ada. Here is what happened while you were away.</p>
+          <section class="card"><h2>Active deployments</h2>
+            <p>Three services are healthy and one needs attention.</p>
+            <ul><li>api-gateway - healthy</li><li>worker-queue - healthy</li>
+            <li>search-index - healthy</li><li>billing-cron - degraded</li></ul>
+            <button id="redeploy" type="button">Redeploy</button>
+            <button id="logs" type="button">View logs</button>
+          </section>
+          <section class="card"><h2>New project</h2>
+            <form id="np">
+              <label for="name">Project name</label>
+              <input id="name" name="name" placeholder="my-project">
+              <label for="region">Region</label>
+              <select id="region" name="region"><option>us-east-1</option><option>eu-west-1</option></select>
+              <label for="notify">Notify team</label><input id="notify" type="checkbox">
+              <button type="submit">Create project</button>
+            </form>
+          </section>
+          <section class="card"><h2>Recent activity</h2>
+            <table><thead><tr><th>When</th><th>Who</th><th>What</th></tr></thead><tbody>
+              <tr><td>2m ago</td><td>ada</td><td>deployed api-gateway</td></tr>
+              <tr><td>1h ago</td><td>bob</td><td>rotated a secret</td></tr>
+              <tr><td>3h ago</td><td>ada</td><td>invited carol</td></tr>
+            </tbody></table>
+          </section>
+          <div class="hidden" style="display:none"><p>debug panel</p><button>Hidden action</button></div>
+        </main>
+        <footer><p class="muted">Acme Console v4.2.1</p>
+          <a href="/terms">Terms</a> <a href="/privacy">Privacy</a> <a href="/status">Status</a>
+        </footer>
+        <script>document.getElementById('logs').onclick = () => console.log('logs');</script>
+        </body></html>"#,
+    ),
+    (
         "/dynamic",
         r#"<!doctype html><html><head><title>Dynamic</title></head><body>
         <div id="root"></div>
@@ -418,6 +463,54 @@ fn multi_tab_management() {
         "cannot close last tab"
     );
     b.shutdown();
+}
+
+/// Benchmark: how much smaller is the compact agent representation than a
+/// full DOM dump of the same page?
+#[test]
+fn compact_page_is_much_smaller_than_dom_dump() {
+    let Some(mut b) = browser("compress") else {
+        return;
+    };
+    let base = serve(ROUTES);
+    let (dom_len, json_len, md_len, elements, omitted) = {
+        let s = b.new_session("agent-c").expect("session");
+        let page = s.active().expect("page");
+        page.goto(&format!("{base}/rich")).expect("goto");
+        let dom = page.get_dom(None).unwrap();
+        let compact = page
+            .get_compact_page(&jx_compress::CompressOptions::default())
+            .unwrap();
+        let json = jx_compress::to_json(&compact);
+        let md = jx_compress::to_markdown(&compact);
+        (
+            dom.len(),
+            json.len(),
+            md.len(),
+            compact.elements.len(),
+            compact.omitted,
+        )
+    };
+    b.shutdown();
+    let json_ratio = 100.0 * json_len as f64 / dom_len as f64;
+    let md_ratio = 100.0 * md_len as f64 / dom_len as f64;
+    eprintln!(
+        "BENCHMARK dom_html={dom_len}B compact_json={json_len}B compact_md={md_len}B \
+         elements={elements} omitted={omitted} json_ratio={json_ratio:.1}% md_ratio={md_ratio:.1}%"
+    );
+    assert!(dom_len > 0, "dom dump is non-empty");
+    assert!(elements > 0, "compact page has actionable elements");
+    // Every form is smaller than the DOM dump; the markdown form (the most
+    // agent-efficient one) is under half. Pages with more markup noise compress
+    // far further because non-actionable content is dropped entirely.
+    assert!(
+        json_len < dom_len,
+        "compact json smaller than DOM: {json_len} vs {dom_len}"
+    );
+    assert!(
+        md_len * 2 < dom_len,
+        "compact markdown under half the DOM size: {md_len} vs {dom_len}"
+    );
 }
 
 #[test]

@@ -6,6 +6,7 @@ members = [
     "crates/jx-process",
     "crates/jx-cdp",
     "crates/jx-dom",
+    "crates/jx-compress",
     "crates/jx-network",
     "crates/jx-resource",
     "crates/jx-permission",
@@ -29,6 +30,7 @@ jx-platform = { path = "crates/jx-platform" }
 jx-process = { path = "crates/jx-process" }
 jx-cdp = { path = "crates/jx-cdp" }
 jx-dom = { path = "crates/jx-dom" }
+jx-compress = { path = "crates/jx-compress" }
 jx-network = { path = "crates/jx-network" }
 jx-resource = { path = "crates/jx-resource" }
 jx-permission = { path = "crates/jx-permission" }

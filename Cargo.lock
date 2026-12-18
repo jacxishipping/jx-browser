@@ -13,6 +13,7 @@ name = "jx-browser"
 version = "0.1.0"
 dependencies = [
  "jx-cdp",
+ "jx-compress",
  "jx-core",
  "jx-dom",
  "jx-network",
@@ -30,6 +31,16 @@ name = "jx-cdp"
 version = "0.1.0"
 dependencies = [
  "jx-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "jx-compress"
+version = "0.1.0"
+dependencies = [
+ "jx-core",
+ "jx-dom",
  "serde",
  "serde_json",
 ]
@@ -113,6 +124,7 @@ name = "jx-session"
 version = "0.1.0"
 dependencies = [
  "jx-cdp",
+ "jx-compress",
  "jx-core",
  "jx-dom",
  "jx-network",

@@ -147,6 +147,17 @@ pub fn tools() -> Vec<ToolDef> {
             }), &["session_id"]),
         },
         ToolDef {
+            name: "browser_get_compact_page",
+            description: "Compact agent-oriented page representation: only actionable elements, with stable refs, labels and actions. Far smaller than a full DOM dump.",
+            input_schema: obj(json!({
+                "session_id": session_id_prop(),
+                "max_elements": { "type": "integer", "minimum": 1, "maximum": 500 },
+                "include_hidden": { "type": "boolean" },
+                "include_hrefs": { "type": "boolean" },
+                "format": { "type": "string", "enum": ["json", "markdown"], "default": "json" }
+            }), &["session_id"]),
+        },
+        ToolDef {
             name: "browser_extract_text",
             description: "Visible text of the page (innerText).",
             input_schema: obj(json!({ "session_id": session_id_prop(), "selector": { "type": "string" } }), &["session_id"]),
@@ -460,6 +471,30 @@ fn call_tool_inner(browser: &mut Browser, name: &str, args: &Value) -> JxResult<
             let elements = s.active()?.get_interactive_elements(&query)?;
             Ok(json_text(&serde_json::to_value(elements)?))
         }
+        "browser_get_compact_page" => {
+            let opts = jx_compress::CompressOptions {
+                max_elements: args
+                    .get("max_elements")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(200),
+                include_hidden: args
+                    .get("include_hidden")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                include_hrefs: args
+                    .get("include_hrefs")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            };
+            let s = browser.get(&session_id, &agent, Operation::GetCompactPage)?;
+            let page = s.active()?.get_compact_page(&opts)?;
+            if args.get("format").and_then(Value::as_str) == Some("markdown") {
+                Ok(text(jx_compress::to_markdown(&page)))
+            } else {
+                Ok(text(jx_compress::to_json(&page)))
+            }
+        }
         "browser_extract_text" => {
             let selector = args
                 .get("selector")
@@ -734,6 +769,7 @@ mod tests {
             "browser_get_dom",
             "browser_get_accessibility_tree",
             "browser_get_interactive_elements",
+            "browser_get_compact_page",
             "browser_extract_text",
             "browser_extract_links",
             "browser_extract_tables",
@@ -762,6 +798,14 @@ mod tests {
     fn missing_session_id_is_invalid_argument() {
         let mut b = test_browser();
         let (content, is_error) = call_tool(&mut b, "browser_navigate", &json!({}));
+        assert!(is_error);
+        assert!(content[0]["text"].as_str().unwrap().contains("session_id"));
+    }
+
+    #[test]
+    fn compact_page_missing_session_id_is_invalid_argument() {
+        let mut b = test_browser();
+        let (content, is_error) = call_tool(&mut b, "browser_get_compact_page", &json!({}));
         assert!(is_error);
         assert!(content[0]["text"].as_str().unwrap().contains("session_id"));
     }

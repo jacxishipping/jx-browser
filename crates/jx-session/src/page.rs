@@ -224,6 +224,15 @@ impl Page {
         Ok(filter_snapshot(&snap, query))
     }
 
+    /// A compact, agent-oriented view of the page's actionable elements.
+    pub fn get_compact_page(
+        &mut self,
+        opts: &jx_compress::CompressOptions,
+    ) -> JxResult<jx_compress::CompactPage> {
+        let snap = self.snapshot()?;
+        Ok(jx_compress::compress(&snap, opts))
+    }
+
     pub fn get_links(&mut self) -> JxResult<Vec<Value>> {
         let v = jx_dom::dom::evaluate(
             &mut self.conn,

@@ -11,6 +11,7 @@ pub enum Operation {
     GetDom,
     GetAccessibilityTree,
     GetInteractiveElements,
+    GetCompactPage,
     Screenshot,
     GetText,
     GetStatus,
@@ -41,6 +42,7 @@ impl Operation {
             GetDom
             | GetAccessibilityTree
             | GetInteractiveElements
+            | GetCompactPage
             | Screenshot
             | GetText
             | GetStatus => Permission::Read,
@@ -59,6 +61,7 @@ impl Operation {
             GetDom => "get_dom",
             GetAccessibilityTree => "get_accessibility_tree",
             GetInteractiveElements => "get_interactive_elements",
+            GetCompactPage => "get_compact_page",
             Screenshot => "screenshot",
             GetText => "get_text",
             GetStatus => "get_status",
