@@ -19,6 +19,16 @@ Requests authenticate with `Authorization: Bearer <token>`. `X-Agent` names the
 calling agent for the permission system (default `api-client`); the token, not
 that header, is the security boundary.
 
+WebSocket clients (and any browser page) may instead pass `?token=<token>`,
+because a browser cannot set headers on a WebSocket handshake. Prefer the header
+where you can: URLs end up in logs and history.
+
+## Live viewer
+
+Open `http://127.0.0.1:8080/` in a browser for a built-in viewer: paste the token,
+pick a session and watch its live screencast. The page is static and open; it
+asks for the token itself and talks to the same API.
+
 ## Routes
 
 | Method | Path | Operation |

@@ -129,6 +129,11 @@ fn rest_api_end_to_end() {
     let server = start_server(b, Some(TOKEN));
     let addr = server.addr;
 
+    // The viewer is served without auth and is HTML.
+    let (status, body) = request(addr, "GET", "/", None, None);
+    assert_eq!(status, 200);
+    assert!(body.contains("Live Viewer"), "viewer page: {body}");
+
     // Health is open.
     let (status, body) = request(addr, "GET", "/health", None, None);
     assert_eq!(status, 200);
@@ -385,6 +390,43 @@ fn read_server_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
     let mut payload = vec![0u8; len];
     stream.read_exact(&mut payload).unwrap();
     (opcode, payload)
+}
+
+#[test]
+fn websocket_accepts_query_token() {
+    // Browsers cannot set an Authorization header on a WebSocket handshake,
+    // so the token may come from the query string.
+    let Some(b) = browser("ws-query") else { return };
+    let server = start_server(b, Some(TOKEN));
+    let addr = server.addr;
+
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let handshake = format!(
+        "GET /v1/events?token={TOKEN} HTTP/1.1\r\nHost: localhost\r\n\
+         Upgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream.write_all(handshake.as_bytes()).unwrap();
+
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    assert!(
+        String::from_utf8_lossy(&head).starts_with("HTTP/1.1 101"),
+        "query token accepted"
+    );
+
+    // The hello frame arrives.
+    let (opcode, payload) = read_server_frame(&mut stream);
+    assert_eq!(opcode, 0x1);
+    assert!(String::from_utf8_lossy(&payload).contains("hello"));
+    stream.write_all(&[0x88, 0x80, 1, 2, 3, 4]).unwrap();
 }
 
 #[test]

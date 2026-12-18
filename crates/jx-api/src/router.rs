@@ -15,6 +15,9 @@ use jx_session::session::Session;
 use serde_json::{json, Value};
 use std::time::Instant;
 
+/// The built-in live viewer, served at `/`.
+pub const VIEWER_HTML: &str = include_str!("viewer.html");
+
 /// Version reported by `/v1/status`.
 pub const API_VERSION: &str = "1.0";
 
@@ -75,6 +78,14 @@ impl Api {
                     200,
                     &json!({"status": "ok", "version": API_VERSION}),
                 )),
+                _ => Ok(method_not_allowed("GET")),
+            };
+        }
+
+        // The viewer is a static page; it asks for the token itself.
+        if matches!(segs.as_slice(), [] | ["viewer"]) {
+            return match req.method.as_str() {
+                "GET" | "HEAD" => Ok(Response::new(200, "text/html; charset=utf-8", VIEWER_HTML)),
                 _ => Ok(method_not_allowed("GET")),
             };
         }
@@ -361,10 +372,14 @@ impl Api {
         let Some(expected) = &self.token else {
             return Ok(());
         };
+        // Header first; a query parameter is accepted for browser clients,
+        // which cannot set headers on a WebSocket handshake.
+        let query_token = req.query("token");
         let provided = req
             .header("authorization")
             .and_then(|v| v.strip_prefix("Bearer "))
-            .map(str::trim);
+            .map(str::trim)
+            .or(query_token.as_deref());
         match provided {
             Some(t) if constant_time_eq(t.as_bytes(), expected.as_bytes()) => Ok(()),
             Some(_) => Err(JxError::permission_denied("invalid API token")),

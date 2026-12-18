@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JX Browser · Live Viewer</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font: 14px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: #0f1115; color: #e6e8ee; display: flex; flex-direction: column; height: 100vh;
+  }
+  header {
+    display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+    padding: 10px 14px; background: #171a21; border-bottom: 1px solid #262b36;
+  }
+  h1 { font-size: 15px; margin: 0 12px 0 0; font-weight: 600; letter-spacing: .2px; }
+  input, select, button {
+    font: inherit; color: inherit; background: #0f1115;
+    border: 1px solid #2c3240; border-radius: 6px; padding: 6px 9px;
+  }
+  input:focus, select:focus { outline: 1px solid #3b82f6; border-color: #3b82f6; }
+  button { cursor: pointer; background: #1d2430; }
+  button:hover { background: #263042; }
+  button.primary { background: #2563eb; border-color: #2563eb; }
+  button.primary:hover { background: #1d4ed8; }
+  #token { width: 220px; }
+  #session { min-width: 260px; }
+  main { flex: 1; display: flex; align-items: center; justify-content: center; overflow: auto; padding: 14px; }
+  #stage {
+    max-width: 100%; max-height: 100%; background: #05070a;
+    border: 1px solid #262b36; border-radius: 8px; min-width: 320px; min-height: 200px;
+    display: block;
+  }
+  footer {
+    display: flex; gap: 18px; padding: 7px 14px; background: #171a21;
+    border-top: 1px solid #262b36; color: #8b93a7; font-size: 12px; font-variant-numeric: tabular-nums;
+  }
+  .ok { color: #4ade80; } .err { color: #f87171; } .dim { color: #8b93a7; }
+  #placeholder { color: #8b93a7; text-align: center; max-width: 480px; }
+  #placeholder code { background: #171a21; padding: 2px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>JX Browser · Live Viewer</h1>
+  <input id="token" type="password" placeholder="API token" autocomplete="off">
+  <select id="session"><option value="">Loading sessions…</option></select>
+  <button id="refresh" title="Reload the session list">Refresh</button>
+  <button id="watch" class="primary">Watch</button>
+  <button id="stop">Stop</button>
+</header>
+<main>
+  <div id="placeholder">
+    Enter the API token, pick a session and press <code>Watch</code>.<br>
+    Start a session first: <code>POST /v1/sessions</code> or <code>browser_launch</code> over MCP.
+  </div>
+  <img id="stage" alt="Live page" hidden>
+</main>
+<footer>
+  <span id="status" class="dim">idle</span>
+  <span id="frames" class="dim">0 frames</span>
+  <span id="bytes" class="dim">0 B</span>
+  <span id="fps" class="dim">– fps</span>
+</footer>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const tokenEl = $("token"), sessionEl = $("session"), stage = $("stage");
+  const statusEl = $("status"), framesEl = $("frames"), bytesEl = $("bytes"), fpsEl = $("fps");
+  const placeholder = $("placeholder");
+
+  let ws = null, frames = 0, bytes = 0, windowFrames = 0, windowStart = 0, objectUrl = null;
+
+  tokenEl.value = sessionStorage.getItem("jx-token") || "";
+  tokenEl.addEventListener("change", () => sessionStorage.setItem("jx-token", tokenEl.value));
+
+  const setStatus = (text, cls = "dim") => { statusEl.textContent = text; statusEl.className = cls; };
+
+  function authHeaders() {
+    const t = tokenEl.value.trim();
+    return t ? { Authorization: "Bearer " + t } : {};
+  }
+
+  async function loadSessions() {
+    const t = tokenEl.value.trim();
+    if (!t) { sessionEl.innerHTML = '<option value="">Enter a token first</option>'; return; }
+    sessionEl.innerHTML = '<option value="">Loading…</option>';
+    try {
+      const res = await fetch("/v1/sessions", { headers: authHeaders() });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error?.message || res.statusText);
+      const list = Array.isArray(data) ? data : [];
+      sessionEl.innerHTML = list.length
+        ? list.map((s) => `<option value="${s.id}">${s.id} · ${s.owner} · ${s.tabs?.length ?? 0} tab(s)</option>`).join("")
+        : '<option value="">No sessions running</option>';
+    } catch (e) {
+      sessionEl.innerHTML = '<option value="">Could not load sessions</option>';
+      setStatus("list failed: " + e.message, "err");
+    }
+  }
+
+  function stop() {
+    if (ws) { try { ws.close(); } catch {} ws = null; }
+    stage.hidden = true; placeholder.hidden = false;
+    setStatus("stopped");
+  }
+
+  function watch() {
+    stop();
+    const id = sessionEl.value, t = tokenEl.value.trim();
+    if (!id) { setStatus("no session selected", "err"); return; }
+    if (!t) { setStatus("token required", "err"); return; }
+
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    const url = `${proto}://${location.host}/v1/sessions/${encodeURIComponent(id)}/screencast?token=${encodeURIComponent(t)}`;
+    frames = bytes = windowFrames = 0; windowStart = performance.now();
+    setStatus("connecting…");
+    ws = new WebSocket(url);
+    ws.binaryType = "arraybuffer";
+
+    ws.onopen = () => setStatus("connected", "ok");
+    ws.onerror = () => setStatus("socket error", "err");
+    ws.onclose = (e) => { setStatus(e.wasClean ? "closed" : "connection lost", e.wasClean ? "dim" : "err"); ws = null; };
+
+    ws.onmessage = (msg) => {
+      if (typeof msg.data === "string") {
+        try {
+          const ev = JSON.parse(msg.data);
+          if (ev.event === "screencast.started") setStatus(`streaming ${ev.format}`, "ok");
+          else if (ev.event === "error") setStatus(ev.message, "err");
+        } catch {}
+        return;
+      }
+      const blob = new Blob([msg.data], { type: "image/jpeg" });
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      objectUrl = URL.createObjectURL(blob);
+      stage.src = objectUrl;
+      stage.hidden = false; placeholder.hidden = true;
+
+      frames++; bytes += msg.data.byteLength; windowFrames++;
+      const now = performance.now();
+      if (now - windowStart >= 1000) {
+        fpsEl.textContent = ((windowFrames * 1000 / (now - windowStart))).toFixed(1) + " fps";
+        windowFrames = 0; windowStart = now;
+      }
+      framesEl.textContent = frames + " frames";
+      bytesEl.textContent = bytes >= 1e6 ? (bytes / 1e6).toFixed(2) + " MB" : (bytes / 1e3).toFixed(1) + " kB";
+    };
+  }
+
+  $("refresh").addEventListener("click", loadSessions);
+  $("watch").addEventListener("click", watch);
+  $("stop").addEventListener("click", stop);
+  window.addEventListener("beforeunload", stop);
+  if (tokenEl.value) loadSessions();
+})();
+</script>
+</body>
+</html>
