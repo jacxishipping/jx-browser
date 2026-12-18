@@ -81,9 +81,7 @@ impl Session {
         // --headless=new in headless modes.
         proc_opts.headless = opts.mode.headless() && !is_shell;
         proc_opts.no_sandbox = opts.no_sandbox;
-        eprintln!("DIAG session: spawning Chromium");
         let process = BrowserProcess::spawn(&proc_opts)?;
-        eprintln!("DIAG session: Chromium up at {}", process.addr());
         let id = SessionId::new();
         let owner = opts.owner.clone();
         let mut session = Self {
@@ -99,9 +97,7 @@ impl Session {
             last_activity: Instant::now(),
             suspended: false,
         };
-        eprintln!("DIAG session: connecting page");
         session.new_page_with(&opts)?;
-        eprintln!("DIAG session: page ready");
         Ok(session)
     }
 

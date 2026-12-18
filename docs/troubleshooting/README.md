@@ -1,5 +1,18 @@
 # Troubleshooting
 
+## Known issue: session info hangs on Windows
+
+On Windows, `POST /v1/sessions` and anything that reads session info can hang
+instead of answering. The session itself is created successfully (Chromium
+starts, the page target connects), but the follow-up CDP round trip that reads
+each tab's URL and title never returns, so the HTTP request times out.
+
+- Seen in CI on `windows-latest`; Linux and macOS are unaffected.
+- The two API integration tests that exercise it are skipped on Windows
+  (`rest_api_end_to_end`, `screencast_streams_jpeg_frames`).
+- Workaround: on Windows, use the MCP server or the CLI, which do not go through
+  that path.
+
 ## `doctor` says chromium NOT FOUND
 
 Install Chromium/Chrome, or point JX Browser at one:
