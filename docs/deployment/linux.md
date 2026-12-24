@@ -69,3 +69,9 @@ Configuration lives in `jx-browser.json` (`jx-browser config` prints the
 effective values; see `jx-browser.example.json`). Set `data_dir` to move state
 off a small root filesystem, and `optimization.memory_budget_mb` /
 `max_concurrent_sessions` to fit the host.
+
+For a long-lived MCP/REST server, `optimization.warm_pool_size` keeps that
+many pre-spawned sessions ready so new sessions start instantly instead of
+waiting ~100-300 ms for Chromium; each warm session costs roughly 60-80 MB
+PSS (headless shell) on top of the live-session cap. Leave it at `0` for
+one-shot CLI use.

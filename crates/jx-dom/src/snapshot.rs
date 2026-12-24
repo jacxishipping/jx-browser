@@ -40,15 +40,24 @@ const SNAPSHOT_JS: &str = r#"
 (() => {
   const INTERACTIVE_TAGS = new Set(['A','BUTTON','INPUT','TEXTAREA','SELECT','OPTION','SUMMARY','DETAILS']);
   const INTERACTIVE_ROLES = new Set(['button','link','checkbox','radio','textbox','combobox','menuitem','tab','switch','slider','spinbutton','searchbox','dialog','alertdialog','navigation']);
-  const isVisible = (el) => {
+  // Label lookup built once instead of a querySelector per element.
+  const labelsByFor = new Map();
+  for (const lab of document.querySelectorAll('label[for]')) {
+    if (!labelsByFor.has(lab.htmlFor)) labelsByFor.set(lab.htmlFor, (lab.innerText || '').trim());
+  }
+  // Returns the element's rect when visible, else null. checkVisibility
+  // already covers display/visibility/opacity, so computed style is only
+  // consulted on engines without it.
+  const visibleRect = (el) => {
     if (typeof el.checkVisibility === 'function') {
-      if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+      if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return null;
+    } else {
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return null;
+      if (parseFloat(cs.opacity || '1') === 0) return null;
     }
-    const cs = getComputedStyle(el);
-    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
-    if (parseFloat(cs.opacity || '1') === 0) return false;
     const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0;
+    return r.width > 0 && r.height > 0 ? r : null;
   };
   const cssPath = (el) => {
     if (el.id) return '#' + CSS.escape(el.id);
@@ -62,15 +71,18 @@ const SNAPSHOT_JS: &str = r#"
       let part = cur.tagName.toLowerCase();
       const parent = cur.parentElement;
       if (parent) {
-        const siblings = Array.from(parent.children).filter(s => s.tagName === cur.tagName);
-        if (siblings.length > 1) part += ':nth-of-type(' + (siblings.indexOf(cur) + 1) + ')';
+        let count = 0, index = 0;
+        for (const sib of parent.children) {
+          if (sib.tagName === cur.tagName) { count += 1; if (sib === cur) index = count; }
+        }
+        if (count > 1) part += ':nth-of-type(' + index + ')';
       }
       parts.unshift(part);
       cur = parent;
     }
     return parts.join(' > ');
   };
-  const accessibleName = (el) => {
+  const accessibleName = (el, text, labelText) => {
     const aria = el.getAttribute('aria-label');
     if (aria) return aria.trim();
     const labelledby = el.getAttribute('aria-labelledby');
@@ -81,10 +93,7 @@ const SNAPSHOT_JS: &str = r#"
       }).filter(Boolean);
       if (parts.length) return parts.join(' ').trim();
     }
-    if (el.id) {
-      const lab = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
-      if (lab) return (lab.innerText || '').trim();
-    }
+    if (labelText !== undefined) return labelText;
     const alt = el.getAttribute('alt') || el.getAttribute('title');
     if (alt) return alt.trim();
     if (el.tagName === 'INPUT') {
@@ -92,12 +101,9 @@ const SNAPSHOT_JS: &str = r#"
       if (['submit','button','reset'].includes(type)) return (el.value || '').trim();
       if (el.placeholder) return el.placeholder.trim();
     }
-    const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
     return text.slice(0, 200);
   };
-  const classify = (el) => {
-    const tag = el.tagName.toLowerCase();
-    const role = (el.getAttribute('role') || '').toLowerCase();
+  const classify = (el, tag, role) => {
     const type = (el.getAttribute('type') || '').toLowerCase();
     if (role === 'dialog' || role === 'alertdialog' || tag === 'dialog') return 'dialog';
     if (role === 'navigation' || tag === 'nav') return 'navigation';
@@ -119,27 +125,28 @@ const SNAPSHOT_JS: &str = r#"
   const all = document.querySelectorAll('body *');
   for (const el of all) {
     const tag = el.tagName.toLowerCase();
+    if (tag === 'option') continue;
     const role = (el.getAttribute('role') || '').toLowerCase();
     const tabindex = el.getAttribute('tabindex');
-    const contentEditable = el.isContentEditable;
-    const interactive = INTERACTIVE_TAGS.has(el.tagName) || INTERACTIVE_ROLES.has(role) || contentEditable || (tabindex !== null && tabindex !== '-1');
+    const interactive = INTERACTIVE_TAGS.has(el.tagName) || INTERACTIVE_ROLES.has(role) || el.isContentEditable || (tabindex !== null && tabindex !== '-1');
     if (!interactive) continue;
-    if (tag === 'option') continue;
-    if (!isVisible(el)) continue;
-    const r = el.getBoundingClientRect();
+    const r = visibleRect(el);
+    if (!r) continue;
     n += 1;
     const ref = 'e' + n;
     el.setAttribute('data-jx-ref', ref);
     const disabled = el.disabled === true || el.getAttribute('aria-disabled') === 'true';
-    const label = el.id ? document.querySelector('label[for="' + CSS.escape(el.id) + '"]') : null;
+    const labelText = el.id ? labelsByFor.get(el.id) : undefined;
+    // innerText forces layout; read it once and share between fields.
+    const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
     results.push({
       ref,
-      element_type: classify(el),
+      element_type: classify(el, tag, role),
       tag,
-      text: (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 500) || null,
+      text: text.slice(0, 500) || null,
       role: role || null,
-      accessible_name: accessibleName(el) || null,
-      label: label ? (label.innerText || '').trim() : null,
+      accessible_name: accessibleName(el, text, labelText) || null,
+      label: labelText === undefined ? null : labelText,
       placeholder: el.getAttribute('placeholder'),
       name_attr: el.getAttribute('name'),
       input_type: tag === 'input' ? (el.getAttribute('type') || 'text') : null,
@@ -314,8 +321,11 @@ pub fn resolve_locator(conn: &mut CdpConnection, locator: &Locator) -> JxResult<
         };
         // The matched element is tagged with a unique hit attribute so the
         // returned selector is unambiguous regardless of the strategy used.
+        // It is also scrolled into view in the same round trip, so the
+        // returned bounding box is click-ready viewport coordinates and the
+        // caller needs no separate scroll evaluate before acting.
         let expr = format!(
-            "(() => {{ const el = {js}; if (!el || el.nodeType !== 1) return null; const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); const visible = r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden'; const hit = 'h' + Math.random().toString(36).slice(2); el.setAttribute('data-jx-hit', hit); return {{ visible, ref: el.getAttribute('data-jx-ref'), tag: el.tagName.toLowerCase(), text: ((el.innerText||'').replace(/\\s+/g,' ').trim()).slice(0,200), role: el.getAttribute('role'), selector: '[data-jx-hit=\"' + hit + '\"]', bbox: {{ x: r.x, y: r.y, width: r.width, height: r.height }} }}; }})()"
+            "(() => {{ const el = {js}; if (!el || el.nodeType !== 1) return null; let r = el.getBoundingClientRect(); const cs = getComputedStyle(el); const visible = r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden'; if (visible) {{ el.scrollIntoView({{ block: 'center', inline: 'center' }}); r = el.getBoundingClientRect(); }} const hit = 'h' + Math.random().toString(36).slice(2); el.setAttribute('data-jx-hit', hit); return {{ visible, ref: el.getAttribute('data-jx-ref'), tag: el.tagName.toLowerCase(), text: ((el.innerText||'').replace(/\\s+/g,' ').trim()).slice(0,200), role: el.getAttribute('role'), selector: '[data-jx-hit=\"' + hit + '\"]', bbox: {{ x: r.x, y: r.y, width: r.width, height: r.height }} }}; }})()"
         );
         let v = evaluate(conn, &expr)?;
         if v.is_null() {

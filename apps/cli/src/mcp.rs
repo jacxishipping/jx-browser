@@ -217,7 +217,7 @@ fn locator_schema() -> Value {
 }
 
 /// Handle one `tools/call` request. Returns (content blocks, is_error).
-pub fn call_tool(browser: &mut Browser, name: &str, args: &Value) -> (Vec<Value>, bool) {
+pub fn call_tool(browser: &Browser, name: &str, args: &Value) -> (Vec<Value>, bool) {
     match call_tool_inner(browser, name, args) {
         Ok(content) => (content, false),
         Err(e) => (vec![json!({ "type": "text", "text": e.to_string() })], true),
@@ -267,31 +267,29 @@ fn json_text(v: &Value) -> Vec<Value> {
     text(v.to_string())
 }
 
-fn call_tool_inner(browser: &mut Browser, name: &str, args: &Value) -> JxResult<Vec<Value>> {
+fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<Value>> {
     // browser_launch and browser_get_status (all) need no session id.
     if name == "browser_launch" {
         let owner = args
             .get("owner")
             .and_then(Value::as_str)
             .unwrap_or("mcp-agent");
-        let session = browser.new_session(owner)?;
-        let permission = args
-            .get("permission")
-            .and_then(Value::as_str)
-            .and_then(Permission::parse);
-        if let Some(p) = permission {
-            session.grant = jx_permission::AgentGrant::new(owner, p);
-        }
-        if let Some(mode) = args
+        // Mode and permission apply to the spawn itself: lightweight picks
+        // the headless shell, full/headed the full browser.
+        let mode = args
             .get("mode")
             .and_then(Value::as_str)
             .and_then(jx_core::BrowserMode::parse)
-        {
-            session.mode = mode;
-        }
-        let id = session.id.to_string();
+            .unwrap_or(browser.handle.default_mode);
+        let permission = args
+            .get("permission")
+            .and_then(Value::as_str)
+            .and_then(Permission::parse)
+            .unwrap_or(Permission::Interact);
+        let handle = browser.new_session_with(owner, mode, permission)?;
+        let session = handle.lock().unwrap();
         return Ok(json_text(
-            &json!({ "session_id": id, "mode": session.mode }),
+            &json!({ "session_id": session.id.to_string(), "mode": session.mode }),
         ));
     }
     if name == "browser_get_status" && args.get("session_id").and_then(Value::as_str).is_none() {
@@ -307,13 +305,7 @@ fn call_tool_inner(browser: &mut Browser, name: &str, args: &Value) -> JxResult<
         .get("agent")
         .and_then(Value::as_str)
         .map(str::to_string)
-        .unwrap_or_else(|| {
-            browser
-                .sessions
-                .get(&session_id)
-                .map(|s| s.owner.clone())
-                .unwrap_or_default()
-        });
+        .unwrap_or_else(|| browser.owner_of(&session_id).unwrap_or_default());
 
     match name {
         "browser_close" => {
@@ -323,27 +315,30 @@ fn call_tool_inner(browser: &mut Browser, name: &str, args: &Value) -> JxResult<
         }
         "browser_navigate" => {
             let url = require_str(args, "url")?.to_string();
-            let s = browser.get(&session_id, &agent, Operation::Navigate)?;
+            let handle = browser.get(&session_id, &agent, Operation::Navigate)?;
+            let mut s = handle.lock().unwrap();
             let page = s.active()?;
             page.goto(&url)?;
-            let (title, current) = (page.title()?, page.url()?);
+            let (title, current) = page.title_and_url()?;
             Ok(json_text(&json!({ "url": current, "title": title })))
         }
         "browser_back" => {
-            let s = browser.get(&session_id, &agent, Operation::Navigate)?;
+            let handle = browser.get(&session_id, &agent, Operation::Navigate)?;
+            let mut s = handle.lock().unwrap();
             let page = s.active()?;
             page.back()?;
-            Ok(json_text(&json!({ "url": page.url()? })))
+            Ok(json_text(&json!({ "url": page.title_and_url()?.1 })))
         }
         "browser_forward" => {
-            let s = browser.get(&session_id, &agent, Operation::Navigate)?;
+            let handle = browser.get(&session_id, &agent, Operation::Navigate)?;
+            let mut s = handle.lock().unwrap();
             let page = s.active()?;
             page.forward()?;
-            Ok(json_text(&json!({ "url": page.url()? })))
+            Ok(json_text(&json!({ "url": page.title_and_url()?.1 })))
         }
         "browser_new_tab" => {
             // Opening a tab is page-level browsing, not session administration.
-            browser.get(&session_id, &agent, Operation::Navigate)?;
+            let handle = browser.get(&session_id, &agent, Operation::Navigate)?;
             let exe = browser.handle.binary.path.clone();
             let policy = browser.handle.policy.clone();
             let mut opts = jx_session::session::SessionOptions::new(
@@ -352,7 +347,9 @@ fn call_tool_inner(browser: &mut Browser, name: &str, args: &Value) -> JxResult<
                 std::env::temp_dir().join("jx-mcp-unused"),
             );
             opts.policy = policy;
-            let s = browser.sessions.get_mut(&session_id).expect("checked");
+            opts.headless_shell = browser.handle.headless_shell.clone();
+            opts.extra_args = browser.handle.extra_args.clone();
+            let mut s = handle.lock().unwrap();
             s.new_page(&opts)?;
             Ok(json_text(
                 &json!({ "tab_id": s.pages.last().map(|p| p.id.to_string()) }),
@@ -360,18 +357,21 @@ fn call_tool_inner(browser: &mut Browser, name: &str, args: &Value) -> JxResult<
         }
         "browser_close_tab" => {
             let tab = require_str(args, "tab_id")?.to_string();
-            let s = browser.get(&session_id, &agent, Operation::Navigate)?;
+            let handle = browser.get(&session_id, &agent, Operation::Navigate)?;
+            let mut s = handle.lock().unwrap();
             s.close_page(&tab)?;
             Ok(text("closed"))
         }
         "browser_list_tabs" => {
-            let s = browser.get(&session_id, &agent, Operation::GetStatus)?;
+            let handle = browser.get(&session_id, &agent, Operation::GetStatus)?;
+            let mut s = handle.lock().unwrap();
             let info = s.info();
             Ok(json_text(&serde_json::to_value(info.tabs)?))
         }
         "browser_click" => {
             let loc = parse_locator(args)?;
-            let s = browser.get(&session_id, &agent, Operation::Click)?;
+            let handle = browser.get(&session_id, &agent, Operation::Click)?;
+            let mut s = handle.lock().unwrap();
             let out = s.active()?.click(&loc)?;
             Ok(json_text(
                 &json!({ "clicked": out.element, "strategy": out.strategy }),
@@ -380,14 +380,16 @@ fn call_tool_inner(browser: &mut Browser, name: &str, args: &Value) -> JxResult<
         "browser_type" => {
             let loc = parse_locator(args)?;
             let txt = require_str(args, "text")?.to_string();
-            let s = browser.get(&session_id, &agent, Operation::Type)?;
+            let handle = browser.get(&session_id, &agent, Operation::Type)?;
+            let mut s = handle.lock().unwrap();
             let out = s.active()?.type_text(&loc, &txt)?;
             Ok(json_text(&json!({ "element": out.element })))
         }
         "browser_fill" => {
             let loc = parse_locator(args)?;
             let txt = require_str(args, "text")?.to_string();
-            let s = browser.get(&session_id, &agent, Operation::Fill)?;
+            let handle = browser.get(&session_id, &agent, Operation::Fill)?;
+            let mut s = handle.lock().unwrap();
             let out = s.active()?.fill(&loc, &txt)?;
             Ok(json_text(&json!({ "element": out.element })))
         }
@@ -398,19 +400,22 @@ fn call_tool_inner(browser: &mut Browser, name: &str, args: &Value) -> JxResult<
                 .map(str::to_string);
             let dx = args.get("dx").and_then(Value::as_f64).unwrap_or(0.0);
             let dy = args.get("dy").and_then(Value::as_f64).unwrap_or(0.0);
-            let s = browser.get(&session_id, &agent, Operation::Scroll)?;
+            let handle = browser.get(&session_id, &agent, Operation::Scroll)?;
+            let mut s = handle.lock().unwrap();
             s.active()?.scroll(selector.as_deref(), dx, dy)?;
             Ok(text("scrolled"))
         }
         "browser_press_key" => {
             let key = require_str(args, "key")?.to_string();
-            let s = browser.get(&session_id, &agent, Operation::Press)?;
+            let handle = browser.get(&session_id, &agent, Operation::Press)?;
+            let mut s = handle.lock().unwrap();
             s.active()?.press(&key)?;
             Ok(text("pressed"))
         }
         "browser_hover" => {
             let loc = parse_locator(args)?;
-            let s = browser.get(&session_id, &agent, Operation::Hover)?;
+            let handle = browser.get(&session_id, &agent, Operation::Hover)?;
+            let mut s = handle.lock().unwrap();
             let out = s.active()?.hover(&loc)?;
             Ok(json_text(&json!({ "element": out.element })))
         }
@@ -431,9 +436,9 @@ fn call_tool_inner(browser: &mut Browser, name: &str, args: &Value) -> JxResult<
                     .map(str::to_string),
                 clip: None,
             };
-            let s = browser.get(&session_id, &agent, Operation::Screenshot)?;
-            let (bytes, mime) = s.active()?.screenshot(&opts)?;
-            let encoded = base64_encode(&bytes);
+            let handle = browser.get(&session_id, &agent, Operation::Screenshot)?;
+            let mut s = handle.lock().unwrap();
+            let (encoded, mime) = s.active()?.screenshot_base64(&opts)?;
             Ok(vec![
                 json!({ "type": "image", "data": encoded, "mimeType": mime }),
             ])
@@ -443,12 +448,14 @@ fn call_tool_inner(browser: &mut Browser, name: &str, args: &Value) -> JxResult<
                 .get("selector")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let s = browser.get(&session_id, &agent, Operation::GetDom)?;
+            let handle = browser.get(&session_id, &agent, Operation::GetDom)?;
+            let mut s = handle.lock().unwrap();
             let html = s.active()?.get_dom(selector.as_deref())?;
             Ok(text(html))
         }
         "browser_get_accessibility_tree" => {
-            let s = browser.get(&session_id, &agent, Operation::GetAccessibilityTree)?;
+            let handle = browser.get(&session_id, &agent, Operation::GetAccessibilityTree)?;
+            let mut s = handle.lock().unwrap();
             let tree = s.active()?.get_accessibility_tree()?;
             Ok(json_text(&tree))
         }
@@ -468,7 +475,8 @@ fn call_tool_inner(browser: &mut Browser, name: &str, args: &Value) -> JxResult<
                     .and_then(Value::as_u64)
                     .map(|l| l as usize),
             };
-            let s = browser.get(&session_id, &agent, Operation::GetInteractiveElements)?;
+            let handle = browser.get(&session_id, &agent, Operation::GetInteractiveElements)?;
+            let mut s = handle.lock().unwrap();
             let elements = s.active()?.get_interactive_elements(&query)?;
             Ok(json_text(&serde_json::to_value(elements)?))
         }
@@ -488,7 +496,8 @@ fn call_tool_inner(browser: &mut Browser, name: &str, args: &Value) -> JxResult<
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
             };
-            let s = browser.get(&session_id, &agent, Operation::GetCompactPage)?;
+            let handle = browser.get(&session_id, &agent, Operation::GetCompactPage)?;
+            let mut s = handle.lock().unwrap();
             let page = s.active()?.get_compact_page(&opts)?;
             if args.get("format").and_then(Value::as_str) == Some("markdown") {
                 Ok(text(jx_compress::to_markdown(&page)))
@@ -501,7 +510,8 @@ fn call_tool_inner(browser: &mut Browser, name: &str, args: &Value) -> JxResult<
                 .get("selector")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let s = browser.get(&session_id, &agent, Operation::GetText)?;
+            let handle = browser.get(&session_id, &agent, Operation::GetText)?;
+            let mut s = handle.lock().unwrap();
             let txt = match selector {
                 Some(sel) => jx_dom::dom::get_text(&mut s.active()?.conn, Some(&sel))?,
                 None => s.active()?.text()?,
@@ -509,12 +519,14 @@ fn call_tool_inner(browser: &mut Browser, name: &str, args: &Value) -> JxResult<
             Ok(text(txt))
         }
         "browser_extract_links" => {
-            let s = browser.get(&session_id, &agent, Operation::GetDom)?;
+            let handle = browser.get(&session_id, &agent, Operation::GetDom)?;
+            let mut s = handle.lock().unwrap();
             let links = s.active()?.get_links()?;
             Ok(json_text(&serde_json::to_value(links)?))
         }
         "browser_extract_tables" => {
-            let s = browser.get(&session_id, &agent, Operation::GetDom)?;
+            let handle = browser.get(&session_id, &agent, Operation::GetDom)?;
+            let mut s = handle.lock().unwrap();
             let v = s.active()?.evaluate(
                 "Array.from(document.querySelectorAll('table')).map(t => Array.from(t.rows).map(r => Array.from(r.cells).map(c => (c.innerText||'').trim())))",
             )?;
@@ -522,7 +534,8 @@ fn call_tool_inner(browser: &mut Browser, name: &str, args: &Value) -> JxResult<
         }
         "browser_get_network_logs" => {
             let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
-            let s = browser.get(&session_id, &agent, Operation::GetNetworkLogs)?;
+            let handle = browser.get(&session_id, &agent, Operation::GetNetworkLogs)?;
+            let mut s = handle.lock().unwrap();
             let events = s.active()?.network_events();
             if clear {
                 s.active()?.clear_network_log();
@@ -530,15 +543,19 @@ fn call_tool_inner(browser: &mut Browser, name: &str, args: &Value) -> JxResult<
             Ok(json_text(&serde_json::to_value(events)?))
         }
         "browser_get_console_logs" => {
-            let s = browser.get(&session_id, &agent, Operation::GetDom)?;
+            let handle = browser.get(&session_id, &agent, Operation::GetDom)?;
+            let mut s = handle.lock().unwrap();
             let logs = s.active()?.console_logs();
             Ok(json_text(&serde_json::to_value(logs)?))
         }
         "browser_download" => {
             let loc = parse_locator(args)?;
-            let s = browser.get(&session_id, &agent, Operation::Download)?;
-            let page = s.active()?;
-            let out = page.click(&loc)?;
+            let handle = browser.get(&session_id, &agent, Operation::Download)?;
+            let mut s = handle.lock().unwrap();
+            let out = s.active()?.click(&loc)?;
+            // Release the session while waiting for the file: other calls
+            // on this session should not queue behind a 30 s download poll.
+            drop(s);
             let dir = browser.handle.paths.downloads.clone();
             let before: std::collections::BTreeSet<_> = std::fs::read_dir(&dir)
                 .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
@@ -567,7 +584,8 @@ fn call_tool_inner(browser: &mut Browser, name: &str, args: &Value) -> JxResult<
             }
         }
         "browser_get_status" => {
-            let s = browser.get(&session_id, &agent, Operation::GetStatus)?;
+            let handle = browser.get(&session_id, &agent, Operation::GetStatus)?;
+            let mut s = handle.lock().unwrap();
             let info = s.info();
             Ok(json_text(&serde_json::to_value(info)?))
         }
@@ -577,7 +595,9 @@ fn call_tool_inner(browser: &mut Browser, name: &str, args: &Value) -> JxResult<
     }
 }
 
-/// Standard base64 encoder.
+/// Standard base64 encoder. Screenshots now forward CDP's base64 directly;
+/// this remains for tests and small payloads.
+#[cfg(test)]
 pub fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -613,7 +633,7 @@ pub fn default_browser() -> JxResult<Browser> {
 }
 
 /// Handle one JSON-RPC message. `None` means no response (notification).
-pub fn handle_message(browser: &mut Browser, msg: &Value) -> Option<Value> {
+pub fn handle_message(browser: &Browser, msg: &Value) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
@@ -648,10 +668,19 @@ pub fn handle_message(browser: &mut Browser, msg: &Value) -> Option<Value> {
 }
 
 /// Serve MCP over stdin/stdout until EOF.
+///
+/// Each message is handled on its own thread: tool calls against different
+/// sessions (and session launches, which spend ~100-300 ms spawning
+/// Chromium) proceed in parallel instead of queueing behind one another.
+/// Calls against the same session still serialize on that session's lock.
+/// Replies are matched to requests by JSON-RPC id, so they may be written
+/// out of order; clients must not pipeline dependent calls on one session
+/// without awaiting each reply.
 pub fn serve_stdio() -> JxResult<()> {
-    let mut browser = default_browser()?;
+    let browser = std::sync::Arc::new(default_browser()?);
+    let stdout = std::sync::Arc::new(std::sync::Mutex::new(std::io::stdout()));
     let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
+    let mut workers = Vec::new();
     for line in stdin.lock().lines() {
         let line = line?;
         let trimmed = line.trim();
@@ -662,15 +691,27 @@ pub fn serve_stdio() -> JxResult<()> {
             Ok(v) => v,
             Err(e) => {
                 let err = json!({ "jsonrpc": "2.0", "id": Value::Null, "error": { "code": -32700, "message": format!("parse error: {e}") } });
-                writeln!(stdout, "{err}")?;
-                stdout.flush()?;
+                let mut out = stdout.lock().unwrap();
+                writeln!(out, "{err}")?;
+                out.flush()?;
                 continue;
             }
         };
-        if let Some(reply) = handle_message(&mut browser, &msg) {
-            writeln!(stdout, "{reply}")?;
-            stdout.flush()?;
-        }
+        let browser = std::sync::Arc::clone(&browser);
+        let stdout = std::sync::Arc::clone(&stdout);
+        workers.push(std::thread::spawn(move || {
+            if let Some(reply) = handle_message(&browser, &msg) {
+                let mut out = stdout.lock().unwrap();
+                let _ = writeln!(out, "{reply}");
+                let _ = out.flush();
+            }
+        }));
+        // Reap finished workers so a long-lived server does not accumulate
+        // join handles.
+        workers.retain(|w| !w.is_finished());
+    }
+    for worker in workers {
+        let _ = worker.join();
     }
     Ok(())
 }
@@ -703,27 +744,27 @@ mod tests {
 
     #[test]
     fn initialize_and_ping_roundtrip() {
-        let mut b = test_browser();
+        let b = test_browser();
         let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
-        let reply = handle_message(&mut b, &init).unwrap();
+        let reply = handle_message(&b, &init).unwrap();
         assert_eq!(reply["result"]["serverInfo"]["name"], "jx-browser");
         assert_eq!(reply["result"]["protocolVersion"], PROTOCOL_VERSION);
         let ping = json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" });
-        assert_eq!(handle_message(&mut b, &ping).unwrap()["result"], json!({}));
+        assert_eq!(handle_message(&b, &ping).unwrap()["result"], json!({}));
     }
 
     #[test]
     fn notifications_get_no_reply() {
-        let mut b = test_browser();
+        let b = test_browser();
         let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-        assert!(handle_message(&mut b, &notif).is_none());
+        assert!(handle_message(&b, &notif).is_none());
     }
 
     #[test]
     fn unknown_method_is_32601() {
-        let mut b = test_browser();
+        let b = test_browser();
         let msg = json!({ "jsonrpc": "2.0", "id": 3, "method": "nope" });
-        let reply = handle_message(&mut b, &msg).unwrap();
+        let reply = handle_message(&b, &msg).unwrap();
         assert_eq!(reply["error"]["code"], -32601);
     }
 
@@ -785,25 +826,25 @@ mod tests {
 
     #[test]
     fn missing_session_id_is_invalid_argument() {
-        let mut b = test_browser();
-        let (content, is_error) = call_tool(&mut b, "browser_navigate", &json!({}));
+        let b = test_browser();
+        let (content, is_error) = call_tool(&b, "browser_navigate", &json!({}));
         assert!(is_error);
         assert!(content[0]["text"].as_str().unwrap().contains("session_id"));
     }
 
     #[test]
     fn compact_page_missing_session_id_is_invalid_argument() {
-        let mut b = test_browser();
-        let (content, is_error) = call_tool(&mut b, "browser_get_compact_page", &json!({}));
+        let b = test_browser();
+        let (content, is_error) = call_tool(&b, "browser_get_compact_page", &json!({}));
         assert!(is_error);
         assert!(content[0]["text"].as_str().unwrap().contains("session_id"));
     }
 
     #[test]
     fn unknown_session_is_not_found() {
-        let mut b = test_browser();
+        let b = test_browser();
         let (content, is_error) = call_tool(
-            &mut b,
+            &b,
             "browser_navigate",
             &json!({ "session_id": "ses_doesnotexist", "url": "https://example.com" }),
         );
@@ -831,6 +872,8 @@ mod tests {
             navigation_timeout: Duration::from_secs(5),
             action_timeout: Duration::from_secs(5),
             default_mode: jx_core::BrowserMode::Lightweight,
+            headless_shell: None,
+            extra_args: Vec::new(),
         };
         Browser::new(handle).unwrap()
     }

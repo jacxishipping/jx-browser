@@ -147,6 +147,10 @@ fn ensure_chromium() -> Option<std::path::PathBuf> {
 }
 
 fn browser(name: &str) -> Option<Browser> {
+    browser_with_warm(name, 0)
+}
+
+fn browser_with_warm(name: &str, warm_pool_size: usize) -> Option<Browser> {
     let path = ensure_chromium()?;
     let binary = discover_chromium(Some(&path)).ok()?;
     let paths = PlatformPaths::new(
@@ -163,24 +167,28 @@ fn browser(name: &str) -> Option<Browser> {
         no_sandbox: true,
         optimization: OptimizationConfig {
             max_concurrent_sessions: 4,
+            warm_pool_size,
             ..Default::default()
         },
         policy,
         navigation_timeout: Duration::from_secs(20),
         action_timeout: Duration::from_secs(10),
         default_mode: jx_core::BrowserMode::Lightweight,
+        headless_shell: None,
+        extra_args: Vec::new(),
     };
     Some(Browser::new(handle).expect("browser"))
 }
 
 #[test]
 fn navigate_inspect_and_interact() {
-    let Some(mut b) = browser("interact") else {
+    let Some(b) = browser("interact") else {
         return;
     };
     let base = serve(ROUTES);
     {
-        let s = b.new_session("agent-a").expect("session");
+        let handle = b.new_session("agent-a").expect("session");
+        let mut s = handle.lock().unwrap();
         let page = s.active().expect("page");
         page.goto(&format!("{base}/form")).expect("goto");
         assert_eq!(page.title().unwrap(), "Form Page");
@@ -246,12 +254,13 @@ fn navigate_inspect_and_interact() {
 
 #[test]
 fn dynamic_content_and_network_log() {
-    let Some(mut b) = browser("dynamic") else {
+    let Some(b) = browser("dynamic") else {
         return;
     };
     let base = serve(ROUTES);
     {
-        let s = b.new_session("agent-b").expect("session");
+        let handle = b.new_session("agent-b").expect("session");
+        let mut s = handle.lock().unwrap();
         let page = s.active().expect("page");
         page.goto(&format!("{base}/dynamic")).unwrap();
         // Element appears after 300ms: locator retries via wait_for_function.
@@ -286,10 +295,11 @@ fn dynamic_content_and_network_log() {
 
 #[test]
 fn screenshots_png_and_full_page() {
-    let Some(mut b) = browser("shot") else { return };
+    let Some(b) = browser("shot") else { return };
     let base = serve(ROUTES);
     {
-        let s = b.new_session("agent-c").expect("session");
+        let handle = b.new_session("agent-c").expect("session");
+        let mut s = handle.lock().unwrap();
         let page = s.active().expect("page");
         page.goto(&format!("{base}/form")).unwrap();
         let (png, mime) = page.screenshot(&ScreenshotOptions::default()).unwrap();
@@ -328,12 +338,13 @@ fn screenshots_png_and_full_page() {
 
 #[test]
 fn sessions_are_isolated_and_permissions_enforced() {
-    let Some(mut b) = browser("isolation") else {
+    let Some(b) = browser("isolation") else {
         return;
     };
     let base = serve(ROUTES);
     let (id_a, id_b) = {
-        let s = b.new_session("agent-a").unwrap();
+        let handle = b.new_session("agent-a").unwrap();
+        let mut s = handle.lock().unwrap();
         let id_a = s.id.clone();
         s.active().unwrap().goto(&format!("{base}/form")).unwrap();
         // Set a cookie and a localStorage value in A.
@@ -341,21 +352,22 @@ fn sessions_are_isolated_and_permissions_enforced() {
             .unwrap()
             .evaluate("document.cookie = 'who=a'; localStorage.setItem('who', 'a'); 1")
             .unwrap();
-        let s = b.new_session("agent-b").unwrap();
+        drop(s);
+        let handle = b.new_session("agent-b").unwrap();
+        let mut s = handle.lock().unwrap();
         let id_b = s.id.clone();
         s.active().unwrap().goto(&format!("{base}/form")).unwrap();
         (id_a, id_b)
     };
     // B must not see A's cookie or storage.
-    let b_page = b
-        .get(&id_b, "agent-b", Operation::GetDom)
-        .unwrap()
-        .active()
-        .unwrap();
+    let handle = b.get(&id_b, "agent-b", Operation::GetDom).unwrap();
+    let mut guard = handle.lock().unwrap();
+    let b_page = guard.active().unwrap();
     let cookie = b_page.evaluate("document.cookie").unwrap();
     let storage = b_page.evaluate("localStorage.getItem('who')").unwrap();
     assert_ne!(cookie.as_str(), Some("who=a"), "cookie isolated");
     assert_ne!(storage.as_str(), Some("a"), "localStorage isolated");
+    drop(guard);
 
     // agent-b cannot touch agent-a's session without a grant.
     let err = b.get(&id_a, "agent-b", Operation::GetDom).unwrap_err();
@@ -366,7 +378,8 @@ fn sessions_are_isolated_and_permissions_enforced() {
 
     // A read-only agent cannot click.
     {
-        let s = b.get(&id_a, "agent-a", Operation::GetDom).unwrap();
+        let handle = b.get(&id_a, "agent-a", Operation::GetDom).unwrap();
+        let mut s = handle.lock().unwrap();
         s.grant = jx_permission::AgentGrant::new("agent-a", Permission::Read);
     }
     let err = b.get(&id_a, "agent-a", Operation::Click).unwrap_err();
@@ -376,7 +389,7 @@ fn sessions_are_isolated_and_permissions_enforced() {
 
 #[test]
 fn concurrency_cap_and_optimizer() {
-    let Some(mut b) = browser("cap") else { return };
+    let Some(b) = browser("cap") else { return };
     let base = serve(ROUTES);
     for _ in 0..4 {
         b.new_session("agent-a").unwrap();
@@ -394,9 +407,12 @@ fn concurrency_cap_and_optimizer() {
     // Make one idle beyond the timeout by moving its clock back.
     let acted;
     {
-        let id = b.sessions.keys().next().unwrap().clone();
-        let s = b.sessions.get_mut(&id).unwrap();
-        s.last_activity = std::time::Instant::now() - Duration::from_secs(400);
+        let id = b.session_ids().into_iter().next().unwrap();
+        {
+            let handle = b.handle_of(&id).unwrap();
+            handle.lock().unwrap().last_activity =
+                std::time::Instant::now() - Duration::from_secs(400);
+        }
         acted = b.optimize();
     }
     assert!(
@@ -408,11 +424,13 @@ fn concurrency_cap_and_optimizer() {
 
     // A suspended session can be resumed and used.
     let id = acted[0].0.clone();
-    let s = b.get(&id, "agent-a", Operation::Navigate).unwrap();
+    let handle = b.get(&id, "agent-a", Operation::Navigate).unwrap();
+    let mut s = handle.lock().unwrap();
     assert!(s.suspended);
     s.resume().unwrap();
     assert!(!s.suspended);
     s.active().unwrap().goto(&format!("{base}/other")).unwrap();
+    drop(s);
     b.shutdown();
 }
 
@@ -424,7 +442,8 @@ fn policy_blocks_private_navigation_by_default() {
     // Use strict default policy for this browser.
     b.handle.policy = NavigationPolicy::new(NetworkPolicy::default());
     let base = serve(ROUTES);
-    let s = b.new_session("agent-a").unwrap();
+    let handle = b.new_session("agent-a").unwrap();
+    let mut s = handle.lock().unwrap();
     let err = s
         .active()
         .unwrap()
@@ -435,16 +454,18 @@ fn policy_blocks_private_navigation_by_default() {
         jx_core::ErrorKind::PermissionDenied,
         "loopback blocked by default: {err}"
     );
+    drop(s);
     b.shutdown();
 }
 
 #[test]
 fn multi_tab_management() {
-    let Some(mut b) = browser("tabs") else { return };
+    let Some(b) = browser("tabs") else { return };
     let base = serve(ROUTES);
     let exe = b.handle.binary.path.clone();
     let policy = b.handle.policy.clone();
-    let s = b.new_session("agent-a").unwrap();
+    let handle = b.new_session("agent-a").unwrap();
+    let mut s = handle.lock().unwrap();
     let first = s.pages[0].id.to_string();
     s.active().unwrap().goto(&format!("{base}/form")).unwrap();
     let mut opts = jx_session::session::SessionOptions::new(
@@ -463,10 +484,9 @@ fn multi_tab_management() {
     assert_eq!(s.active().unwrap().title().unwrap(), "Form Page");
     s.close_page(&first).unwrap();
     assert_eq!(s.pages.len(), 1);
-    assert!(
-        s.close_page(&s.pages[0].id.to_string()).is_err(),
-        "cannot close last tab"
-    );
+    let last = s.pages[0].id.to_string();
+    assert!(s.close_page(&last).is_err(), "cannot close last tab");
+    drop(s);
     b.shutdown();
 }
 
@@ -474,12 +494,13 @@ fn multi_tab_management() {
 /// full DOM dump of the same page?
 #[test]
 fn compact_page_is_much_smaller_than_dom_dump() {
-    let Some(mut b) = browser("compress") else {
+    let Some(b) = browser("compress") else {
         return;
     };
     let base = serve(ROUTES);
     let (dom_len, json_len, md_len, elements, omitted) = {
-        let s = b.new_session("agent-c").expect("session");
+        let handle = b.new_session("agent-c").expect("session");
+        let mut s = handle.lock().unwrap();
         let page = s.active().expect("page");
         page.goto(&format!("{base}/rich")).expect("goto");
         let dom = page.get_dom(None).unwrap();
@@ -523,4 +544,78 @@ fn launch_options_default_is_lightweight() {
     let opts = LaunchOptions::default();
     assert_eq!(opts.mode, jx_core::BrowserMode::Lightweight);
     assert!(opts.mode.headless());
+}
+
+#[test]
+fn warm_pool_checkout_and_refill() {
+    let Some(b) = browser_with_warm("warm", 2) else {
+        return;
+    };
+    let base = serve(ROUTES);
+    // Pool fills in the background after manager creation.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while b.warm_count() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "warm pool did not fill"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Checkout is a real, isolated session owned by the caller.
+    let handle = b.new_session("agent-warm").expect("warm checkout");
+    {
+        let mut s = handle.lock().unwrap();
+        assert_eq!(s.owner, "agent-warm");
+        s.active()
+            .unwrap()
+            .goto(&format!("{base}/other"))
+            .expect("goto on warm session");
+        assert_eq!(s.active().unwrap().title().unwrap(), "Other Page");
+    }
+    assert_eq!(b.session_count(), 1);
+    // The pool refills behind the checkout.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while b.warm_count() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "warm pool did not refill"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    b.shutdown();
+    assert_eq!(b.session_count(), 0);
+    assert_eq!(b.warm_count(), 0);
+}
+
+#[test]
+fn parallel_session_creation_and_navigation() {
+    let Some(b) = browser("parallel") else {
+        return;
+    };
+    let base = serve(ROUTES);
+    let b = std::sync::Arc::new(b);
+    // Four agents create and drive sessions at the same time; none of them
+    // queue behind another session's Chromium spawn or navigation.
+    let joins: Vec<_> = (0..4)
+        .map(|i| {
+            let b = std::sync::Arc::clone(&b);
+            let base = base.clone();
+            std::thread::spawn(move || {
+                let handle = b
+                    .new_session(&format!("agent-{i}"))
+                    .expect("parallel session");
+                let mut s = handle.lock().unwrap();
+                s.active()
+                    .unwrap()
+                    .goto(&format!("{base}/other"))
+                    .expect("parallel goto");
+                assert_eq!(s.active().unwrap().title().unwrap(), "Other Page");
+            })
+        })
+        .collect();
+    for join in joins {
+        join.join().expect("worker thread");
+    }
+    assert_eq!(b.session_count(), 4);
+    b.shutdown();
 }

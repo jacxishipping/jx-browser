@@ -108,11 +108,27 @@ closed).
 
 ## Communication layer
 
-- **MCP over stdio** (implemented): JSON-RPC 2.0, 24 tools, per-session
-  permission checks.
-- **REST + WebSocket API** (planned): same operations over HTTP with auth,
-  rate limits and audit logging.
+- **MCP over stdio** (implemented): JSON-RPC 2.0, 25 tools, per-session
+  permission checks. Each message is handled on its own thread; replies are
+  matched by JSON-RPC id and may be written out of order.
+- **REST + WebSocket API** (implemented): same operations over HTTP with
+  bearer auth, one thread per connection.
 - **SDKs** (implemented): TypeScript and Python clients over MCP stdio.
+
+## Concurrency
+
+Sessions are process-per-session for isolation, but nothing serializes
+across sessions: the manager's registry lock is held only for map
+operations, spawning happens outside it, and each session has its own lock.
+Tool calls, navigations and launches for different sessions therefore run
+in parallel on both MCP and REST; only calls on the same session queue.
+
+`optimization.warm_pool_size` (default `0`) additionally keeps that many
+pre-spawned, never-navigated sessions ready so `new_session` skips Chromium
+startup entirely. The pool refills sequentially in the background after a
+checkout. Each warm session is a full browser process with a fresh profile,
+held in addition to `max_concurrent_sessions` live sessions, so size it
+against host memory (roughly 60-80 MB PSS per headless-shell session).
 
 ## Error model
 

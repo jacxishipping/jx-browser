@@ -1,8 +1,9 @@
 //! The TCP server: HTTP/1.1 requests plus a WebSocket event stream.
 //!
-//! One thread per connection, one shared [`Api`] behind a mutex. This keeps the
-//! dependency graph empty of async runtimes, matching the rest of the engine,
-//! and is more than enough for a local agent-facing service.
+//! One thread per connection over one shared [`Api`]; the browser manager's
+//! per-session locks provide the concurrency, so requests against different
+//! sessions run in parallel. This keeps the dependency graph empty of async
+//! runtimes, matching the rest of the engine.
 
 use crate::http::Request;
 use crate::router::Api;
@@ -13,7 +14,7 @@ use serde_json::json;
 use std::io::BufReader;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Process-wide shutdown flag, set from a signal handler.
@@ -63,7 +64,7 @@ pub fn serve(browser: Browser, cfg: ServerConfig) -> JxResult<()> {
 
 /// Serve on an already-bound listener. Split out so tests can use port 0.
 pub fn serve_on(browser: Browser, listener: TcpListener, cfg: ServerConfig) -> JxResult<()> {
-    let api = Arc::new(Mutex::new(Api::new(browser, cfg.token)));
+    let api = Arc::new(Api::new(browser, cfg.token));
     // Non-blocking accept so a shutdown request (signal or flag) is noticed
     // promptly instead of waiting for the next connection.
     listener
@@ -97,14 +98,11 @@ pub fn serve_on(browser: Browser, listener: TcpListener, cfg: ServerConfig) -> J
     }
     // Reap the browser explicitly: lingering keep-alive threads may still hold
     // a reference, so relying on Drop would leak Chromium at process exit.
-    {
-        let mut api = api.lock().unwrap_or_else(|p| p.into_inner());
-        api.shutdown();
-    }
+    api.shutdown();
     Ok(())
 }
 
-fn handle_conn(stream: TcpStream, api: Arc<Mutex<Api>>) -> JxResult<()> {
+fn handle_conn(stream: TcpStream, api: Arc<Api>) -> JxResult<()> {
     stream
         .set_read_timeout(Some(Duration::from_secs(120)))
         .map_err(|e| jx_core::JxError::io(format!("set timeout: {e}")))?;
@@ -139,10 +137,7 @@ fn handle_conn(stream: TcpStream, api: Arc<Mutex<Api>>) -> JxResult<()> {
             }
             continue;
         }
-        let resp = {
-            let mut api = api.lock().unwrap_or_else(|p| p.into_inner());
-            api.handle(&req)
-        };
+        let resp = api.handle(&req);
         resp.write(&mut writer, keep_alive, head_only)
             .map_err(|e| jx_core::JxError::io(format!("write response: {e}")))?;
         if !keep_alive {
@@ -169,11 +164,10 @@ fn handle_screencast_socket(
     req: Request,
     mut reader: BufReader<TcpStream>,
     mut writer: TcpStream,
-    api: Arc<Mutex<Api>>,
+    api: Arc<Api>,
     session_id: String,
 ) -> JxResult<()> {
     {
-        let api = api.lock().unwrap_or_else(|p| p.into_inner());
         if let Err(e) = api.authorize(&req) {
             let _ = crate::http::Response::from_jx(&e).write(&mut writer, false, false);
             return Ok(());
@@ -196,7 +190,6 @@ fn handle_screencast_socket(
 
     // Start the stream; report a failure as a text frame and close.
     {
-        let mut api = api.lock().unwrap_or_else(|p| p.into_inner());
         if let Err(e) = api.start_screencast(&session_id, &agent, "jpeg", 60, 1280, 800) {
             let _ = ws::write_text(
                 &mut writer,
@@ -223,11 +216,9 @@ fn handle_screencast_socket(
                 Err(_) => return Ok(()),
             }
 
-            let frame = {
-                let mut api = api.lock().unwrap_or_else(|p| p.into_inner());
-                api.next_screencast_frame(&session_id, &agent, Duration::from_millis(150))
-                    .unwrap_or(None)
-            };
+            let frame = api
+                .next_screencast_frame(&session_id, &agent, Duration::from_millis(150))
+                .unwrap_or(None);
             if let Some(frame) = frame {
                 let bytes = jx_session::page::base64_decode(&frame.data)?;
                 ws::write_binary(&mut writer, &bytes)?;
@@ -235,10 +226,7 @@ fn handle_screencast_socket(
         }
     })();
 
-    {
-        let mut api = api.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = api.stop_screencast(&session_id, &agent);
-    }
+    let _ = api.stop_screencast(&session_id, &agent);
     let _ = ws::write_close(&mut writer);
     result
 }
@@ -246,11 +234,10 @@ fn handle_events_socket(
     req: Request,
     mut reader: BufReader<TcpStream>,
     mut writer: TcpStream,
-    api: Arc<Mutex<Api>>,
+    api: Arc<Api>,
 ) -> JxResult<()> {
     // Authenticate before the upgrade; report failures as normal HTTP errors.
     {
-        let api = api.lock().unwrap_or_else(|p| p.into_inner());
         if let Err(e) = api.authorize(&req) {
             let _ = crate::http::Response::from_jx(&e).write(&mut writer, false, false);
             return Ok(());
@@ -266,10 +253,7 @@ fn handle_events_socket(
     ws::write_upgrade(&mut writer, &resp)
         .map_err(|e| jx_core::JxError::io(format!("write upgrade: {e}")))?;
 
-    let rx = {
-        let api = api.lock().unwrap_or_else(|p| p.into_inner());
-        api.events().subscribe()
-    };
+    let rx = api.events().subscribe();
     writer
         .set_read_timeout(Some(Duration::from_millis(250)))
         .map_err(|e| jx_core::JxError::io(format!("set timeout: {e}")))?;

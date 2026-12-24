@@ -297,6 +297,9 @@ fn make_browser(cfg: &BrowserConfig) -> JxResult<jx_session::Browser> {
         navigation_timeout: std::time::Duration::from_millis(cfg.navigation_timeout_ms),
         action_timeout: std::time::Duration::from_millis(cfg.action_timeout_ms),
         default_mode: jx_core::BrowserMode::Lightweight,
+        headless_shell: None,
+        // Configured Chromium flags actually reach the spawn.
+        extra_args: cfg.extra_args.clone(),
     };
     jx_session::Browser::new(handle)
 }
@@ -365,10 +368,12 @@ fn launch(args: &[String]) -> JxResult<ExitCode> {
     })?;
     let mut browser = make_browser(&cfg)?;
     browser.handle.default_mode = mode;
-    let session = browser.new_session("cli")?;
+    let handle = browser.new_session("cli")?;
+    let session = handle.lock().unwrap();
     let id = session.id.to_string();
     let addr = session.process.addr();
     let version = session.process.browser_version().to_string();
+    drop(session);
     println!(
         "launched: session={id} mode={} cdp=http://{addr} ({version})",
         mode.as_str()
@@ -392,9 +397,10 @@ fn one_shot(args: &[String]) -> JxResult<(jx_session::Browser, String, jx_core::
     if let Some(exe) = option(args, "--executable") {
         cfg.executable = Some(PathBuf::from(exe));
     }
-    let mut browser = make_browser(&cfg)?;
+    let browser = make_browser(&cfg)?;
     let id = {
-        let session = browser.new_session("cli")?;
+        let handle = browser.new_session("cli")?;
+        let mut session = handle.lock().unwrap();
         let id = session.id.clone();
         session.active()?.goto(&url)?;
         id
@@ -405,8 +411,9 @@ fn one_shot(args: &[String]) -> JxResult<(jx_session::Browser, String, jx_core::
 fn screenshot(args: &[String]) -> JxResult<ExitCode> {
     let out = option(args, "--out");
     let full_page = flag(args, "--full-page");
-    let (mut browser, url, id) = one_shot(args)?;
-    let session = browser.get(&id, "cli", jx_permission::guard::Operation::Screenshot)?;
+    let (browser, url, id) = one_shot(args)?;
+    let handle = browser.get(&id, "cli", jx_permission::guard::Operation::Screenshot)?;
+    let mut session = handle.lock().unwrap();
     let page = session.active()?;
     let opts = jx_core::ScreenshotOptions {
         full_page,
@@ -448,8 +455,9 @@ fn sanitize(s: &str) -> String {
 }
 
 fn extract(args: &[String]) -> JxResult<ExitCode> {
-    let (mut browser, _url, id) = one_shot(args)?;
-    let session = browser.get(&id, "cli", jx_permission::guard::Operation::GetDom)?;
+    let (browser, _url, id) = one_shot(args)?;
+    let handle = browser.get(&id, "cli", jx_permission::guard::Operation::GetDom)?;
+    let mut session = handle.lock().unwrap();
     let page = session.active()?;
     if flag(args, "--links") {
         println!("{}", serde_json::to_string_pretty(&page.get_links()?)?);

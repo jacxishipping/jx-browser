@@ -293,13 +293,11 @@ export class JXBrowser {
   /** Close every session and stop the server. */
   async close(): Promise<void> {
     if (this.closed) return;
-    for (const session of [...this.sessions]) {
-      try {
-        await session.close();
-      } catch {
-        // best effort during shutdown
-      }
-    }
+    // Close sessions in parallel: the server handles them concurrently,
+    // so shutdown is one browser teardown, not N sequential ones.
+    await Promise.all(
+      [...this.sessions].map((session) => session.close().catch(() => undefined)),
+    );
     this.closed = true;
     await this.client.close();
   }

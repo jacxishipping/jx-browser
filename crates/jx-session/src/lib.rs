@@ -1,7 +1,7 @@
 //! Browser and session management on top of jx-process / jx-cdp.
 //!
 //! Ownership:
-//! - [`browser::Browser`] owns one Chromium process.
+//! - [`browser::Browser`] manages isolated Chromium sessions in parallel.
 //! - [`session::Session`] owns one isolated browser context (its own tabs).
 //! - [`page::Page`] owns one CDP target connection.
 
@@ -10,6 +10,6 @@ pub mod browser;
 pub mod page;
 pub mod session;
 
-pub use browser::{Browser, BrowserHandle};
+pub use browser::{Browser, BrowserHandle, SessionHandle};
 pub use page::Page;
 pub use session::{Session, SessionOptions};

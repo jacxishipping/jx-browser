@@ -47,8 +47,8 @@ fn key_info(key: &str) -> (String, String, i64, Option<String>) {
     )
 }
 
-/// Press one key (down + up) outside of text input.
-pub fn press_key(conn: &mut CdpConnection, key: &str) -> JxResult<()> {
+/// The (down, up) CDP events for one key press.
+fn key_events(key: &str) -> Vec<Value> {
     let (k, code, vk, text) = key_info(key);
     let mut down = json!({
         "type": "keyDown", "key": k, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk
@@ -58,11 +58,20 @@ pub fn press_key(conn: &mut CdpConnection, key: &str) -> JxResult<()> {
         // Enter in a form needs the keypress event Chromium synthesizes from text.
         down["unmodifiedText"] = json!(t);
     }
-    conn.call("Input.dispatchKeyEvent", down)?;
     let up = json!({
         "type": "keyUp", "key": k, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk
     });
-    conn.call("Input.dispatchKeyEvent", up)?;
+    vec![down, up]
+}
+
+/// Press one key (down + up) outside of text input.
+pub fn press_key(conn: &mut CdpConnection, key: &str) -> JxResult<()> {
+    let events = key_events(key);
+    let commands: Vec<(&str, Value)> = events
+        .into_iter()
+        .map(|params| ("Input.dispatchKeyEvent", params))
+        .collect();
+    conn.call_many(&commands)?;
     Ok(())
 }
 
@@ -80,17 +89,24 @@ pub fn fill(
     clear_first: bool,
 ) -> JxResult<()> {
     focus_element(conn, selector)?;
+    // The whole edit sequence is pipelined: Chromium applies the commands in
+    // order, so select-all, delete and insert need one wait, not five.
+    let mut commands: Vec<(&str, Value)> = Vec::new();
     if clear_first {
         // Select all + delete works for inputs, textareas and contenteditable.
         // CDP modifiers: Alt=1, Ctrl=2, Meta=4, Shift=8. macOS uses Cmd (Meta).
         // `commands` performs the editing action natively, so this does not
         // depend on the platform's select-all shortcut (Ctrl+A vs Cmd+A).
         let select_all = if cfg!(target_os = "macos") { 4 } else { 2 };
-        conn.call("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": select_all, "commands": ["selectAll"] }))?;
-        conn.call("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": select_all }))?;
-        press_key(conn, "Backspace")?;
+        commands.push(("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": select_all, "commands": ["selectAll"] })));
+        commands.push(("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": select_all })));
+        for params in key_events("Backspace") {
+            commands.push(("Input.dispatchKeyEvent", params));
+        }
     }
-    type_text(conn, text)
+    commands.push(("Input.insertText", json!({ "text": text })));
+    conn.call_many(&commands)?;
+    Ok(())
 }
 
 /// Mouse click at viewport coordinates.
@@ -106,20 +122,23 @@ pub fn click_at(
         "middle" => 4,
         _ => 1,
     };
-    conn.call(
+    // Move + press/release are pipelined in one wait; Chromium still
+    // dispatches them to the page in order.
+    let mut commands: Vec<(&str, Value)> = vec![(
         "Input.dispatchMouseEvent",
         json!({ "type": "mouseMoved", "x": x, "y": y }),
-    )?;
-    for _ in 0..click_count {
-        conn.call(
+    )];
+    for i in 0..click_count {
+        commands.push((
             "Input.dispatchMouseEvent",
-            json!({ "type": "mousePressed", "x": x, "y": y, "button": button, "buttons": button_mask, "clickCount": 1 }),
-        )?;
-        conn.call(
+            json!({ "type": "mousePressed", "x": x, "y": y, "button": button, "buttons": button_mask, "clickCount": i + 1 }),
+        ));
+        commands.push((
             "Input.dispatchMouseEvent",
-            json!({ "type": "mouseReleased", "x": x, "y": y, "button": button, "buttons": 0, "clickCount": 1 }),
-        )?;
+            json!({ "type": "mouseReleased", "x": x, "y": y, "button": button, "buttons": 0, "clickCount": i + 1 }),
+        ));
     }
+    conn.call_many(&commands)?;
     Ok(())
 }
 

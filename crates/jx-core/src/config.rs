@@ -51,6 +51,14 @@ pub struct OptimizationConfig {
     /// Disk cache limit in MB for each browser process.
     #[serde(default)]
     pub cache_max_mb: Option<u64>,
+    /// Pre-spawned spare sessions kept ready so `new_session` does not wait
+    /// for Chromium startup. Each warm session is a full browser process
+    /// with its own fresh profile (roughly 60-80 MB PSS for the headless
+    /// shell), held in addition to `max_concurrent_sessions` live ones.
+    /// `0` (default) disables the pool; long-lived servers (MCP, REST)
+    /// benefit most, one-shot CLI runs should leave it off.
+    #[serde(default)]
+    pub warm_pool_size: usize,
 }
 
 fn default_images() -> String {
@@ -72,6 +80,7 @@ impl Default for OptimizationConfig {
             javascript: default_enabled(),
             cache: true,
             cache_max_mb: None,
+            warm_pool_size: 0,
         }
     }
 }
@@ -189,6 +198,7 @@ mod tests {
         assert_eq!(c.optimization.idle_session_timeout, 300);
         assert_eq!(c.optimization.max_concurrent_sessions, 10);
         assert_eq!(c.optimization.memory_budget_mb, 2048);
+        assert_eq!(c.optimization.warm_pool_size, 0);
         assert_eq!(c.optimization.image_loading, "enabled");
         assert!(c.network.block_private_addresses);
     }

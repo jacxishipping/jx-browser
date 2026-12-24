@@ -78,21 +78,42 @@ impl CdpConnection {
 
     /// Send a CDP command and wait for its response.
     pub fn call(&mut self, method: &str, params: Value) -> JxResult<Value> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let msg = json!({ "id": id, "method": method, "params": params });
-        self.ws.send_text(&msg.to_string())?;
+        let mut results = self.call_many(&[(method, params)])?;
+        Ok(results.pop().unwrap_or(Value::Null))
+    }
+
+    /// Send several CDP commands back-to-back and wait for every response,
+    /// returning results in request order.
+    ///
+    /// Chromium executes commands on one connection in order, so a sequence
+    /// whose steps do not depend on each other's results (domain enables,
+    /// mouse move/press/release, key down/up) costs one round trip of waiting
+    /// instead of one per step. Events arriving meanwhile are buffered as
+    /// usual. On error every outstanding response is still drained first, so
+    /// the connection stays in sync for the next caller.
+    pub fn call_many(&mut self, commands: &[(&str, Value)]) -> JxResult<Vec<Value>> {
+        let mut pending: std::collections::HashMap<u64, (usize, &str)> =
+            std::collections::HashMap::with_capacity(commands.len());
+        for (idx, (method, params)) in commands.iter().enumerate() {
+            let id = self.next_id;
+            self.next_id += 1;
+            let msg = json!({ "id": id, "method": method, "params": params });
+            self.ws.send_text(&msg.to_string())?;
+            pending.insert(id, (idx, method));
+        }
+        let mut results: Vec<Value> = vec![Value::Null; commands.len()];
+        let mut first_error: Option<JxError> = None;
         // The socket carries a short read timeout (the connect timeout), so a
         // slow browser can make one read time out while the reply is still
         // coming. Keep waiting until a real deadline instead of failing.
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        loop {
+        while !pending.is_empty() {
             let text = match self.ws.read_text() {
                 Ok(Some(text)) => text,
                 Ok(None) => {
                     return Err(JxError::new(
                         ErrorKind::BrowserUnavailable,
-                        format!("CDP socket closed during {method}"),
+                        "CDP socket closed while waiting for a response",
                     ))
                 }
                 Err(e) if e.kind == ErrorKind::Timeout && std::time::Instant::now() < deadline => {
@@ -102,23 +123,33 @@ impl CdpConnection {
             };
             let value: Value = serde_json::from_str(&text)?;
             if let Some(msg_id) = value.get("id").and_then(Value::as_u64) {
-                if msg_id != id {
-                    // Response to a command we did not send (should not happen
-                    // on a single-threaded connection); ignore it.
+                let Some((idx, method)) = pending.remove(&msg_id) else {
+                    // Response to a fire-and-forget command (send_raw) or one
+                    // we did not send; ignore it.
                     continue;
-                }
+                };
                 if let Some(err) = value.get("error") {
-                    return Err(JxError::protocol(format!(
-                        "{method} failed: {}",
-                        err.get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown CDP error")
-                    ))
-                    .with_details(err.clone()));
+                    if first_error.is_none() {
+                        first_error = Some(
+                            JxError::protocol(format!(
+                                "{method} failed: {}",
+                                err.get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown CDP error")
+                            ))
+                            .with_details(err.clone()),
+                        );
+                    }
+                } else {
+                    results[idx] = value.get("result").cloned().unwrap_or(Value::Null);
                 }
-                return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+                continue;
             }
             self.push_event_value(&value);
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(results),
         }
     }
 

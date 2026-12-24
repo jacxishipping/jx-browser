@@ -63,9 +63,12 @@ impl Page {
 
     /// Enable the CDP domains the page uses. Idempotent per domain.
     pub fn enable_domains(&mut self) -> JxResult<()> {
-        self.conn.call("Page.enable", json!({}))?;
-        self.conn.call("Runtime.enable", json!({}))?;
-        self.conn.call("Network.enable", json!({}))?;
+        // Independent enables: pipeline them into one round trip of waiting.
+        self.conn.call_many(&[
+            ("Page.enable", json!({})),
+            ("Runtime.enable", json!({})),
+            ("Network.enable", json!({})),
+        ])?;
         Ok(())
     }
 
@@ -149,15 +152,82 @@ impl Page {
     }
 
     fn history(&mut self, delta: i64) -> JxResult<()> {
-        let len = jx_dom::dom::evaluate(&mut self.conn, "history.length")?;
-        let _ = len;
-        if delta < 0 {
-            jx_dom::dom::evaluate(&mut self.conn, "history.back()")?;
-        } else {
-            jx_dom::dom::evaluate(&mut self.conn, "history.forward()")?;
+        // Ask Chromium for the navigation history instead of evaluating
+        // history.back()/forward() and sleeping: the target entry is known
+        // up front, a missing entry fails immediately, and completion is
+        // detected from the load event or the URL+readyState landing.
+        let hist = self.conn.call("Page.getNavigationHistory", json!({}))?;
+        let current = hist
+            .get("currentIndex")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let entries = hist
+            .get("entries")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let target = current + delta;
+        let entry = entries.get(target as usize).ok_or_else(|| {
+            JxError::invalid_argument(if delta < 0 {
+                "no page to go back to"
+            } else {
+                "no page to go forward to"
+            })
+        })?;
+        let entry_id = entry.get("id").and_then(Value::as_i64).unwrap_or(0);
+        let target_url = entry
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        self.conn.call(
+            "Page.navigateToHistoryEntry",
+            json!({ "entryId": entry_id }),
+        )?;
+        self.wait_history_landed(&target_url)
+    }
+
+    /// Wait for a history navigation to land. Same-document entries never
+    /// fire `Page.loadEventFired`, so also accept the target URL being
+    /// current with `readyState === 'complete'`.
+    fn wait_history_landed(&mut self, target_url: &str) -> JxResult<()> {
+        let deadline = Instant::now() + self.navigation_timeout;
+        loop {
+            match self.conn.next_event(Duration::from_millis(100)) {
+                Ok(Some(ev)) => {
+                    self.recorder.handle(&ev);
+                    if ev.method == "Page.loadEventFired" {
+                        return Ok(());
+                    }
+                }
+                Ok(None) => {}
+                Err(e) if e.kind == ErrorKind::BrowserUnavailable => return Err(e),
+                Err(_) => {}
+            }
+            if let Ok(v) =
+                jx_dom::dom::evaluate(&mut self.conn, "[location.href, document.readyState]")
+            {
+                let landed = v
+                    .as_array()
+                    .map(|a| {
+                        a.first().and_then(Value::as_str) == Some(target_url)
+                            && a.get(1).and_then(Value::as_str) == Some("complete")
+                    })
+                    .unwrap_or(false);
+                if landed {
+                    return Ok(());
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(JxError::new(
+                    ErrorKind::Timeout,
+                    format!(
+                        "history navigation did not finish within {:?}",
+                        self.navigation_timeout
+                    ),
+                ));
+            }
         }
-        std::thread::sleep(Duration::from_millis(150));
-        self.wait_loaded()
     }
 
     pub fn reload(&mut self) -> JxResult<()> {
@@ -207,10 +277,20 @@ impl Page {
     }
 
     pub fn title(&mut self) -> JxResult<String> {
-        Ok(jx_dom::dom::evaluate(&mut self.conn, "document.title")?
-            .as_str()
-            .unwrap_or_default()
-            .to_string())
+        Ok(self.title_and_url()?.0)
+    }
+
+    /// Title and URL in one evaluate instead of two round trips.
+    pub fn title_and_url(&mut self) -> JxResult<(String, String)> {
+        let v = jx_dom::dom::evaluate(&mut self.conn, "[document.title, location.href]")?;
+        let arr = v.as_array().cloned().unwrap_or_default();
+        let get = |i: usize| {
+            arr.get(i)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        Ok((get(0), get(1)))
     }
 
     pub fn content(&mut self) -> JxResult<String> {
@@ -375,38 +455,59 @@ impl Page {
 
     /// Click using any locator strategy.
     pub fn click(&mut self, locator: &Locator) -> JxResult<LocatorOutcome> {
-        let out = self.resolve(locator)?;
-        let sel = out.element.selector.clone().ok_or_else(|| {
-            JxError::new(
-                ErrorKind::ElementNotFound,
-                "resolved element has no selector",
-            )
-        })?;
-        super::actions::click(&mut self.conn, &sel, "left", 1)?;
-        Ok(out)
+        self.click_count(locator, 1)
     }
 
     pub fn double_click(&mut self, locator: &Locator) -> JxResult<LocatorOutcome> {
+        self.click_count(locator, 2)
+    }
+
+    fn click_count(&mut self, locator: &Locator, count: u32) -> JxResult<LocatorOutcome> {
+        // resolve() already scrolled the element into view, so its bounding
+        // box centre is the click point; no second scroll evaluate needed.
         let out = self.resolve(locator)?;
-        let sel = out.element.selector.clone().ok_or_else(|| {
-            JxError::new(
-                ErrorKind::ElementNotFound,
-                "resolved element has no selector",
-            )
-        })?;
-        super::actions::click(&mut self.conn, &sel, "left", 2)?;
+        match out.element.bounding_box {
+            Some(b) => {
+                super::actions::click_at(
+                    &mut self.conn,
+                    b.x + b.width / 2.0,
+                    b.y + b.height / 2.0,
+                    "left",
+                    count,
+                )?;
+            }
+            None => {
+                let sel = out.element.selector.clone().ok_or_else(|| {
+                    JxError::new(
+                        ErrorKind::ElementNotFound,
+                        "resolved element has no selector",
+                    )
+                })?;
+                super::actions::click(&mut self.conn, &sel, "left", count)?;
+            }
+        }
         Ok(out)
     }
 
     pub fn hover(&mut self, locator: &Locator) -> JxResult<LocatorOutcome> {
         let out = self.resolve(locator)?;
-        let sel = out.element.selector.clone().ok_or_else(|| {
-            JxError::new(
-                ErrorKind::ElementNotFound,
-                "resolved element has no selector",
-            )
-        })?;
-        super::actions::hover(&mut self.conn, &sel)?;
+        match out.element.bounding_box {
+            Some(b) => {
+                self.conn.call(
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": "mouseMoved", "x": b.x + b.width / 2.0, "y": b.y + b.height / 2.0 }),
+                )?;
+            }
+            None => {
+                let sel = out.element.selector.clone().ok_or_else(|| {
+                    JxError::new(
+                        ErrorKind::ElementNotFound,
+                        "resolved element has no selector",
+                    )
+                })?;
+                super::actions::hover(&mut self.conn, &sel)?;
+            }
+        }
         Ok(out)
     }
 
@@ -484,6 +585,17 @@ impl Page {
 
     /// Capture a screenshot; returns (bytes, mime type).
     pub fn screenshot(&mut self, opts: &ScreenshotOptions) -> JxResult<(Vec<u8>, &'static str)> {
+        let (data, mime) = self.screenshot_base64(opts)?;
+        Ok((base64_decode(&data)?, mime))
+    }
+
+    /// Capture a screenshot as the base64 string CDP returns, without a
+    /// decode/re-encode round trip for callers that forward it as-is
+    /// (MCP image blocks, REST JSON).
+    pub fn screenshot_base64(
+        &mut self,
+        opts: &ScreenshotOptions,
+    ) -> JxResult<(String, &'static str)> {
         let mut params = json!({ "format": match opts.format { ScreenshotFormat::Png => "png", ScreenshotFormat::Jpeg => "jpeg" } });
         if opts.format == ScreenshotFormat::Jpeg {
             params["quality"] = json!(opts.quality.min(100));
@@ -529,7 +641,7 @@ impl Page {
             .get("data")
             .and_then(Value::as_str)
             .ok_or_else(|| JxError::new(ErrorKind::Protocol, "screenshot returned no data"))?;
-        Ok((base64_decode(data)?, opts.format.mime()))
+        Ok((data.to_string(), opts.format.mime()))
     }
 
     // ----- Network -----

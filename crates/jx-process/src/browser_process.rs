@@ -133,6 +133,10 @@ fn wait_for_devtools_port(
     deadline: Instant,
 ) -> JxResult<u16> {
     let path = user_data_dir.join("DevToolsActivePort");
+    // Poll tightly at first (the file usually appears within tens of ms, and
+    // a fixed 25 ms sleep adds up to half that to every session spawn), then
+    // back off so a hung browser is not busy-waited for 30 s.
+    let started = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -172,7 +176,12 @@ fn wait_for_devtools_port(
                 },
             ));
         }
-        std::thread::sleep(Duration::from_millis(25));
+        let poll = if started.elapsed() < Duration::from_millis(250) {
+            Duration::from_millis(2)
+        } else {
+            Duration::from_millis(25)
+        };
+        std::thread::sleep(poll);
     }
 }
 
@@ -206,7 +215,13 @@ impl BrowserProcess {
             .arg("--disable-default-apps")
             .arg("--metrics-recording-only")
             .arg("--password-store=basic")
-            .arg("--use-mock-keychain");
+            .arg("--use-mock-keychain")
+            .arg("--disable-extensions")
+            .arg("--disable-background-timer-throttling")
+            .arg("--disable-renderer-backgrounding")
+            .arg("--disable-backgrounding-occluded-windows")
+            .arg("--disable-features=Translate,OptimizationHints,MediaRouter,InterestFeedContentSuggestions")
+            .arg("--no-pings");
         if opts.headless {
             // The modern headless mode is a full browser without a window.
             cmd.arg("--headless=new");
@@ -256,6 +271,7 @@ impl BrowserProcess {
         let addr: SocketAddr = format!("127.0.0.1:{port}")
             .parse()
             .expect("valid loopback addr");
+        let mut version_poll = Duration::from_millis(2);
         let version = loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -275,7 +291,8 @@ impl BrowserProcess {
             match jx_cdp::http::version(addr, Duration::from_millis(500)) {
                 Ok(v) => break v,
                 Err(_) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(version_poll);
+                    version_poll = (version_poll * 2).min(Duration::from_millis(50));
                 }
                 Err(e) => {
                     terminate_startup_child(&mut child, pid);

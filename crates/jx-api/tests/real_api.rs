@@ -42,6 +42,8 @@ fn browser(name: &str) -> Option<Browser> {
         navigation_timeout: Duration::from_secs(20),
         action_timeout: Duration::from_secs(10),
         default_mode: jx_core::BrowserMode::Lightweight,
+        headless_shell: None,
+        extra_args: Vec::new(),
     };
     let _ = LaunchOptions::default();
     Some(Browser::new(handle).expect("browser"))

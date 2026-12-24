@@ -17,6 +17,9 @@ use crate::page::Page;
 /// How to create a session.
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
+    /// Session id; the profile directory is named after it, so the manager
+    /// assigns it before spawning.
+    pub id: SessionId,
     pub owner: String,
     pub mode: BrowserMode,
     pub permission: Permission,
@@ -25,12 +28,19 @@ pub struct SessionOptions {
     pub action_timeout: Duration,
     pub no_sandbox: bool,
     pub executable: PathBuf,
+    /// Pre-resolved headless-shell path for lightweight mode. `None` means
+    /// discover at open time (direct API use); the manager resolves it once
+    /// instead of stat-ing the filesystem on every session spawn.
+    pub headless_shell: Option<PathBuf>,
+    /// Extra Chromium command-line arguments from configuration.
+    pub extra_args: Vec<String>,
     pub policy: NavigationPolicy,
 }
 
 impl SessionOptions {
     pub fn new(owner: impl Into<String>, executable: PathBuf, profile_dir: PathBuf) -> Self {
         Self {
+            id: SessionId::new(),
             owner: owner.into(),
             mode: BrowserMode::Lightweight,
             permission: Permission::Interact,
@@ -39,6 +49,8 @@ impl SessionOptions {
             action_timeout: Duration::from_secs(10),
             no_sandbox: false,
             executable,
+            headless_shell: None,
+            extra_args: Vec::new(),
             policy: NavigationPolicy::new(jx_core::NetworkPolicy::default()),
         }
     }
@@ -70,8 +82,10 @@ impl Session {
     pub fn open(opts: SessionOptions) -> JxResult<Self> {
         std::fs::create_dir_all(&opts.profile_dir)?;
         let executable = match opts.mode {
-            BrowserMode::Lightweight => jx_platform::discover_headless_shell()
-                .map(|b| b.path)
+            BrowserMode::Lightweight => opts
+                .headless_shell
+                .clone()
+                .or_else(|| jx_platform::discover_headless_shell().map(|b| b.path))
                 .unwrap_or_else(|| opts.executable.clone()),
             _ => opts.executable.clone(),
         };
@@ -81,8 +95,9 @@ impl Session {
         // --headless=new in headless modes.
         proc_opts.headless = opts.mode.headless() && !is_shell;
         proc_opts.no_sandbox = opts.no_sandbox;
+        proc_opts.extra_args = opts.extra_args.clone();
         let process = BrowserProcess::spawn(&proc_opts)?;
-        let id = SessionId::new();
+        let id = opts.id.clone();
         let owner = opts.owner.clone();
         let mut session = Self {
             id,
@@ -280,11 +295,14 @@ impl Session {
             .pages
             .iter_mut()
             .enumerate()
-            .map(|(i, p)| TabInfo {
-                id: p.id.to_string(),
-                url: p.url().unwrap_or_default(),
-                title: p.title().unwrap_or_default(),
-                is_active: i == self.active_page,
+            .map(|(i, p)| {
+                let (title, url) = p.title_and_url().unwrap_or_default();
+                TabInfo {
+                    id: p.id.to_string(),
+                    url,
+                    title,
+                    is_active: i == self.active_page,
+                }
             })
             .collect();
         SessionInfo {

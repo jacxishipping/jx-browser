@@ -142,16 +142,17 @@ pub fn run(args: &[String]) -> JxResult<ExitCode> {
                 navigation_timeout: Duration::from_secs(30),
                 action_timeout: Duration::from_secs(10),
                 default_mode: mode,
+                headless_shell: None,
+                extra_args: Vec::new(),
             };
-            let mut browser = Browser::new(handle)?;
+            let browser = Browser::new(handle)?;
             let _session = browser.new_session("bench")?;
             startups.push(started.elapsed());
             std::thread::sleep(Duration::from_millis(500));
             let usage = browser
-                .sessions
-                .values()
+                .usages()
+                .into_iter()
                 .next()
-                .map(|s| s.usage())
                 .unwrap_or(jx_resource::SessionUsage {
                     rss_mb: 0.0,
                     idle: Duration::ZERO,
@@ -186,17 +187,18 @@ pub fn run(args: &[String]) -> JxResult<ExitCode> {
             navigation_timeout: Duration::from_secs(30),
             action_timeout: Duration::from_secs(10),
             default_mode: jx_core::BrowserMode::Lightweight,
+            headless_shell: None,
+            extra_args: Vec::new(),
         };
-        let mut browser = Browser::new(handle)?;
+        let browser = Browser::new(handle)?;
         let _session = browser.new_session("bench")?;
         startups.push(started.elapsed());
         // Let the browser settle before reading idle memory.
         std::thread::sleep(Duration::from_millis(500));
         let usage = browser
-            .sessions
-            .values()
+            .usages()
+            .into_iter()
             .next()
-            .map(|s| s.usage())
             .unwrap_or(jx_resource::SessionUsage {
                 rss_mb: 0.0,
                 idle: Duration::ZERO,
@@ -224,13 +226,16 @@ pub fn run(args: &[String]) -> JxResult<ExitCode> {
         navigation_timeout: Duration::from_secs(30),
         action_timeout: Duration::from_secs(10),
         default_mode: jx_core::BrowserMode::Lightweight,
+        headless_shell: None,
+        extra_args: Vec::new(),
     };
-    let mut browser = Browser::new(handle)?;
+    let browser = Browser::new(handle)?;
     let mut nav = Vec::new();
     let mut shot = Vec::new();
     let mut dom = Vec::new();
     {
-        let session = browser.new_session("bench")?;
+        let handle = browser.new_session("bench")?;
+        let mut session = handle.lock().unwrap();
         let page = session.active()?;
         for _ in 0..rounds {
             let t = Instant::now();
