@@ -13,8 +13,9 @@ use jx_core::{
     ScreenshotOptions,
 };
 use jx_permission::guard::Operation;
-use jx_platform::discover_chromium;
-use jx_session::browser::{Browser, BrowserHandle};
+use jx_session::browser::Browser;
+#[cfg(test)]
+use jx_session::browser::BrowserHandle;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::time::Duration;
@@ -603,24 +604,12 @@ pub fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Build the default MCP browser from the environment.
+/// Build the default MCP browser from the effective configuration, the same
+/// way `serve` does: `$JX_BROWSER_CONFIG`, then `./jx-browser.json`, then
+/// defaults. The network policy in that config (including
+/// `allow_private_urls`) therefore applies to MCP sessions too.
 pub fn default_browser() -> JxResult<Browser> {
-    let binary = discover_chromium(None)?;
-    let paths = jx_session::browser::default_paths();
-    let policy = jx_network::policy::NavigationPolicy::new(jx_core::NetworkPolicy::default());
-    let handle = BrowserHandle {
-        binary,
-        paths,
-        no_sandbox: std::env::var("JX_BROWSER_NO_SANDBOX")
-            .map(|v| v == "1")
-            .unwrap_or(false),
-        optimization: jx_core::OptimizationConfig::default(),
-        policy,
-        navigation_timeout: Duration::from_secs(30),
-        action_timeout: Duration::from_secs(10),
-        default_mode: jx_core::BrowserMode::Lightweight,
-    };
-    Browser::new(handle)
+    crate::make_browser(&crate::load_config()?)
 }
 
 /// Handle one JSON-RPC message. `None` means no response (notification).

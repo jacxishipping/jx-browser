@@ -19,12 +19,13 @@ struct Mcp {
 }
 
 impl Mcp {
-    fn start(bin: &std::path::Path, chromium: &std::path::Path) -> Self {
+    fn start(bin: &std::path::Path, chromium: &std::path::Path, config: &std::path::Path) -> Self {
         let mut child = Command::new(bin)
             .arg("mcp")
             .arg("start")
             .env("JX_BROWSER_EXECUTABLE", chromium)
             .env("JX_BROWSER_NO_SANDBOX", "1")
+            .env("JX_BROWSER_CONFIG", config)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -161,10 +162,21 @@ fn mcp_stdio_end_to_end() {
         eprintln!("SKIP: no Chromium available");
         return;
     };
-    let url = serve(
-        "<!doctype html><html><head><title>MCP E2E</title></head><body><h1>MCP E2E</h1><button id='b' onclick=\"document.title='Pressed'\">Press</button></body></html>",
+    // No public internet or DNS: both pages are served locally. Only the
+    // first is allowlisted (via the config file the MCP server now honors);
+    // the second stays blocked by the default private-address policy.
+    let allowed_url = serve(
+        "<!doctype html><html><head><title>MCP E2E</title></head><body><h1>MCP E2E</h1><button id='b' onclick=\"document.title='Pressed'\">Press</button><a href='/more'>More</a></body></html>",
     );
-    let mut mcp = Mcp::start(&bin, &chromium);
+    let blocked_url = serve("<!doctype html><title>Blocked</title><h1>Blocked</h1>");
+    let config =
+        std::env::temp_dir().join(format!("jx-browser-mcp-e2e-{}.json", std::process::id()));
+    std::fs::write(
+        &config,
+        json!({ "network": { "allow_private_urls": [allowed_url] } }).to_string(),
+    )
+    .expect("write config");
+    let mut mcp = Mcp::start(&bin, &chromium, &config);
 
     // Handshake.
     let init = mcp.request(
@@ -202,27 +214,26 @@ fn mcp_stdio_end_to_end() {
     let session_id: Value = serde_json::from_str(session_id).unwrap();
     let session_id = session_id["session_id"].as_str().unwrap().to_string();
 
-    // Navigate to the local page (private address allowed via a local policy?
-    // The default policy blocks loopback, so this must be denied...
+    // A loopback page that is not allowlisted must still be denied...
     let (content, is_error) = mcp.call_tool(
         "browser_navigate",
-        json!({ "session_id": session_id, "url": url }),
+        json!({ "session_id": session_id, "url": blocked_url }),
     );
     assert!(
         is_error,
-        "loopback navigation must be blocked by default: {content:?}"
+        "non-allowlisted loopback navigation must be blocked: {content:?}"
     );
     let message = content[0]["text"].as_str().unwrap();
     assert!(message.contains("private"), "clear reason: {message}");
 
-    // ...while a public page works.
+    // ...while the allowlisted local page works, with no internet involved.
     let (content, is_error) = mcp.call_tool(
         "browser_navigate",
-        json!({ "session_id": session_id, "url": "https://example.com" }),
+        json!({ "session_id": session_id, "url": allowed_url }),
     );
     assert!(!is_error, "navigate failed: {content:?}");
     let nav: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
-    assert!(nav["title"].as_str().unwrap().contains("Example Domain"));
+    assert!(nav["title"].as_str().unwrap().contains("MCP E2E"));
 
     // Inspect.
     let (content, is_error) = mcp.call_tool(
@@ -253,4 +264,7 @@ fn mcp_stdio_end_to_end() {
     let (content, is_error) =
         mcp.call_tool("browser_get_status", json!({ "session_id": session_id }));
     assert!(is_error, "closed session must not exist: {content:?}");
+
+    drop(mcp);
+    let _ = std::fs::remove_file(&config);
 }
