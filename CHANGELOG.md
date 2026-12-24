@@ -1,0 +1,109 @@
+# Changelog
+
+All notable changes to JX Browser. Versions are shared across the Rust
+workspace and both SDKs; bump them together (workspace `Cargo.toml`,
+`packages/typescript-sdk/package.json`, `packages/shared-types/package.json`,
+`packages/python-sdk/pyproject.toml`, and the SDK `clientInfo` strings).
+
+## [0.2.0] - 2026-12-24
+
+Production-hardening release. No new agent-facing tools; the work is
+security, lifecycle, operability, and packaging.
+
+### Security
+
+- SSRF policy now enforced on **every** request via CDP Fetch-domain
+  interception (redirects, subresources, form posts, page `fetch()`),
+  not just the initial `goto`. DNS results are cached (60 s) and
+  resolution is deadline-bounded and fail-closed.
+- `allowed_domains` no longer waives private-address, metadata-host, or
+  blocklist checks; reaching private space requires the explicit
+  `allow_private_urls` opt-in.
+- Viewer stored-XSS fixed (session owner was interpolated into
+  `innerHTML` on the page holding the API token); CSP + `nosniff` added.
+  Owner/agent names are validated to a boring charset.
+- DNS-rebinding/CSRF guard on the REST API: loopback `Host` required
+  when no token is configured; cross-origin `Origin` rejected. Query
+  -string tokens accepted only on WebSocket upgrades.
+- Config in the working directory is no longer auto-loaded (a cloned
+  repo must not reconfigure your browser); an explicit
+  `JX_BROWSER_CONFIG` that does not exist is an error, not a silent
+  fallback to defaults.
+- `extra_args` denylist: switches that would undo isolation
+  (`--remote-debugging-address`, `--user-data-dir`,
+  `--disable-web-security`, …) are rejected at config validation.
+- Downloads denied at the browser level by default; `browser_download`
+  enables them for one call into a per-session directory with a size
+  cap. Previously the download policy was dead code.
+- Bounded I/O everywhere: HTTP request/header lines, header count
+  counted on raw lines, duplicate `Content-Length` and
+  `Transfer-Encoding` rejected, connection cap, read/write timeouts;
+  MCP message size cap, bounded worker pool, invalid UTF-8 / oversized
+  input reported without killing the server; bounded event-bus queues
+  and CDP event buffer.
+- Redaction: fragment credentials and percent-encoded parameter names
+  covered, broader sensitive-header matching, char-boundary-safe
+  truncation (a multibyte header value could panic and poison the
+  session lock). Session listings redact tab URLs.
+- Data/profile/download directories forced to `0700` on Unix. CDP
+  WebSocket handshake uses a random key and verifies
+  `Sec-WebSocket-Accept`.
+
+### Lifecycle & operations
+
+- Background reaper (15 s): idle suspension, memory-pressure eviction,
+  dead-session eviction, and a new hard session TTL
+  (`optimization.session_ttl_seconds`) actually run in `serve`/`mcp`.
+  Previously `optimize()` was only called from tests.
+- Suspension stops the whole process group and is transparent:
+  authorized access resumes automatically. Closing a suspended session
+  resumes first for graceful shutdown.
+- MCP server handles SIGINT/SIGTERM (Chromium no longer orphans on
+  container stop); signal handlers install before any spawn.
+- Structured stderr logging (`JX_LOG=error|warn|info|debug`), REST
+  access log, `/ready` readiness endpoint alongside `/health`
+  liveness, real binary `version` in status/health, graceful REST
+  drain on shutdown.
+- Dead config wired up: `image_loading`, `cache`, `cache_max_mb`,
+  `optimization.enabled` (gates suspension/eviction/warm pool).
+  Config validation gained upper bounds (warm pool, sessions, TTL,
+  timeouts) and domain-entry validation.
+- Orphaned session profiles (owner pid dead) swept at startup.
+- Tab cap per session (32). Panic isolation per REST request and MCP
+  message; poison-tolerant session locks.
+- REST error contract fixed: snake_case `kind`, 429/503/502 mapping.
+- CLI: `--version`, unknown-flag rejection, usage exit code 2,
+  `doctor --json` with headless-shell/data-dir/config-source checks,
+  `status` no longer invents a session count, empty/short API token
+  handling, `install --from` can no longer delete the install root.
+
+### Packaging & docs
+
+- TypeScript SDK bundles its wire types (zero runtime dependencies,
+  publishable), `prepublishOnly` build, tests excluded from `dist`,
+  per-package README/LICENSE for both SDKs, Python package metadata
+  completed. Lockfiles are committed.
+- Deployment docs rewritten: systemd/Docker run `serve` (MCP stdio
+  under systemd cannot work), non-root, Chrome for Testing,
+  healthcheck.
+- `AGENTS.md`/`CLAUDE.md` replaced with the real project guide (they
+  were unrelated boilerplate); `.mcp.json` neutralized.
+- Cargo workspace metadata (repository/homepage), release symbol
+  stripping, dependabot config, this changelog, `SECURITY.md`.
+
+### Performance (same day, earlier)
+
+- Per-session locks with parallel MCP/REST handling (was fully
+  serialized), CDP command pipelining, click resolve+scroll merged
+  (16.7 ms → 2.2–3.3 ms vs Playwright), opt-in warm pool
+  (`optimization.warm_pool_size`).
+
+## [0.1.0] - 2026-12-18
+
+Initial engineering preview: Rust CDP client, isolated
+process-per-session manager, DOM/accessibility/compact snapshots,
+network monitoring with redaction, SSRF navigation policy,
+permissions, MCP server (25 tools), REST/WebSocket API, TypeScript and
+Python SDKs, benchmark harness. Linux x64 tested against real
+Chromium; Windows/macOS behind the platform abstraction, not yet
+executed on those hosts.

@@ -1,6 +1,6 @@
 {
   "name": "@jx-browser/sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "TypeScript SDK for JX Browser, the agent-native browser runtime",
   "type": "module",
   "main": "./dist/index.js",
@@ -13,12 +13,16 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "!dist/test",
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
-    "build": "npm run build --prefix ../shared-types && tsc -p tsconfig.json",
+    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+    "build:test": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test dist/test/*.test.js"
+    "test": "npm run build:test && node --test dist/test/*.test.js",
+    "prepublishOnly": "npm run build"
   },
   "engines": {
     "node": ">=20"
@@ -28,7 +32,22 @@
     "typescript": "^5.6.0",
     "@types/node": "^22.0.0"
   },
-  "dependencies": {
-    "@jx-browser/shared-types": "file:../shared-types"
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jacxishipping/jx-browser.git",
+    "directory": "packages/typescript-sdk"
+  },
+  "homepage": "https://github.com/jacxishipping/jx-browser",
+  "bugs": "https://github.com/jacxishipping/jx-browser/issues",
+  "keywords": [
+    "browser",
+    "automation",
+    "ai-agent",
+    "mcp",
+    "chromium",
+    "cdp"
+  ],
+  "publishConfig": {
+    "access": "public"
   }
 }

@@ -286,8 +286,9 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             .and_then(Value::as_str)
             .and_then(Permission::parse)
             .unwrap_or(Permission::Interact);
+        jx_api::router::validate_owner(owner)?;
         let handle = browser.new_session_with(owner, mode, permission)?;
-        let session = handle.lock().unwrap();
+        let session = handle.lock().unwrap_or_else(|e| e.into_inner());
         return Ok(json_text(
             &json!({ "session_id": session.id.to_string(), "mode": session.mode }),
         ));
@@ -316,7 +317,7 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
         "browser_navigate" => {
             let url = require_str(args, "url")?.to_string();
             let handle = browser.get(&session_id, &agent, Operation::Navigate)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let page = s.active()?;
             page.goto(&url)?;
             let (title, current) = page.title_and_url()?;
@@ -324,14 +325,14 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
         }
         "browser_back" => {
             let handle = browser.get(&session_id, &agent, Operation::Navigate)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let page = s.active()?;
             page.back()?;
             Ok(json_text(&json!({ "url": page.title_and_url()?.1 })))
         }
         "browser_forward" => {
             let handle = browser.get(&session_id, &agent, Operation::Navigate)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let page = s.active()?;
             page.forward()?;
             Ok(json_text(&json!({ "url": page.title_and_url()?.1 })))
@@ -349,7 +350,7 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             opts.policy = policy;
             opts.headless_shell = browser.handle.headless_shell.clone();
             opts.extra_args = browser.handle.extra_args.clone();
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             s.new_page(&opts)?;
             Ok(json_text(
                 &json!({ "tab_id": s.pages.last().map(|p| p.id.to_string()) }),
@@ -358,20 +359,20 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
         "browser_close_tab" => {
             let tab = require_str(args, "tab_id")?.to_string();
             let handle = browser.get(&session_id, &agent, Operation::Navigate)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             s.close_page(&tab)?;
             Ok(text("closed"))
         }
         "browser_list_tabs" => {
             let handle = browser.get(&session_id, &agent, Operation::GetStatus)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let info = s.info();
             Ok(json_text(&serde_json::to_value(info.tabs)?))
         }
         "browser_click" => {
             let loc = parse_locator(args)?;
             let handle = browser.get(&session_id, &agent, Operation::Click)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let out = s.active()?.click(&loc)?;
             Ok(json_text(
                 &json!({ "clicked": out.element, "strategy": out.strategy }),
@@ -381,7 +382,7 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             let loc = parse_locator(args)?;
             let txt = require_str(args, "text")?.to_string();
             let handle = browser.get(&session_id, &agent, Operation::Type)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let out = s.active()?.type_text(&loc, &txt)?;
             Ok(json_text(&json!({ "element": out.element })))
         }
@@ -389,7 +390,7 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             let loc = parse_locator(args)?;
             let txt = require_str(args, "text")?.to_string();
             let handle = browser.get(&session_id, &agent, Operation::Fill)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let out = s.active()?.fill(&loc, &txt)?;
             Ok(json_text(&json!({ "element": out.element })))
         }
@@ -401,21 +402,21 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             let dx = args.get("dx").and_then(Value::as_f64).unwrap_or(0.0);
             let dy = args.get("dy").and_then(Value::as_f64).unwrap_or(0.0);
             let handle = browser.get(&session_id, &agent, Operation::Scroll)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             s.active()?.scroll(selector.as_deref(), dx, dy)?;
             Ok(text("scrolled"))
         }
         "browser_press_key" => {
             let key = require_str(args, "key")?.to_string();
             let handle = browser.get(&session_id, &agent, Operation::Press)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             s.active()?.press(&key)?;
             Ok(text("pressed"))
         }
         "browser_hover" => {
             let loc = parse_locator(args)?;
             let handle = browser.get(&session_id, &agent, Operation::Hover)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let out = s.active()?.hover(&loc)?;
             Ok(json_text(&json!({ "element": out.element })))
         }
@@ -437,7 +438,7 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
                 clip: None,
             };
             let handle = browser.get(&session_id, &agent, Operation::Screenshot)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let (encoded, mime) = s.active()?.screenshot_base64(&opts)?;
             Ok(vec![
                 json!({ "type": "image", "data": encoded, "mimeType": mime }),
@@ -449,13 +450,13 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let handle = browser.get(&session_id, &agent, Operation::GetDom)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let html = s.active()?.get_dom(selector.as_deref())?;
             Ok(text(html))
         }
         "browser_get_accessibility_tree" => {
             let handle = browser.get(&session_id, &agent, Operation::GetAccessibilityTree)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let tree = s.active()?.get_accessibility_tree()?;
             Ok(json_text(&tree))
         }
@@ -476,7 +477,7 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
                     .map(|l| l as usize),
             };
             let handle = browser.get(&session_id, &agent, Operation::GetInteractiveElements)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let elements = s.active()?.get_interactive_elements(&query)?;
             Ok(json_text(&serde_json::to_value(elements)?))
         }
@@ -497,7 +498,7 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
                     .unwrap_or(true),
             };
             let handle = browser.get(&session_id, &agent, Operation::GetCompactPage)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let page = s.active()?.get_compact_page(&opts)?;
             if args.get("format").and_then(Value::as_str) == Some("markdown") {
                 Ok(text(jx_compress::to_markdown(&page)))
@@ -511,7 +512,7 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let handle = browser.get(&session_id, &agent, Operation::GetText)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let txt = match selector {
                 Some(sel) => jx_dom::dom::get_text(&mut s.active()?.conn, Some(&sel))?,
                 None => s.active()?.text()?,
@@ -520,13 +521,13 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
         }
         "browser_extract_links" => {
             let handle = browser.get(&session_id, &agent, Operation::GetDom)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let links = s.active()?.get_links()?;
             Ok(json_text(&serde_json::to_value(links)?))
         }
         "browser_extract_tables" => {
             let handle = browser.get(&session_id, &agent, Operation::GetDom)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let v = s.active()?.evaluate(
                 "Array.from(document.querySelectorAll('table')).map(t => Array.from(t.rows).map(r => Array.from(r.cells).map(c => (c.innerText||'').trim())))",
             )?;
@@ -535,7 +536,7 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
         "browser_get_network_logs" => {
             let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
             let handle = browser.get(&session_id, &agent, Operation::GetNetworkLogs)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let events = s.active()?.network_events();
             if clear {
                 s.active()?.clear_network_log();
@@ -544,48 +545,94 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
         }
         "browser_get_console_logs" => {
             let handle = browser.get(&session_id, &agent, Operation::GetDom)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let logs = s.active()?.console_logs();
             Ok(json_text(&serde_json::to_value(logs)?))
         }
         "browser_download" => {
             let loc = parse_locator(args)?;
             let handle = browser.get(&session_id, &agent, Operation::Download)?;
-            let mut s = handle.lock().unwrap();
-            let out = s.active()?.click(&loc)?;
-            // Release the session while waiting for the file: other calls
-            // on this session should not queue behind a 30 s download poll.
-            drop(s);
-            let dir = browser.handle.paths.downloads.clone();
-            let before: std::collections::BTreeSet<_> = std::fs::read_dir(&dir)
-                .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
-                .unwrap_or_default();
+            // Per-session directory, snapshotted BEFORE the click (a fast
+            // download must not be missed, and another session's file must
+            // never be attributed to this call). Downloads are denied at
+            // the browser level by default; enable for this call only.
+            let dir = {
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let dir = s
+                    .download_dir
+                    .clone()
+                    .unwrap_or_else(|| browser.handle.paths.downloads.join(session_id.as_str()));
+                std::fs::create_dir_all(&dir)?;
+                s.set_download_behavior(true)?;
+                dir
+            };
+            let list_files =
+                |dir: &std::path::Path| -> std::collections::BTreeSet<std::ffi::OsString> {
+                    std::fs::read_dir(dir)
+                        .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
+                        .unwrap_or_default()
+                };
+            let before = list_files(&dir);
+            let click_result = {
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                s.active()?.click(&loc)
+            };
+            let out = match click_result {
+                Ok(out) => out,
+                Err(e) => {
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = s.set_download_behavior(false);
+                    return Err(e);
+                }
+            };
+            // Poll without holding the session lock.
+            const MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
             let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            loop {
+            let mut result: JxResult<Value> = Err(jx_core::JxError::new(
+                jx_core::ErrorKind::Timeout,
+                "download did not complete within 30s",
+            ));
+            let mut last_size: Option<(std::ffi::OsString, u64)> = None;
+            while std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(250));
-                let now: std::collections::BTreeSet<_> = std::fs::read_dir(&dir)
-                    .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
-                    .unwrap_or_default();
-                if let Some(new) = now.difference(&before).next() {
-                    let path = dir.join(new);
-                    // Chromium writes `.crdownload` while in progress.
-                    if !new.to_string_lossy().ends_with(".crdownload") {
-                        return Ok(json_text(
-                            &json!({ "element": out.element, "file": path.display().to_string() }),
+                let now = list_files(&dir);
+                let Some(new) = now.difference(&before).next().cloned() else {
+                    continue;
+                };
+                if new.to_string_lossy().ends_with(".crdownload") {
+                    continue;
+                }
+                let path = dir.join(&new);
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                // Require a stable size across two polls: Chromium may
+                // rename before the final flush on some filesystems.
+                if last_size.as_ref() == Some(&(new.clone(), size)) {
+                    if size > MAX_DOWNLOAD_BYTES {
+                        let _ = std::fs::remove_file(&path);
+                        result = Err(jx_core::JxError::new(
+                            jx_core::ErrorKind::ResourceExhausted,
+                            format!("download exceeds {MAX_DOWNLOAD_BYTES} bytes; removed"),
                         ));
+                    } else {
+                        result = Ok(json!({
+                            "element": out.element,
+                            "file": path.display().to_string(),
+                            "bytes": size,
+                        }));
                     }
+                    break;
                 }
-                if std::time::Instant::now() > deadline {
-                    return Err(jx_core::JxError::new(
-                        jx_core::ErrorKind::Timeout,
-                        "download did not complete within 30s",
-                    ));
-                }
+                last_size = Some((new, size));
             }
+            {
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = s.set_download_behavior(false);
+            }
+            Ok(json_text(&result?))
         }
         "browser_get_status" => {
             let handle = browser.get(&session_id, &agent, Operation::GetStatus)?;
-            let mut s = handle.lock().unwrap();
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let info = s.info();
             Ok(json_text(&serde_json::to_value(info)?))
         }
@@ -667,22 +714,159 @@ pub fn handle_message(browser: &Browser, msg: &Value) -> Option<Value> {
     }
 }
 
-/// Serve MCP over stdin/stdout until EOF.
+/// Largest MCP message accepted (matches the REST body cap). A client
+/// streaming an unbounded line must not grow server memory without limit.
+const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Concurrent tool-call workers. Beyond this the reader applies
+/// backpressure (the client's pipe fills) instead of spawning threads.
+const MAX_WORKERS: usize = 32;
+
+enum StdinEvent {
+    Line(String),
+    /// Oversized or non-UTF-8 input: report a parse error, keep serving.
+    BadInput(String),
+    Eof,
+}
+
+/// Read stdin lines with a hard cap on a dedicated thread, so the main
+/// loop can also watch the shutdown flag (SIGINT/SIGTERM) instead of
+/// blocking forever in a read while Chromium children orphan.
+fn spawn_stdin_reader() -> std::sync::mpsc::Receiver<StdinEvent> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<StdinEvent>(64);
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut reader = std::io::BufReader::new(stdin.lock());
+        loop {
+            let mut buf: Vec<u8> = Vec::new();
+            let mut oversized = false;
+            loop {
+                match reader.fill_buf() {
+                    Ok([]) => {
+                        // EOF: deliver a trailing partial line, then stop.
+                        if !buf.is_empty() && !oversized {
+                            let _ = tx.send(match String::from_utf8(buf) {
+                                Ok(line) => StdinEvent::Line(line),
+                                Err(_) => StdinEvent::BadInput("input is not UTF-8".into()),
+                            });
+                        }
+                        let _ = tx.send(StdinEvent::Eof);
+                        return;
+                    }
+                    Ok(available) => {
+                        let (chunk, consumed, done) =
+                            match available.iter().position(|&b| b == b'\n') {
+                                Some(i) => (&available[..=i], i + 1, true),
+                                None => (available, available.len(), false),
+                            };
+                        if !oversized {
+                            if buf.len() + chunk.len() > MAX_MESSAGE_BYTES {
+                                oversized = true;
+                                buf.clear();
+                                buf.shrink_to_fit();
+                            } else {
+                                buf.extend_from_slice(chunk);
+                            }
+                        }
+                        reader.consume(consumed);
+                        if done {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(StdinEvent::BadInput(format!("stdin read: {e}")));
+                        let _ = tx.send(StdinEvent::Eof);
+                        return;
+                    }
+                }
+            }
+            let event = if oversized {
+                StdinEvent::BadInput(format!("message exceeds {MAX_MESSAGE_BYTES} bytes"))
+            } else {
+                match String::from_utf8(buf) {
+                    Ok(line) => StdinEvent::Line(line),
+                    Err(_) => StdinEvent::BadInput("input is not UTF-8".into()),
+                }
+            };
+            if tx.send(event).is_err() {
+                return;
+            }
+        }
+    });
+    rx
+}
+
+/// Counting semaphore for worker backpressure.
+struct Semaphore {
+    state: std::sync::Mutex<usize>,
+    freed: std::sync::Condvar,
+    max: usize,
+}
+
+impl Semaphore {
+    fn acquire(&self) {
+        let mut n = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= self.max {
+            n = self.freed.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+    }
+    fn release(&self) {
+        let mut n = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.saturating_sub(1);
+        self.freed.notify_one();
+    }
+}
+
+/// Serve MCP over stdin/stdout until EOF or a shutdown signal.
 ///
-/// Each message is handled on its own thread: tool calls against different
-/// sessions (and session launches, which spend ~100-300 ms spawning
-/// Chromium) proceed in parallel instead of queueing behind one another.
-/// Calls against the same session still serialize on that session's lock.
-/// Replies are matched to requests by JSON-RPC id, so they may be written
-/// out of order; clients must not pipeline dependent calls on one session
+/// Each message is handled on its own thread (bounded by
+/// [`MAX_WORKERS`]): tool calls against different sessions (and session
+/// launches, which spend ~100-300 ms spawning Chromium) proceed in
+/// parallel instead of queueing behind one another. Calls against the
+/// same session still serialize on that session's lock. Replies are
+/// matched to requests by JSON-RPC id, so they may be written out of
+/// order; clients must not pipeline dependent calls on one session
 /// without awaiting each reply.
+///
+/// stdout carries protocol only; diagnostics go to stderr via the logger.
 pub fn serve_stdio() -> JxResult<()> {
     let browser = std::sync::Arc::new(default_browser()?);
     let stdout = std::sync::Arc::new(std::sync::Mutex::new(std::io::stdout()));
-    let stdin = std::io::stdin();
+    let semaphore = std::sync::Arc::new(Semaphore {
+        state: std::sync::Mutex::new(0),
+        freed: std::sync::Condvar::new(),
+        max: MAX_WORKERS,
+    });
+    jx_core::log::info("jx-mcp", "serving MCP over stdio");
+    let rx = spawn_stdin_reader();
     let mut workers = Vec::new();
-    for line in stdin.lock().lines() {
-        let line = line?;
+    let write_line = |stdout: &std::sync::Mutex<std::io::Stdout>, value: &Value| {
+        let mut out = stdout.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = writeln!(out, "{value}");
+        let _ = out.flush();
+    };
+    'serve: loop {
+        if jx_api::shutdown_requested() {
+            jx_core::log::info("jx-mcp", "shutdown signal received");
+            break;
+        }
+        let event = match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(event) => event,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let line = match event {
+            StdinEvent::Eof => break 'serve,
+            StdinEvent::BadInput(message) => {
+                write_line(
+                    &stdout,
+                    &json!({ "jsonrpc": "2.0", "id": Value::Null,
+                             "error": { "code": -32700, "message": message } }),
+                );
+                continue;
+            }
+            StdinEvent::Line(line) => line,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -690,21 +874,37 @@ pub fn serve_stdio() -> JxResult<()> {
         let msg: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(e) => {
-                let err = json!({ "jsonrpc": "2.0", "id": Value::Null, "error": { "code": -32700, "message": format!("parse error: {e}") } });
-                let mut out = stdout.lock().unwrap();
-                writeln!(out, "{err}")?;
-                out.flush()?;
+                write_line(
+                    &stdout,
+                    &json!({ "jsonrpc": "2.0", "id": Value::Null,
+                             "error": { "code": -32700, "message": format!("parse error: {e}") } }),
+                );
                 continue;
             }
         };
+        semaphore.acquire();
         let browser = std::sync::Arc::clone(&browser);
         let stdout = std::sync::Arc::clone(&stdout);
+        let semaphore = std::sync::Arc::clone(&semaphore);
         workers.push(std::thread::spawn(move || {
-            if let Some(reply) = handle_message(&browser, &msg) {
-                let mut out = stdout.lock().unwrap();
+            // A panicking tool call still owes the client a reply.
+            let id = msg.get("id").cloned().unwrap_or(Value::Null);
+            let reply = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handle_message(&browser, &msg)
+            })) {
+                Ok(reply) => reply,
+                Err(_) => {
+                    jx_core::log::error("jx-mcp", "panic handling MCP message");
+                    Some(json!({ "jsonrpc": "2.0", "id": id,
+                                 "error": { "code": -32603, "message": "internal error" } }))
+                }
+            };
+            if let Some(reply) = reply {
+                let mut out = stdout.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = writeln!(out, "{reply}");
                 let _ = out.flush();
             }
+            semaphore.release();
         }));
         // Reap finished workers so a long-lived server does not accumulate
         // join handles.
@@ -713,6 +913,8 @@ pub fn serve_stdio() -> JxResult<()> {
     for worker in workers {
         let _ = worker.join();
     }
+    browser.shutdown();
+    jx_core::log::info("jx-mcp", "shutdown complete");
     Ok(())
 }
 

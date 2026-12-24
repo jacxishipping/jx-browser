@@ -77,8 +77,26 @@ Errors are JSON with an HTTP status that reflects the engine's error kind:
 { "error": { "kind": "not_found", "message": "no session ses_..." } }
 ```
 
-`400` invalid argument, `403` permission denied or bad token, `404` unknown
-session or route, `405` wrong method, `504` timeout.
+`400` invalid argument, `403` permission denied or bad credential,
+`404` unknown session/element or route, `405` wrong method,
+`429` resource exhausted (session/connection cap), `502` navigation
+failed, `503` browser unavailable, `504` timeout. `kind` is the stable
+snake_case error category (`invalid_argument`, `permission_denied`,
+`resource_exhausted`, …).
+
+`GET /health` is liveness (process up). `GET /ready` additionally
+checks the configured Chromium binary exists. Both report the binary
+`version`; `/v1/status` reports `version` and `api_version` plus
+sessions, warm-pool size, and event subscribers.
+
+Authentication: `Authorization: Bearer <credential>` on every `/v1`
+route. A `?token=` query parameter is accepted **only** on WebSocket
+upgrades (browsers cannot set headers there) — never on plain HTTP,
+where it would leak into logs. Cross-origin `Origin` headers are
+rejected, and without a configured credential the `Host` must be
+loopback (DNS-rebinding guard). `x-agent` identifies the calling agent
+for ownership checks within the single tenant the credential defines;
+it is coordination identity, not a separate authentication factor.
 
 ## WebSocket events
 

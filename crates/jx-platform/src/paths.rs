@@ -27,9 +27,15 @@ impl PlatformPaths {
     }
 
     /// Create every directory if missing.
+    ///
+    /// On Unix the directories are forced to `0700`: profiles hold cookies
+    /// and storage (with `--password-store=basic`, effectively plaintext),
+    /// so other local users must not be able to read them regardless of
+    /// the process umask.
     pub fn ensure(&self) -> std::io::Result<()> {
         for d in [&self.data, &self.profiles, &self.downloads, &self.logs] {
             std::fs::create_dir_all(d)?;
+            restrict_permissions(d);
         }
         Ok(())
     }
@@ -62,6 +68,19 @@ pub fn executable_name(base: &str) -> String {
         format!("{base}.exe")
     } else {
         base.to_string()
+    }
+}
+
+/// Force `0700` on a directory (Unix); no-op elsewhere.
+pub fn restrict_permissions(dir: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
     }
 }
 

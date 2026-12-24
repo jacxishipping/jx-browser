@@ -1,6 +1,6 @@
 //! Network intelligence.
 //!
-//! - `recorder`: collects Network domain CDP events into [`NetworkEvent`]s.
+//! - `recorder`: collects Network domain CDP events into `NetworkEvent`s.
 //! - `redact`: removes credentials from headers/logs before anything is
 //!   stored or returned.
 //! - `policy`: decides whether a URL may be navigated to (SSRF protection).

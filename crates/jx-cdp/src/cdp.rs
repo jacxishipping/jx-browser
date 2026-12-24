@@ -34,11 +34,26 @@ pub struct CdpTarget {
     pub web_socket_debugger_url: Option<String>,
 }
 
+/// Event interceptor: given an event, optionally return a command to send
+/// back immediately (fire-and-forget). Used for Fetch-domain request
+/// interception, where a paused request must be continued or failed as
+/// soon as it is seen — including while another call is waiting for its
+/// response, which is exactly when redirects and subresources arrive.
+pub type EventInterceptor = Box<dyn FnMut(&CdpEvent) -> Option<(String, Value)> + Send>;
+
+/// Buffered events are capped: a page flooding console/network events
+/// during a long call must not grow memory without bound. Oldest events
+/// are dropped first (the network recorder is best-effort telemetry;
+/// request interception happens before buffering, never through it).
+const MAX_BUFFERED_EVENTS: usize = 4096;
+
 /// A live CDP connection.
 pub struct CdpConnection {
     ws: WebSocket,
     next_id: u64,
     events: VecDeque<CdpEvent>,
+    interceptor: Option<EventInterceptor>,
+    dropped_events: u64,
 }
 
 impl std::fmt::Debug for CdpConnection {
@@ -57,6 +72,8 @@ impl CdpConnection {
             ws,
             next_id: 1,
             events: VecDeque::new(),
+            interceptor: None,
+            dropped_events: 0,
         })
     }
 
@@ -162,17 +179,44 @@ impl CdpConnection {
         self.ws.send_text(&msg.to_string())
     }
 
+    /// Install the event interceptor (see [`EventInterceptor`]). Events it
+    /// handles are still buffered for other consumers.
+    pub fn set_interceptor(&mut self, interceptor: EventInterceptor) {
+        self.interceptor = Some(interceptor);
+    }
+
+    /// Events dropped because the buffer was full.
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped_events
+    }
+
     fn push_event_value(&mut self, value: &Value) {
-        if let Some(method) = value.get("method").and_then(Value::as_str) {
-            self.events.push_back(CdpEvent {
-                method: method.to_string(),
-                params: value.get("params").cloned().unwrap_or(Value::Null),
-                session_id: value
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-            });
+        let Some(method) = value.get("method").and_then(Value::as_str) else {
+            return;
+        };
+        let event = CdpEvent {
+            method: method.to_string(),
+            params: value.get("params").cloned().unwrap_or(Value::Null),
+            session_id: value
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        };
+        if let Some(interceptor) = self.interceptor.as_mut() {
+            if let Some((method, params)) = interceptor(&event) {
+                // Fire-and-forget: the response (if any) is ignored by the
+                // call loop as an unknown id.
+                let id = self.next_id;
+                self.next_id += 1;
+                let msg = json!({ "id": id, "method": method, "params": params });
+                let _ = self.ws.send_text(&msg.to_string());
+            }
         }
+        if self.events.len() >= MAX_BUFFERED_EVENTS {
+            self.events.pop_front();
+            self.dropped_events += 1;
+        }
+        self.events.push_back(event);
     }
 
     /// Next event: buffered first, then read from the socket.

@@ -31,9 +31,9 @@ import type {
   ScreenshotOptions,
   SessionInfo,
   TabInfo,
-} from "@jx-browser/shared-types";
+} from "./types.js";
 
-export type * from "@jx-browser/shared-types";
+export type * from "./types.js";
 
 /** Error returned by the engine or the protocol layer. */
 export class JXError extends Error {
@@ -162,7 +162,7 @@ export class McpClient {
     await this.request("initialize", {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: {},
-      clientInfo: { name: "@jx-browser/sdk", version: "0.1.0" },
+      clientInfo: { name: "@jx-browser/sdk", version: "0.2.0" },
     });
     this.notify("notifications/initialized");
   }

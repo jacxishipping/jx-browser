@@ -12,7 +12,10 @@
 //!   `169.254.169.254` even when written as a domain.
 
 use jx_core::NetworkPolicy as PolicyConfig;
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Result of a policy check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,19 +31,60 @@ impl CheckOutcome {
 }
 
 /// A compiled navigation policy.
+///
+/// Clones share one DNS cache: with Fetch-domain interception every
+/// subresource is checked, so resolution results are cached for 60 s
+/// (bounded, per host) instead of hitting the resolver per request.
+type DnsCache = HashMap<String, (Instant, Vec<IpAddr>)>;
+
 #[derive(Debug, Clone)]
 pub struct NavigationPolicy {
     config: PolicyConfig,
+    dns_cache: Arc<Mutex<DnsCache>>,
 }
+
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DNS_CACHE_MAX: usize = 1024;
+/// A resolver that hangs must not wedge the session lock forever.
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl NavigationPolicy {
     pub fn new(config: PolicyConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            dns_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
-    /// Check a URL including DNS resolution.
+    /// Check a URL including DNS resolution (cached, deadline-bounded,
+    /// fail-closed on timeout).
     pub fn check(&self, url: &str) -> CheckOutcome {
-        self.check_parts(url, resolve_host)
+        self.check_parts(url, |host, port| self.resolve_cached(host, port))
+    }
+
+    fn resolve_cached(&self, host: &str, port: u16) -> Vec<IpAddr> {
+        {
+            let cache = self.dns_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, addrs)) = cache.get(host) {
+                if at.elapsed() < DNS_CACHE_TTL {
+                    return addrs.clone();
+                }
+            }
+        }
+        let addrs = resolve_host_timeout(host, port, DNS_TIMEOUT);
+        // Only cache successful resolutions: caching a failure would keep
+        // blocking a host for the TTL after a transient resolver outage,
+        // and fail-closed already covers the failure itself.
+        if !addrs.is_empty() {
+            let mut cache = self.dns_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= DNS_CACHE_MAX {
+                cache.retain(|_, (at, _)| at.elapsed() < DNS_CACHE_TTL);
+            }
+            if cache.len() < DNS_CACHE_MAX {
+                cache.insert(host.to_string(), (Instant::now(), addrs.clone()));
+            }
+        }
+        addrs
     }
 
     /// Check a URL with a caller-supplied resolver (tests, or cached DNS).
@@ -67,69 +111,75 @@ impl NavigationPolicy {
         {
             return CheckOutcome::Block(format!("scheme not allowed: {}", parsed.scheme));
         }
-        let host = parsed.host.to_ascii_lowercase();
+        let host = parsed
+            .host
+            .to_ascii_lowercase()
+            .trim_end_matches('.')
+            .to_string();
         if host.is_empty() {
             return CheckOutcome::Block("URL has no host".into());
         }
-        for allowed in &self.config.allowed_domains {
-            if domain_matches(&host, allowed) {
-                return CheckOutcome::Allow;
-            }
-        }
-        if !self.config.allowed_domains.is_empty() {
-            return CheckOutcome::Block(format!("host {host} not in allowed_domains"));
+        // Order matters: the allowlist only waives the "not listed" block.
+        // It must never waive metadata, blocklist, or private-address
+        // checks — an allowlisted domain that rebinds to 10.0.0.1 stays
+        // blocked, and reaching a private address requires the explicit
+        // allow_private_urls opt-in.
+        if is_metadata_host(&host) {
+            return CheckOutcome::Block(format!("cloud metadata host blocked: {host}"));
         }
         for blocked in &self.config.blocked_domains {
             if domain_matches(&host, blocked) {
                 return CheckOutcome::Block(format!("host {host} is in blocked_domains"));
             }
         }
-        if !self.config.block_private_addresses {
-            return CheckOutcome::Allow;
-        }
-        if is_metadata_host(&host) {
-            return CheckOutcome::Block(format!("cloud metadata host blocked: {host}"));
-        }
-        // Explicit opt-in: a URL the operator named may reach private addresses.
-        // Metadata hosts above stay blocked regardless.
-        if self
+        let private_opt_in = self
             .config
             .allow_private_urls
             .iter()
-            .any(|entry| private_url_allowed(entry, &parsed))
+            .any(|entry| private_url_allowed(entry, &parsed));
+        if self.config.block_private_addresses && !private_opt_in {
+            // Literal IP in the URL.
+            if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+                if is_blocked_ip(&ip) {
+                    return CheckOutcome::Block(format!("private/reserved address blocked: {ip}"));
+                }
+            }
+            // Resolved addresses: block if ANY resolved address is private,
+            // and fail closed when nothing resolves (except for public
+            // literal IPs).
+            let port =
+                parsed
+                    .port
+                    .unwrap_or(if parsed.scheme == "https" || parsed.scheme == "wss" {
+                        443
+                    } else {
+                        80
+                    });
+            let literal_public = host
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .map(|ip| !is_blocked_ip(&ip))
+                .unwrap_or(false);
+            let resolved = resolve(&host, port);
+            for ip in &resolved {
+                if is_blocked_ip(ip) {
+                    return CheckOutcome::Block(format!(
+                        "{host} resolves to private/reserved address {ip}"
+                    ));
+                }
+            }
+            if resolved.is_empty() && !literal_public {
+                return CheckOutcome::Block(format!("{host} did not resolve to any address"));
+            }
+        }
+        if !self.config.allowed_domains.is_empty()
+            && !self
+                .config
+                .allowed_domains
+                .iter()
+                .any(|allowed| domain_matches(&host, allowed))
         {
-            return CheckOutcome::Allow;
-        }
-        // Literal IP in the URL.
-        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-            if is_blocked_ip(&ip) {
-                return CheckOutcome::Block(format!("private/reserved address blocked: {ip}"));
-            }
-        }
-        // Resolved addresses: block if ANY resolved address is private, and
-        // fail closed when nothing resolves (except for public literal IPs).
-        let port = parsed
-            .port
-            .unwrap_or(if parsed.scheme == "https" || parsed.scheme == "wss" {
-                443
-            } else {
-                80
-            });
-        let literal_public = host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .map(|ip| !is_blocked_ip(&ip))
-            .unwrap_or(false);
-        let resolved = resolve(&host, port);
-        for ip in &resolved {
-            if is_blocked_ip(ip) {
-                return CheckOutcome::Block(format!(
-                    "{host} resolves to private/reserved address {ip}"
-                ));
-            }
-        }
-        if resolved.is_empty() && !literal_public {
-            return CheckOutcome::Block(format!("{host} did not resolve to any address"));
+            return CheckOutcome::Block(format!("host {host} not in allowed_domains"));
         }
         CheckOutcome::Allow
     }
@@ -140,6 +190,19 @@ impl NavigationPolicy {
 /// Fails closed: an empty result is treated as a resolution failure by the
 /// policy, which blocks the URL unless the host was an allowlisted domain or
 /// a literal public IP. Resolution errors are never treated as "public".
+/// [`resolve_host`] with a deadline. `getaddrinfo` has no timeout of its
+/// own and can block for minutes on a dead resolver, so it runs on a
+/// helper thread; on timeout the result is empty (fail closed) and the
+/// helper is left to finish on its own.
+pub fn resolve_host_timeout(host: &str, port: u16, timeout: Duration) -> Vec<IpAddr> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let host = host.to_string();
+    std::thread::spawn(move || {
+        let _ = tx.send(resolve_host(&host, port));
+    });
+    rx.recv_timeout(timeout).unwrap_or_default()
+}
+
 pub fn resolve_host(host: &str, port: u16) -> Vec<IpAddr> {
     match (host, port).to_socket_addrs() {
         Ok(addrs) => {
@@ -158,7 +221,14 @@ pub fn check_url(url: &str, config: &PolicyConfig) -> CheckOutcome {
 }
 
 fn domain_matches(host: &str, suffix: &str) -> bool {
-    let s = suffix.trim_start_matches('.').to_ascii_lowercase();
+    let s = suffix
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if s.is_empty() {
+        return false;
+    }
     host == s || host.ends_with(&format!(".{s}"))
 }
 
@@ -399,15 +469,41 @@ mod tests {
     }
 
     #[test]
-    fn allowlists_override_private_blocks_only_explicitly() {
+    fn allowlist_never_waives_private_or_metadata_blocks() {
         let cfg = PolicyConfig {
             allowed_domains: vec!["example.com".into()],
             ..Default::default()
         };
         let p = NavigationPolicy::new(cfg);
-        assert!(p
+        // Allowlisted but rebinding to a private address: still blocked.
+        // Reaching private space requires allow_private_urls, explicitly.
+        assert!(!p
             .check_parts("https://sub.example.com/", |_, _| vec![IpAddr::V4(
                 Ipv4Addr::new(10, 0, 0, 1)
+            )])
+            .is_allowed());
+        // Allowlisted and public: allowed.
+        assert!(p
+            .check_parts("https://sub.example.com/", |_, _| vec![IpAddr::V4(
+                Ipv4Addr::new(93, 184, 216, 34)
+            )])
+            .is_allowed());
+        // Even allowlisting the metadata host does not unblock it.
+        let p = NavigationPolicy::new(PolicyConfig {
+            allowed_domains: vec!["metadata.google.internal".into()],
+            ..Default::default()
+        });
+        assert!(!p
+            .check_parts("http://metadata.google.internal/", no_dns)
+            .is_allowed());
+        // An empty allowlist entry matches nothing.
+        let p = NavigationPolicy::new(PolicyConfig {
+            allowed_domains: vec![String::new()],
+            ..Default::default()
+        });
+        assert!(!p
+            .check_parts("https://example.com./", |_, _| vec![IpAddr::V4(
+                Ipv4Addr::new(93, 184, 216, 34)
             )])
             .is_allowed());
         assert!(!p.check_parts("https://other.com/", no_dns).is_allowed());

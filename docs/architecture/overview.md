@@ -100,7 +100,7 @@ missing element is an `element_not_found` error listing every strategy tried.
 ## Network intelligence
 
 `NetworkRecorder` consumes CDP `Network.*` events into bounded, redacted
-`NetworkEvent`s (ring buffer, capacity configurable). `NavigationPolicy`
+`NetworkEvent`s (bounded ring buffer). `NavigationPolicy`
 vetoes navigations before they happen: scheme rules, allow/block lists,
 private/loopback/link-local/metadata address blocking, DNS rebinding
 protection (all resolved addresses are checked, unresolved hosts fail

@@ -51,6 +51,9 @@ fn tmp_profile(name: &str) -> std::path::PathBuf {
 #[test]
 fn spawn_navigate_and_read_title() -> JxResult<()> {
     let Some(binary) = chromium_path() else {
+        if std::env::var("JX_REQUIRE_BROWSER").is_ok_and(|v| v == "1") {
+            panic!("SKIP: no Chromium available (JX_REQUIRE_BROWSER=1)");
+        }
         eprintln!("SKIP: no Chromium available");
         return Ok(());
     };
@@ -104,6 +107,9 @@ fn spawn_navigate_and_read_title() -> JxResult<()> {
 #[test]
 fn shutdown_releases_the_process_group() -> JxResult<()> {
     let Some(binary) = chromium_path() else {
+        if std::env::var("JX_REQUIRE_BROWSER").is_ok_and(|v| v == "1") {
+            panic!("SKIP: no Chromium available (JX_REQUIRE_BROWSER=1)");
+        }
         eprintln!("SKIP: no Chromium available");
         return Ok(());
     };

@@ -67,6 +67,53 @@ pub fn kill_tree(pid: u32, force: bool) -> std::io::Result<()> {
     }
 }
 
+/// Stop (`SIGSTOP`) or resume (`SIGCONT`) the whole process group rooted
+/// at `pid`. Suspending only the leader would leave renderers running;
+/// the group is the unit the browser was spawned as. Windows has no
+/// equivalent here and returns an error (suspension is a no-op there).
+pub fn signal_group(pid: u32, stop: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let sig = if stop { libc::SIGSTOP } else { libc::SIGCONT };
+        // SAFETY: kill(2) has no memory-safety preconditions.
+        let rc = unsafe { libc::kill(-(pid as i32), sig) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
+        }
+        Err(err)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, stop);
+        Err(std::io::Error::other(
+            "process suspension is not supported on this platform",
+        ))
+    }
+}
+
+/// Whether a single pid exists (for orphan-profile sweeping). EPERM means
+/// it exists but belongs to someone else — still alive.
+pub fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: kill(2) with signal 0 only probes for existence.
+        let rc = unsafe { libc::kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
 /// Whether any process (including a zombie not yet reaped) remains in the
 /// process group rooted at `pid`.
 pub fn group_alive(pid: u32) -> bool {

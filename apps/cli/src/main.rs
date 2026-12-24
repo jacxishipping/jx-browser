@@ -33,7 +33,16 @@ COMMON OPTIONS:
   --json                    Machine-readable output where supported
   --no-sandbox              Run Chromium without its sandbox (restricted hosts only)
   --executable <path>       Explicit Chromium executable
+  --version                 Show version
   --help                    Show this help
+
+CONFIG:
+  Set JX_BROWSER_CONFIG to a JSON config file. A jx-browser.json in the
+  working directory is NOT loaded automatically (a cloned repo must not
+  be able to reconfigure your browser); point JX_BROWSER_CONFIG at it
+  explicitly if you trust it. JX_LOG=error|warn|info|debug controls logs.
+
+EXIT CODES: 0 success, 1 runtime error, 2 usage error.
 ";
 
 fn main() -> ExitCode {
@@ -42,9 +51,42 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e}");
-            ExitCode::FAILURE
+            // Usage errors are distinguishable from runtime failures.
+            if e.kind == jx_core::ErrorKind::InvalidArgument {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
+}
+
+/// Reject unknown flags and missing flag values instead of silently
+/// ignoring them (a typo'd --addr must not serve on the default port).
+fn validate_flags(args: &[String], with_value: &[&str], boolean: &[&str]) -> JxResult<()> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if with_value.contains(&a.as_str()) {
+            match args.get(i + 1) {
+                Some(v) if !v.starts_with("--") => i += 2,
+                _ => {
+                    return Err(jx_core::JxError::invalid_argument(format!(
+                        "{a} requires a value"
+                    )))
+                }
+            }
+        } else if boolean.contains(&a.as_str()) {
+            i += 1;
+        } else if a.starts_with("--") {
+            return Err(jx_core::JxError::invalid_argument(format!(
+                "unknown flag {a}; see --help"
+            )));
+        } else {
+            i += 1;
+        }
+    }
+    Ok(())
 }
 
 fn flag(args: &[String], name: &str) -> bool {
@@ -81,20 +123,45 @@ fn positional(args: &[String]) -> Option<String> {
 }
 
 fn load_config() -> JxResult<BrowserConfig> {
-    // $JX_BROWSER_CONFIG, then ./jx-browser.json, then defaults.
-    let path = std::env::var("JX_BROWSER_CONFIG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("jx-browser.json"));
-    if path.is_file() {
-        let text = std::fs::read_to_string(&path)?;
-        BrowserConfig::from_json(&text).map_err(|e| {
-            jx_core::JxError::new(
-                jx_core::ErrorKind::Configuration,
-                format!("{}: {e}", path.display()),
-            )
-        })
-    } else {
-        Ok(BrowserConfig::default())
+    Ok(load_config_with_source()?.0)
+}
+
+/// Load configuration and report where it came from.
+///
+/// Only an explicit `$JX_BROWSER_CONFIG` is read. A `jx-browser.json` in
+/// the working directory is deliberately NOT auto-loaded: config can set
+/// the Chromium executable, extra switches, sandbox and data dir, so
+/// running inside a cloned repo must not silently reconfigure the
+/// browser. An explicit path that does not exist is an error, not a
+/// silent fall back to defaults (a typo must not disable the operator's
+/// network policy).
+fn load_config_with_source() -> JxResult<(BrowserConfig, String)> {
+    match std::env::var("JX_BROWSER_CONFIG") {
+        Ok(path) if !path.is_empty() => {
+            let path = PathBuf::from(&path);
+            let text = std::fs::read_to_string(&path).map_err(|e| {
+                jx_core::JxError::new(
+                    jx_core::ErrorKind::Configuration,
+                    format!("cannot read JX_BROWSER_CONFIG {}: {e}", path.display()),
+                )
+            })?;
+            let cfg = BrowserConfig::from_json(&text).map_err(|e| {
+                jx_core::JxError::new(
+                    jx_core::ErrorKind::Configuration,
+                    format!("{}: {e}", path.display()),
+                )
+            })?;
+            Ok((cfg, path.display().to_string()))
+        }
+        _ => {
+            if PathBuf::from("jx-browser.json").is_file() {
+                jx_core::log::warn(
+                    "jx-browser",
+                    "./jx-browser.json exists but is not loaded automatically;                      set JX_BROWSER_CONFIG=./jx-browser.json to use it",
+                );
+            }
+            Ok((BrowserConfig::default(), "defaults".to_string()))
+        }
     }
 }
 
@@ -112,8 +179,12 @@ fn run(args: &[String]) -> JxResult<ExitCode> {
             print!("{USAGE}");
             Ok(ExitCode::SUCCESS)
         }
-        "doctor" => doctor(),
-        "status" => status(),
+        "--version" | "-V" | "version" => {
+            println!("jx-browser {}", env!("CARGO_PKG_VERSION"));
+            Ok(ExitCode::SUCCESS)
+        }
+        "doctor" => doctor(&args[1..]),
+        "status" => status(&args[1..]),
         "config" => config_cmd(&args[1..]),
         "install" => install(&args[1..]),
         "launch" => launch(&args[1..]),
@@ -122,7 +193,12 @@ fn run(args: &[String]) -> JxResult<ExitCode> {
         "benchmark" => bench::run(&args[1..]),
         "serve" => serve(&args[1..]),
         "mcp" => match args.get(1).map(String::as_str) {
-            Some("start") => mcp::serve_stdio().map(|_| ExitCode::SUCCESS),
+            Some("start") => {
+                // Before any spawn: SIGTERM (container/systemd stop) must
+                // shut Chromium down, not orphan it.
+                install_shutdown_handlers();
+                mcp::serve_stdio().map(|_| ExitCode::SUCCESS)
+            }
             _ => Err(jx_core::JxError::invalid_argument(
                 "usage: jx-browser mcp start",
             )),
@@ -133,17 +209,63 @@ fn run(args: &[String]) -> JxResult<ExitCode> {
     }
 }
 
-fn doctor() -> JxResult<ExitCode> {
-    let cfg = load_config()?;
+fn doctor(args: &[String]) -> JxResult<ExitCode> {
+    validate_flags(args, &["--executable"], &["--json", "--no-sandbox"])?;
+    let (mut cfg, source) = load_config_with_source()?;
+    if let Some(exe) = option(args, "--executable") {
+        cfg.executable = Some(PathBuf::from(exe));
+    }
     let platform = jx_platform::Platform::current();
+    let data_dir = cfg.data_dir.clone().unwrap_or_else(jx_platform::data_dir);
+    // Data dir must be creatable/writable, not just printable.
+    let data_writable = std::fs::create_dir_all(&data_dir).is_ok() && {
+        let probe = data_dir.join(".jx-doctor-probe");
+        std::fs::write(&probe, b"ok").is_ok() && std::fs::remove_file(&probe).is_ok()
+    };
+    let chromium = chromium_binary(&cfg);
+    let shell = jx_platform::discover_headless_shell();
+    if flag(args, "--json") {
+        let value = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "platform": platform.as_str(),
+            "arch": platform.arch(),
+            "config_source": source,
+            "data_dir": data_dir.display().to_string(),
+            "data_dir_writable": data_writable,
+            "chromium": chromium.as_ref().ok().map(|b| serde_json::json!({
+                "path": b.path.display().to_string(),
+                "source": format!("{:?}", b.source),
+                "version": b.version,
+            })),
+            "chromium_error": chromium.as_ref().err().map(|e| e.to_string()),
+            "headless_shell": shell.as_ref().map(|b| b.path.display().to_string()),
+            "ok": chromium.is_ok() && data_writable,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(if chromium.is_ok() && data_writable {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
     println!("JX Browser doctor");
+    println!("  version:         {}", env!("CARGO_PKG_VERSION"));
     println!(
         "  platform:        {} ({})",
         platform.as_str(),
         platform.arch()
     );
-    println!("  data dir:        {}", jx_platform::data_dir().display());
-    match chromium_binary(&cfg) {
+    println!("  config source:   {source}");
+    println!(
+        "  data dir:        {} ({})",
+        data_dir.display(),
+        if data_writable {
+            "writable"
+        } else {
+            "NOT WRITABLE"
+        }
+    );
+    match &chromium {
         Ok(b) => {
             println!(
                 "  chromium:        {} ({:?}{})",
@@ -154,8 +276,6 @@ fn doctor() -> JxResult<ExitCode> {
                     .map(|v| format!(", {v}"))
                     .unwrap_or_default()
             );
-            // Quick usability check: ELF/Mach-O/PE file with exec bit was already checked.
-            println!("  chromium status: ok");
         }
         Err(e) => {
             println!("  chromium:        NOT FOUND");
@@ -165,26 +285,43 @@ fn doctor() -> JxResult<ExitCode> {
             return Ok(ExitCode::FAILURE);
         }
     }
+    match &shell {
+        Some(b) => println!("  headless shell:  {}", b.path.display()),
+        None => {
+            println!("  headless shell:  not found (lightweight mode falls back to full Chromium)")
+        }
+    }
     let dl = jx_session::browser::default_paths().downloads;
     println!("  downloads:       {}", dl.display());
-    Ok(ExitCode::SUCCESS)
+    Ok(if data_writable {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
-fn status() -> JxResult<ExitCode> {
-    let cfg = load_config()?;
+fn status(args: &[String]) -> JxResult<ExitCode> {
+    validate_flags(args, &[], &["--json"])?;
+    let (cfg, source) = load_config_with_source()?;
     let platform = jx_platform::Platform::current();
     let chromium = chromium_binary(&cfg)
         .map(|b| b.path.display().to_string())
         .unwrap_or_else(|_| "not found".into());
+    // This is a config/host report. Live session state belongs to the
+    // running server (`GET /v1/status`, MCP browser_get_status); a
+    // one-shot CLI cannot know it and must not invent a number.
     let value = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
         "platform": platform.as_str(),
         "arch": platform.arch(),
+        "config_source": source,
         "data_dir": jx_platform::data_dir().display().to_string(),
         "chromium": chromium,
+        "headless_shell": jx_platform::discover_headless_shell()
+            .map(|b| b.path.display().to_string()),
         "optimization": cfg.optimization,
         "network_policy": cfg.network,
         "navigation_timeout_ms": cfg.navigation_timeout_ms,
-        "sessions_running": 0,
     });
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(ExitCode::SUCCESS)
@@ -216,6 +353,7 @@ fn config_cmd(args: &[String]) -> JxResult<ExitCode> {
 /// Provision Chromium into `JX_BROWSER_HOME` from a local directory.
 /// No downloads are attempted without explicit approval.
 fn install(args: &[String]) -> JxResult<ExitCode> {
+    validate_flags(args, &["--from"], &[])?;
     let Some(from) = option(args, "--from") else {
         println!("Nothing to install automatically: JX Browser does not download browsers without explicit approval.");
         println!("Provide an existing Chromium/Chrome-For-Testing directory:");
@@ -225,7 +363,12 @@ fn install(args: &[String]) -> JxResult<ExitCode> {
         );
         return Ok(ExitCode::SUCCESS);
     };
-    let from = PathBuf::from(from);
+    let from = std::fs::canonicalize(&from).map_err(|e| {
+        jx_core::JxError::new(
+            jx_core::ErrorKind::Configuration,
+            format!("cannot read --from directory {from}: {e}"),
+        )
+    })?;
     let exe = from.join(jx_platform::executable_name("chrome"));
     if !exe.is_file() {
         return Err(jx_core::JxError::new(
@@ -233,9 +376,22 @@ fn install(args: &[String]) -> JxResult<ExitCode> {
             format!("no chrome executable in {}", from.display()),
         ));
     }
+    // The destination is deleted before copying, so it must be provably a
+    // named subdirectory of the install home — never the home itself
+    // (`--from ..` / `--from /` used to make dest == home).
+    let name = from.file_name().ok_or_else(|| {
+        jx_core::JxError::invalid_argument(
+            "--from must be a named directory like /path/to/chrome-linux64",
+        )
+    })?;
     let home = jx_platform::data_dir().join("browser");
     std::fs::create_dir_all(&home)?;
-    let dest = home.join(from.file_name().unwrap_or_default());
+    let dest = home.join(name);
+    if dest == home || dest.parent() != Some(home.as_path()) {
+        return Err(jx_core::JxError::invalid_argument(
+            "refusing to install over the browser home directory",
+        ));
+    }
     if dest.exists() {
         std::fs::remove_dir_all(&dest)?;
     }
@@ -259,6 +415,16 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> JxResult<()> {
             copy_dir(&src, &dst)?;
         } else if ft.is_symlink() {
             let target = std::fs::read_link(&src)?;
+            if target.is_absolute() {
+                // An absolute symlink in a browser bundle points at the
+                // build machine's filesystem; recreating it verbatim can
+                // aim the install at arbitrary local paths. Skip it.
+                jx_core::log::warn(
+                    "jx-browser",
+                    &format!("skipping absolute symlink {}", src.display()),
+                );
+                continue;
+            }
             #[cfg(unix)]
             {
                 std::os::unix::fs::symlink(&target, &dst)?;
@@ -323,6 +489,11 @@ fn install_shutdown_handlers() {
 fn install_shutdown_handlers() {}
 
 fn serve(args: &[String]) -> JxResult<ExitCode> {
+    validate_flags(
+        args,
+        &["--addr", "--token", "--executable"],
+        &["--no-sandbox", "--json"],
+    )?;
     let mut cfg = load_config()?;
     if flag(args, "--no-sandbox") {
         cfg.no_sandbox = true;
@@ -335,14 +506,37 @@ fn serve(args: &[String]) -> JxResult<ExitCode> {
         jx_core::JxError::invalid_argument(format!("invalid --addr {addr_text}; expected ip:port"))
     })?;
     let token = option(args, "--token").or_else(|| std::env::var("JX_API_TOKEN").ok());
+    if option(args, "--token").is_some() {
+        jx_core::log::warn(
+            "jx-browser",
+            "--token is visible in the process list; prefer JX_API_TOKEN",
+        );
+    }
+    let token = match token {
+        Some(t) if t.trim().is_empty() => {
+            return Err(jx_core::JxError::invalid_argument(
+                "API credential must not be empty",
+            ))
+        }
+        Some(t) => {
+            if t.len() < 16 {
+                jx_core::log::warn(
+                    "jx-browser",
+                    "API credential is shorter than 16 characters; use a long random value",
+                );
+            }
+            Some(t)
+        }
+        None => None,
+    };
     if token.is_none() && !addr.ip().is_loopback() {
         return Err(jx_core::JxError::invalid_argument(
             "refusing to serve on a non-loopback address without a token; \
              pass --token or set JX_API_TOKEN",
         ));
     }
-    let browser = make_browser(&cfg)?;
     install_shutdown_handlers();
+    let browser = make_browser(&cfg)?;
     jx_api::serve(
         browser,
         jx_api::ServerConfig {
@@ -355,6 +549,8 @@ fn serve(args: &[String]) -> JxResult<ExitCode> {
 }
 
 fn launch(args: &[String]) -> JxResult<ExitCode> {
+    validate_flags(args, &["--mode", "--executable"], &["--no-sandbox"])?;
+    install_shutdown_handlers();
     let mut cfg = load_config()?;
     if flag(args, "--no-sandbox") {
         cfg.no_sandbox = true;
@@ -369,7 +565,7 @@ fn launch(args: &[String]) -> JxResult<ExitCode> {
     let mut browser = make_browser(&cfg)?;
     browser.handle.default_mode = mode;
     let handle = browser.new_session("cli")?;
-    let session = handle.lock().unwrap();
+    let session = handle.lock().unwrap_or_else(|e| e.into_inner());
     let id = session.id.to_string();
     let addr = session.process.addr();
     let version = session.process.browser_version().to_string();
@@ -380,7 +576,6 @@ fn launch(args: &[String]) -> JxResult<ExitCode> {
     );
     println!("press Ctrl-C to stop");
     // Wait until a shutdown signal arrives; Drop then stops Chromium.
-    install_shutdown_handlers();
     while !jx_api::shutdown_requested() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
@@ -400,7 +595,7 @@ fn one_shot(args: &[String]) -> JxResult<(jx_session::Browser, String, jx_core::
     let browser = make_browser(&cfg)?;
     let id = {
         let handle = browser.new_session("cli")?;
-        let mut session = handle.lock().unwrap();
+        let mut session = handle.lock().unwrap_or_else(|e| e.into_inner());
         let id = session.id.clone();
         session.active()?.goto(&url)?;
         id
@@ -409,11 +604,16 @@ fn one_shot(args: &[String]) -> JxResult<(jx_session::Browser, String, jx_core::
 }
 
 fn screenshot(args: &[String]) -> JxResult<ExitCode> {
+    validate_flags(
+        args,
+        &["--out", "--executable"],
+        &["--full-page", "--no-sandbox", "--json"],
+    )?;
     let out = option(args, "--out");
     let full_page = flag(args, "--full-page");
     let (browser, url, id) = one_shot(args)?;
     let handle = browser.get(&id, "cli", jx_permission::guard::Operation::Screenshot)?;
-    let mut session = handle.lock().unwrap();
+    let mut session = handle.lock().unwrap_or_else(|e| e.into_inner());
     let page = session.active()?;
     let opts = jx_core::ScreenshotOptions {
         full_page,
@@ -455,9 +655,20 @@ fn sanitize(s: &str) -> String {
 }
 
 fn extract(args: &[String]) -> JxResult<ExitCode> {
+    validate_flags(
+        args,
+        &["--executable"],
+        &[
+            "--text",
+            "--links",
+            "--interactive",
+            "--no-sandbox",
+            "--json",
+        ],
+    )?;
     let (browser, _url, id) = one_shot(args)?;
     let handle = browser.get(&id, "cli", jx_permission::guard::Operation::GetDom)?;
-    let mut session = handle.lock().unwrap();
+    let mut session = handle.lock().unwrap_or_else(|e| e.into_inner());
     let page = session.active()?;
     if flag(args, "--links") {
         println!("{}", serde_json::to_string_pretty(&page.get_links()?)?);

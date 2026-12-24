@@ -140,6 +140,9 @@ fn ensure_chromium() -> Option<std::path::PathBuf> {
     match discover_chromium(None) {
         Ok(b) => Some(b.path),
         Err(_) => {
+            if std::env::var("JX_REQUIRE_BROWSER").is_ok_and(|v| v == "1") {
+                panic!("SKIP: no Chromium on this host (JX_REQUIRE_BROWSER=1)");
+            }
             eprintln!("SKIP: no Chromium on this host");
             None
         }
@@ -422,13 +425,16 @@ fn concurrency_cap_and_optimizer() {
         "idle session suspended: {acted:?}"
     );
 
-    // A suspended session can be resumed and used.
+    // Suspension is transparent: authorized access resumes the session
+    // automatically, and it is immediately usable.
     let id = acted[0].0.clone();
+    {
+        let handle = b.handle_of(&id).unwrap();
+        assert!(handle.lock().unwrap().suspended);
+    }
     let handle = b.get(&id, "agent-a", Operation::Navigate).unwrap();
     let mut s = handle.lock().unwrap();
-    assert!(s.suspended);
-    s.resume().unwrap();
-    assert!(!s.suspended);
+    assert!(!s.suspended, "get() resumes a suspended session");
     s.active().unwrap().goto(&format!("{base}/other")).unwrap();
     drop(s);
     b.shutdown();
@@ -617,5 +623,157 @@ fn parallel_session_creation_and_navigation() {
         join.join().expect("worker thread");
     }
     assert_eq!(b.session_count(), 4);
+    b.shutdown();
+}
+
+fn browser_custom(
+    name: &str,
+    policy: NavigationPolicy,
+    optimization: OptimizationConfig,
+) -> Option<Browser> {
+    let path = ensure_chromium()?;
+    let binary = discover_chromium(Some(&path)).ok()?;
+    let paths = PlatformPaths::new(
+        std::env::temp_dir().join(format!("jx-sess-{name}-{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&paths.data);
+    let handle = BrowserHandle {
+        binary,
+        paths,
+        no_sandbox: true,
+        optimization,
+        policy,
+        navigation_timeout: Duration::from_secs(20),
+        action_timeout: Duration::from_secs(10),
+        default_mode: jx_core::BrowserMode::Lightweight,
+        headless_shell: None,
+        extra_args: Vec::new(),
+    };
+    Some(Browser::new(handle).expect("browser"))
+}
+
+#[test]
+fn page_initiated_requests_to_private_addresses_are_blocked() {
+    // Only the test origin is allowlisted for private access; the page's
+    // own fetch/img to other loopback/metadata addresses must be stopped
+    // by Fetch-domain interception, not just the initial goto check.
+    let base = serve(&[(
+        "/ssrf",
+        r#"<!doctype html><title>ssrf</title><body>
+        <img src="http://169.254.169.254/latest/meta-data/">
+        <script>
+          fetch('http://127.0.0.1:9/secret')
+            .then(() => { document.title = 'reached-private'; })
+            .catch(() => { document.title = 'blocked'; });
+        </script></body>"#,
+    )]);
+    let policy = NavigationPolicy::new(NetworkPolicy {
+        allow_private_urls: vec![base.clone()],
+        ..Default::default()
+    });
+    let Some(b) = browser_custom(
+        "ssrf",
+        policy,
+        OptimizationConfig {
+            max_concurrent_sessions: 2,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let handle = b.new_session("agent-a").unwrap();
+    let mut s = handle.lock().unwrap();
+    let page = s.active().unwrap();
+    page.goto(&format!("{base}/ssrf")).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let title = page.title().unwrap_or_default();
+        if title == "blocked" {
+            break;
+        }
+        assert_ne!(title, "reached-private", "page reached a private address");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fetch to private address was neither blocked nor completed (title={title})"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(s);
+    b.shutdown();
+}
+
+#[test]
+fn reaper_evicts_dead_sessions_and_enforces_ttl() {
+    let policy = NavigationPolicy::new(NetworkPolicy {
+        block_private_addresses: false,
+        ..Default::default()
+    });
+    let Some(b) = browser_custom(
+        "reaper",
+        policy,
+        OptimizationConfig {
+            max_concurrent_sessions: 4,
+            session_ttl_seconds: 1,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    // Dead session: kill Chromium out from under the manager.
+    let handle = b.new_session("agent-a").unwrap();
+    let pid = handle.lock().unwrap().process.pid();
+    jx_platform::process_control::kill_tree(pid, true).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let acted = b.reap_once();
+    assert_eq!(b.session_count(), 0, "dead session evicted: {acted:?}");
+    drop(handle);
+
+    // TTL: a live but expired session is closed by the reaper.
+    let handle = b.new_session("agent-a").unwrap();
+    assert_eq!(b.session_count(), 1);
+    std::thread::sleep(Duration::from_millis(1200));
+    b.reap_once();
+    assert_eq!(b.session_count(), 0, "TTL-expired session evicted");
+    drop(handle);
+    b.shutdown();
+}
+
+#[test]
+fn image_loading_disabled_reaches_chromium() {
+    let base = serve(&[(
+        "/img",
+        r#"<!doctype html><title>img</title><body>
+        <img id="i" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=">
+        </body>"#,
+    )]);
+    let policy = NavigationPolicy::new(NetworkPolicy {
+        block_private_addresses: false,
+        ..Default::default()
+    });
+    let Some(b) = browser_custom(
+        "noimg",
+        policy,
+        OptimizationConfig {
+            max_concurrent_sessions: 2,
+            image_loading: "disabled".into(),
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let handle = b.new_session("agent-a").unwrap();
+    let mut s = handle.lock().unwrap();
+    let page = s.active().unwrap();
+    page.goto(&format!("{base}/img")).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let width = page
+        .evaluate("document.getElementById('i').naturalWidth")
+        .unwrap();
+    assert_eq!(
+        width.as_i64(),
+        Some(0),
+        "image must not load when image_loading is disabled"
+    );
+    drop(s);
     b.shutdown();
 }

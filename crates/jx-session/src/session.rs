@@ -35,6 +35,10 @@ pub struct SessionOptions {
     /// Extra Chromium command-line arguments from configuration.
     pub extra_args: Vec<String>,
     pub policy: NavigationPolicy,
+    /// Per-session download directory. Downloads are denied at the
+    /// browser level until explicitly enabled for one download call;
+    /// when enabled they land here, never in a shared directory.
+    pub download_dir: Option<PathBuf>,
 }
 
 impl SessionOptions {
@@ -52,6 +56,7 @@ impl SessionOptions {
             headless_shell: None,
             extra_args: Vec::new(),
             policy: NavigationPolicy::new(jx_core::NetworkPolicy::default()),
+            download_dir: None,
         }
     }
 }
@@ -70,7 +75,13 @@ pub struct Session {
     pub created_at: Instant,
     pub last_activity: Instant,
     pub suspended: bool,
+    /// Where downloads land when enabled for a call.
+    pub download_dir: Option<PathBuf>,
 }
+
+/// Maximum tabs per session. Each tab is a renderer; uncapped tab
+/// creation is a memory-exhaustion vector for a prompt-injected agent.
+pub const MAX_TABS: usize = 32;
 
 impl Session {
     /// Spawn a browser for this session and open an initial page.
@@ -81,6 +92,18 @@ impl Session {
     /// an existing session's runtime: this only runs at session creation.
     pub fn open(opts: SessionOptions) -> JxResult<Self> {
         std::fs::create_dir_all(&opts.profile_dir)?;
+        jx_platform::restrict_permissions(&opts.profile_dir);
+        // Owner marker for orphan sweeping: if this process dies without
+        // cleanup (kill -9, host crash), a later manager can tell the
+        // profile is abandoned instead of leaking it forever.
+        let _ = std::fs::write(
+            opts.profile_dir.join(".jx-owner-pid"),
+            std::process::id().to_string(),
+        );
+        if let Some(dir) = &opts.download_dir {
+            std::fs::create_dir_all(dir)?;
+            jx_platform::restrict_permissions(dir);
+        }
         let executable = match opts.mode {
             BrowserMode::Lightweight => opts
                 .headless_shell
@@ -111,8 +134,13 @@ impl Session {
             created_at: Instant::now(),
             last_activity: Instant::now(),
             suspended: false,
+            download_dir: opts.download_dir.clone(),
         };
         session.new_page_with(&opts)?;
+        // Downloads denied by default at the browser level: a page (or a
+        // prompt-injected click) must not write files unless a caller with
+        // DOWNLOAD permission explicitly enables one download.
+        let _ = session.set_download_behavior(false);
         Ok(session)
     }
 
@@ -151,11 +179,9 @@ impl Session {
         Ok(self.pages.last().expect("just pushed"))
     }
 
-    /// Open an additional tab.
-    pub fn new_page(&mut self, opts: &SessionOptions) -> JxResult<()> {
-        // Create the target first so CDP lists it.
+    /// Connect to the browser-level CDP endpoint (Target/Browser domains).
+    fn browser_conn(&self) -> JxResult<CdpConnection> {
         let addr = self.process.addr();
-        let targets_before = jx_cdp::http::list(addr, Duration::from_secs(5))?;
         let browser_ws = jx_cdp::http::version(addr, Duration::from_secs(5))?
             .web_socket_debugger_url
             .ok_or_else(|| {
@@ -166,13 +192,41 @@ impl Session {
             .and_then(|rest| rest.find('/').map(|i| &rest[i..]))
             .ok_or_else(|| JxError::new(ErrorKind::Protocol, "unsupported browser ws url"))?
             .to_string();
-        let mut browser_conn = CdpConnection::connect(addr, &path, Duration::from_secs(5))?;
+        CdpConnection::connect(addr, &path, Duration::from_secs(5))
+    }
+
+    /// Allow or deny downloads browser-wide for this session. When allowed,
+    /// files land in the per-session download directory.
+    pub fn set_download_behavior(&mut self, allow: bool) -> JxResult<()> {
+        let mut conn = self.browser_conn()?;
+        let mut params = serde_json::json!({
+            "behavior": if allow { "allow" } else { "deny" },
+            "eventsEnabled": true,
+        });
+        if allow {
+            if let Some(dir) = &self.download_dir {
+                params["downloadPath"] = serde_json::json!(dir.display().to_string());
+            }
+        }
+        conn.call("Browser.setDownloadBehavior", params)?;
+        Ok(())
+    }
+
+    /// Open an additional tab.
+    pub fn new_page(&mut self, opts: &SessionOptions) -> JxResult<()> {
+        if self.pages.len() >= MAX_TABS {
+            return Err(JxError::new(
+                ErrorKind::ResourceExhausted,
+                format!("tab limit reached ({MAX_TABS} per session)"),
+            ));
+        }
+        // Create the target first so CDP lists it.
+        let mut browser_conn = self.browser_conn()?;
         browser_conn.call(
             "Target.createTarget",
             serde_json::json!({ "url": "about:blank" }),
         )?;
         drop(browser_conn);
-        let _ = targets_before;
         self.new_page_with(opts)?;
         Ok(())
     }
@@ -224,26 +278,29 @@ impl Session {
         self.last_activity = Instant::now();
     }
 
-    /// Suspend: keep the process but stop it (SIGSTOP) after checking it is idle.
-    /// The authentication state and browsing context survive.
+    /// Suspend: stop the whole browser process group (SIGSTOP). The
+    /// authentication state and browsing context survive; the next
+    /// authorized access resumes it automatically (see `Browser::get`).
+    /// On platforms without process suspension this is a no-op that does
+    /// not claim the session is suspended.
     pub fn suspend(&mut self) -> JxResult<()> {
         if self.suspended {
             return Ok(());
         }
-        #[cfg(unix)]
-        {
-            // SAFETY: sending SIGSTOP to a pid we own has no memory-safety implications.
-            let rc = unsafe { libc::kill(self.process.pid() as i32, libc::SIGSTOP) };
-            if rc != 0 {
-                return Err(JxError::io(format!(
-                    "failed to suspend browser {}: {}",
-                    self.process.pid(),
-                    std::io::Error::last_os_error()
-                )));
+        match jx_platform::process_control::signal_group(self.process.pid(), true) {
+            Ok(()) => {
+                self.suspended = true;
+                Ok(())
             }
+            Err(e) if cfg!(not(unix)) => {
+                let _ = e;
+                Ok(())
+            }
+            Err(e) => Err(JxError::io(format!(
+                "failed to suspend browser {}: {e}",
+                self.process.pid()
+            ))),
         }
-        self.suspended = true;
-        Ok(())
     }
 
     /// Resume a suspended session.
@@ -251,17 +308,8 @@ impl Session {
         if !self.suspended {
             return Ok(());
         }
-        #[cfg(unix)]
-        {
-            // SAFETY: SIGCONT to a process we own.
-            let rc = unsafe { libc::kill(self.process.pid() as i32, libc::SIGCONT) };
-            if rc != 0 {
-                return Err(JxError::io(format!(
-                    "failed to resume browser: {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
-        }
+        jx_platform::process_control::signal_group(self.process.pid(), false)
+            .map_err(|e| JxError::io(format!("failed to resume browser: {e}")))?;
         self.suspended = false;
         self.touch();
         Ok(())
@@ -299,7 +347,9 @@ impl Session {
                 let (title, url) = p.title_and_url().unwrap_or_default();
                 TabInfo {
                     id: p.id.to_string(),
-                    url,
+                    // Session listings are visible to every token holder;
+                    // never leak credential-bearing URLs through them.
+                    url: jx_network::redact::redact_url(&url),
                     title,
                     is_active: i == self.active_page,
                 }
@@ -324,6 +374,9 @@ impl Session {
 
     /// Shut the browser down and release resources.
     pub fn close(&mut self, grace: Duration) -> JxResult<()> {
+        // A stopped (suspended) process cannot act on SIGTERM; resume the
+        // group first so shutdown is graceful instead of grace+SIGKILL.
+        let _ = self.resume();
         for p in &mut self.pages {
             p.conn.close();
         }

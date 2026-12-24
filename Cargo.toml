@@ -17,10 +17,12 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
+repository = "https://github.com/jacxishipping/jx-browser"
+homepage = "https://github.com/jacxishipping/jx-browser"
 publish = false
 
 [workspace.dependencies]
@@ -42,3 +44,6 @@ jx-session = { path = "crates/jx-session" }
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+strip = "symbols"
+# panic = "unwind" (default) is deliberate: the MCP/REST layers catch
+# panics per request and keep serving; abort would take the server down.

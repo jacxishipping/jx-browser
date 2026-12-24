@@ -119,18 +119,23 @@
 
   async function loadSessions() {
     const t = tokenEl.value.trim();
-    if (!t) { sessionEl.innerHTML = '<option value="">Enter a token first</option>'; return; }
-    sessionEl.innerHTML = '<option value="">Loading…</option>';
+    const setPlaceholder = (text) => {
+      sessionEl.replaceChildren(new Option(text, ""));
+    };
+    if (!t) { setPlaceholder("Enter a token first"); return; }
+    setPlaceholder("Loading…");
     try {
       const res = await fetch("/v1/sessions", { headers: authHeaders() });
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error?.message || res.statusText);
       const list = Array.isArray(data) ? data : [];
-      sessionEl.innerHTML = list.length
-        ? list.map((s) => `<option value="${s.id}">${s.id} · ${s.owner} · ${s.tabs?.length ?? 0} tab(s)</option>`).join("")
-        : '<option value="">No sessions running</option>';
+      if (!list.length) { setPlaceholder("No sessions running"); return; }
+      // DOM construction with textContent: owner/id are server data and
+      // must never be parsed as markup (the token lives on this page).
+      sessionEl.replaceChildren(...list.map((s) =>
+        new Option(`${s.id} · ${s.owner} · ${s.tabs?.length ?? 0} tab(s)`, s.id)));
     } catch (e) {
-      sessionEl.innerHTML = '<option value="">Could not load sessions</option>';
+      setPlaceholder("Could not load sessions");
       setStatus("list failed: " + e.message, "err");
     }
   }

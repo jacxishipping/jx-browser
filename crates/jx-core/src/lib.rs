@@ -2,7 +2,9 @@
 
 pub mod config;
 pub mod error;
+pub mod hash;
 pub mod ids;
+pub mod log;
 pub mod types;
 
 pub use config::{BrowserConfig, NetworkPolicy, OptimizationConfig};

@@ -42,6 +42,7 @@ for screenshots. Tool failures set `isError: true` and the text starts with
 | Tool | Permission | Arguments |
 |---|---|---|
 | `browser_get_dom` | READ | `session_id`, `selector?` |
+| `browser_get_compact_page` | READ | `session_id` (compact agent representation with actionable refs) |
 | `browser_get_accessibility_tree` | READ | `session_id` |
 | `browser_get_interactive_elements` | READ | `session_id`, `element_type?`, `text?`, `visible_only?`, `limit?` |
 | `browser_extract_text` | READ | `session_id`, `selector?` |

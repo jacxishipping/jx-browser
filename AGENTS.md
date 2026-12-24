@@ -1,244 +1,87 @@
-# jx-browser
+# AGENTS.md — JX Browser
 
-> Multi-agent orchestration framework for agentic coding
+Rust Chromium runtime for AI agents: CDP client, isolated
+process-per-session manager, MCP server (stdio), REST/WebSocket API,
+TypeScript + Python SDKs. No async runtime, minimal dependencies
+(serde/serde_json/libc only) — keep it that way unless there's a
+measured reason.
 
-## Project Overview
+## Layout
 
-A Claude Flow powered project
+- `apps/cli` — `jx-browser` binary: CLI commands + MCP server (`mcp.rs`)
+- `crates/jx-core` — types, errors, config, logging, ids
+- `crates/jx-platform` — OS specifics: paths, process control, Chromium discovery
+- `crates/jx-process` — Chromium spawn/lifecycle/metrics
+- `crates/jx-cdp` — CDP over own WebSocket/HTTP implementation
+- `crates/jx-dom` — DOM/accessibility/interactive snapshots, locators
+- `crates/jx-network` — SSRF policy, network recorder, redaction
+- `crates/jx-resource` — adaptive resource controller (suspend/evict plan)
+- `crates/jx-permission` — ownership + permission guard
+- `crates/jx-session` — Browser/Session/Page API, reaper, warm pool
+- `crates/jx-api` — REST/WebSocket server + viewer
+- `crates/jx-compress` — compact page representation
+- `packages/` — TypeScript SDK (bundles its wire types; canonical copy in
+  `packages/shared-types/src/index.ts`, keep in sync), Python SDK
+- `tests/integration` — MCP e2e against the shipped binary
 
-**Tech Stack**: TypeScript, Node.js
-**Architecture**: Domain-Driven Design with bounded contexts
-
-## Quick Start
-
-### Installation
-```bash
-npm install
-```
-
-### Build
-```bash
-npm run build
-```
-
-### Test
-```bash
-npm test
-```
-
-### Development
-```bash
-npm run dev
-```
-
-## Agent Coordination
-
-### Swarm Configuration
-
-This project uses hierarchical swarm coordination for complex tasks:
-
-| Setting | Value | Purpose |
-|---------|-------|---------|
-| Topology | `hierarchical` | Queen-led coordination (anti-drift) |
-| Max Agents | 8 | Optimal team size |
-| Strategy | `specialized` | Clear role boundaries |
-| Consensus | `raft` | Leader-based consistency |
-
-### When to Use Swarms
-
-**Invoke swarm for:**
-- Multi-file changes (3+ files)
-- New feature implementation
-- Cross-module refactoring
-- API changes with tests
-- Security-related changes
-- Performance optimization
-
-**Skip swarm for:**
-- Single file edits
-- Simple bug fixes (1-2 lines)
-- Documentation updates
-- Configuration changes
-
-### Available Skills
-
-Use `$skill-name` syntax to invoke:
-
-| Skill | Use Case |
-|-------|----------|
-| `$swarm-orchestration` | Multi-agent task coordination |
-| `$memory-management` | Pattern storage and retrieval |
-| `$sparc-methodology` | Structured development workflow |
-| `$security-audit` | Security scanning and CVE detection |
-
-### Agent Types
-
-| Type | Role | Use Case |
-|------|------|----------|
-| `researcher` | Requirements analysis | Understanding scope |
-| `architect` | System design | Planning structure |
-| `coder` | Implementation | Writing code |
-| `tester` | Test creation | Quality assurance |
-| `reviewer` | Code review | Security and quality |
-
-## Execution Model
-
-- **claude-flow** = LEDGER (coordinates: memory, routing, swarm state)
-- **Codex** = EXECUTOR (writes code, runs tests, creates files)
-
-**Critical rule:** DON'T STOP after calling claude-flow commands. Coordination commands return instantly — continue immediately with the next implementation step.
-
-## Ruflo + Codex Automated Workflow
-
-Ruflo is the coordination ledger and policy decision point; Codex workers execute code, tests, and commands. A Ruflo coordination call records work but never replaces implementation.
-
-Use `guidance_brain({ mode: "recommend", task: "..." })` when the task can
-benefit from Ruflo-specific capabilities. Its live registry is authoritative
-for tool presence; registration alone does not prove configuration,
-reachability, health, or authorization. If it is not registered, use compatible
-`guidance_recommend`, CLI discovery, and repository instructions.
-
-1. **Recall** — search AgentDB memory and relevant ADRs for patterns and constraints.
-2. **Inspect** — read source, runtime, dependency, policy, and health state.
-3. **Route** — choose the smallest capable topology, agents, skills, and tools.
-4. **Plan** — define acceptance criteria, safety envelope, ownership, and validation.
-5. **Execute** — Codex workers implement in isolated scopes; Ruflo records coordination.
-6. **Test** — run focused tests, regression tests, and failure-path checks.
-7. **Validate** — check types, security, policy, compatibility, and artifact integrity.
-8. **Benchmark** — compare a source-bound candidate with a source-bound baseline.
-9. **Optimize** — improve measured bottlenecks without weakening the safety envelope.
-10. **Receipt** — bind claims, evidence, and decisions to exact source/build inputs.
-11. **Handoff** — reconcile concurrent work and disclose unresolved limitations.
-12. **Publish** — only an independently authorized release gate may publish immutable artifacts.
-
-### Concurrency and authority invariants
-
-- Never allow two writers in one worktree.
-- Read-only research agents may share a checkout; writing agents may not.
-- A child may drop capabilities but can never add tools, servers, namespaces, network access, spend, concurrency, or delegation depth.
-- Cancel dependent and not-yet-started sibling work when policy denies an action or a required dependency fails.
-- MetaHarness may benchmark candidates concurrently, but it cannot promote, serve, or expand its own SafetyEnvelope.
-- Only the integration agent changes shared manifests or lockfiles.
-- Do not auto-commit, push, merge, release, or delete worktrees unless the user authorized that operation.
-- Every consequential action must produce a policy decision receipt; production, destructive, spend, and promotion actions may require human approval.
-
-### Repository harness adapter
-
-When tracked repository instructions define a local collaboration harness:
-
-1. Assign the isolated worktree before starting a writing session.
-2. Start or register the session, inspect current claims, and acquire only the
-   exact paths, resources, and development ports needed for the task.
-3. Renew leases during long work, check acknowledged inbox messages at integration
-   boundaries, and release claims when handing off or ending.
-4. Record focused and integration evidence against the exact source state,
-   then let the designated integration owner decide release.
-
-A repository lease coordinates ownership; it does not grant authorization.
-In-memory reference adapters demonstrate semantics but are not distributed,
-restart-durable release authorities.
-The worker still needs the current ADR-324/325 action capability and fencing
-epoch for every protected side effect. Heartbeat and lease expiry establish
-liveness; a PID is diagnostic only. HEAD alone is not an exact source-state
-identity when tracked or untracked changes exist, so a release receipt must
-bind a clean commit or an immutable snapshot including those changes.
-
-
-## MCP Integration
-
-Use MCP tools for coordination, then keep coding:
-
-| Tool | Purpose | Example |
-|------|---------|---------|
-| `swarm_init` | Start coordination | `swarm_init({topology: "hierarchical"})` |
-| `memory_store` | Save patterns | `memory_store({key: "auth", value: "JWT"})` |
-| `memory_search` | Find patterns | `memory_search({query: "auth patterns"})` |
-| `task_create` | Track work | `task_create({type: "feature", description: "implement"})` |
-
-## Code Standards
-
-### File Organization
-- **NEVER** save to root folder
-- `/src` - Source code files
-- `/tests` - Test files
-- `/docs` - Documentation
-- `/config` - Configuration files
-
-### Quality Rules
-- Files under 500 lines
-- No hardcoded secrets
-- Input validation at boundaries
-- Typed interfaces for public APIs
-- TDD London School (mock-first) preferred
-
-### Commit Messages
-```
-<type>(<scope>): <description>
-
-[optional body]
-```
-
-Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`
-
-Do not add a `Co-Authored-By` trailer unless the repository explicitly
-configures and authorizes that attribution.
-
-## Security
-
-### Critical Rules
-- NEVER commit secrets, credentials, or .env files
-- NEVER hardcode API keys
-- Always validate user input
-- Use parameterized queries for SQL
-- Sanitize output to prevent XSS
-
-### Path Security
-- Validate all file paths
-- Prevent directory traversal (../)
-- Use absolute paths internally
-
-## Memory System
-
-### Storing Patterns
-```bash
-npx @claude-flow/cli memory store \
-  --key "pattern-name" \
-  --value "pattern description" \
-  --namespace patterns
-```
-
-### Searching Memory
-```bash
-npx @claude-flow/cli memory search \
-  --query "search terms" \
-  --namespace patterns
-```
-
-## Quick Commands
+## Build & test
 
 ```bash
-npx @claude-flow/cli memory search --query "relevant patterns"
-npx @claude-flow/cli hooks route --task "current task description"
-npx @claude-flow/cli swarm init --topology hierarchical
-npx @claude-flow/cli hooks pre-task --description "task summary"
+cargo build --workspace        # BEFORE cargo test: the MCP e2e drives
+                               # target/debug/jx-browser, and cargo test
+                               # alone may not relink it (stale binary)
+cargo test --workspace         # real-Chromium tests skip without one
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-## Phone (RuFlo / Orca app)
-
-The RuFlo phone app and the Orca phone app can pair with this computer over LAN or Tailscale, end-to-end encrypted. It is opt-in: nothing is installed until you run setup.
+Real-browser tests need Chromium. Point them at one explicitly:
 
 ```bash
-npx @claude-flow/cli phone setup                  # install the phone host (opt-in)
-npx @claude-flow/cli phone daemon start [--full]  # run the host in the background
-npx @claude-flow/cli phone pair [--full]          # pair a phone
-npx @claude-flow/cli phone devices                # list phones; phone revoke <deviceId> removes one
+export JX_BROWSER_EXECUTABLE=/path/to/chrome
+export JX_HEADLESS_SHELL=/path/to/chrome-headless-shell
+export JX_BROWSER_NO_SANDBOX=1   # containers/CI without user namespaces
 ```
 
-- The MCP tools `phone_status`, `phone_setup`, `phone_daemon`, `phone_pair`, `phone_devices` and `phone_revoke` do the same and can pair phones, including with full access when the daemon runs with `--full`.
-- Pairing codes, QR codes and pairing links are credentials: never echo, log or paste them. `phone_pair` shows the QR in a window or a file, never in its output.
-- Full access means the phone can run any command on this computer as you. Revoke phones you no longer use.
+SDK e2e tests spawn `jx-browser` from PATH (put `target/debug` on it)
+and serve loopback pages allowlisted via a temp `JX_BROWSER_CONFIG`;
+no test may require public internet or DNS.
 
-## Links
+## Rules that matter
 
-- Documentation: https://github.com/ruvnet/ruflo
-- Issues: https://github.com/ruvnet/ruflo/issues
+- **Never weaken the security defaults to make a test pass.** SSRF
+  policy, Fetch-domain request interception, download denial, session
+  isolation, and redaction are the product. Fix the test's allowlist
+  instead (see `allow_private_urls` usage in e2e tests).
+- **No mock implementations.** Config fields, CLI flags, and docs must
+  describe behavior that exists. If it isn't wired, don't ship the knob.
+- **Measured claims only.** Benchmark before optimizing; report
+  before/after on the same host/harness. Comparative claims need the
+  same Chromium and page for both sides.
+- **Bounded everything.** Queues, lines, frames, threads, tabs,
+  sessions, payloads: every input from a page, client, or config file
+  gets a cap and a fail-closed path.
+- **stdout is protocol** in MCP mode. Diagnostics go to stderr via
+  `jx_core::log` (`JX_LOG` level). Never log credentials, cookies, or
+  unredacted URLs.
+- **Don't hold a session lock while calling manager methods**
+  (`list`/`optimize`/`close_session`/`shutdown`/`get` on the same
+  session) — they need the same lock. Close/shutdown bound the wait;
+  the rest will deadlock.
+- **Version bumps are shared**: workspace `Cargo.toml`, both SDK
+  package files, shared-types, SDK `clientInfo` strings, CHANGELOG.
+- **Don't auto-commit or push** without the owner's go-ahead. Pushes
+  from the Muse GitHub App are file snapshots (no history/tags/
+  deletions, and `.github/workflows/` cannot be written) — verify the
+  pushed tree back from GitHub; the SHA will differ from local.
+
+## Known limitations (documented, don't paper over)
+
+- Linux x64 is the tested platform. Windows/macOS code exists behind
+  `jx-platform`; Windows has a known session-info CDP hang (see
+  `docs/troubleshooting/`).
+- Chromium's DevTools endpoint is unauthenticated loopback; same-user
+  local processes are inside the trust boundary (see `SECURITY.md`).
+- Fetch interception checks each request, but Chromium resolves DNS
+  independently — a narrow rebinding TOCTOU remains. WebSocket
+  handshakes from pages are not Fetch-intercepted.

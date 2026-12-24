@@ -7,9 +7,12 @@ All browser behavior is implemented by the Rust engine.
 ## Install and build
 
 ```bash
-cd packages/shared-types && npm install && npm run build
-cd ../typescript-sdk && npm install && npm run build
+cd packages/typescript-sdk && npm ci && npm run build
 ```
+
+The SDK bundles its wire types (zero runtime dependencies). The
+canonical type definitions live in `packages/shared-types/`; keep the
+bundled copy in `src/types.ts` in sync with them.
 
 ## Usage
 

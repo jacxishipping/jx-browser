@@ -82,47 +82,105 @@ impl ClientFrame {
 
 /// Read one client frame (handling the mandatory client mask).
 /// Returns `None` on a clean close.
-pub fn read_client_frame(reader: &mut impl Read) -> JxResult<Option<ClientFrame>> {
-    let mut head = [0u8; 2];
-    if !read_exact_optional(reader, &mut head)? {
+///
+/// `buf` carries partial-frame bytes across calls: the event/screencast
+/// loops poll with short read timeouts, and a frame split across a
+/// timeout must resume parsing where it left off instead of
+/// desynchronizing the stream. On `Timeout` error the partial bytes stay
+/// in `buf` for the next call.
+pub fn read_client_frame(
+    reader: &mut impl Read,
+    buf: &mut Vec<u8>,
+) -> JxResult<Option<ClientFrame>> {
+    loop {
+        if let Some(frame) = try_parse_frame(buf)? {
+            return Ok(Some(frame));
+        }
+        let mut chunk = [0u8; 8192];
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err(JxError::protocol("truncated WebSocket frame"));
+            }
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > MAX_FRAME + 14 {
+                    return Err(JxError::protocol("WebSocket frame too large"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Err(JxError::new(
+                    jx_core::ErrorKind::Timeout,
+                    "websocket read timed out",
+                ))
+            }
+            Err(e) => return Err(JxError::protocol(format!("read frame: {e}"))),
+        }
+    }
+}
+
+/// Parse one complete frame from the front of `buf`, consuming it.
+/// `Ok(None)` means more bytes are needed.
+fn try_parse_frame(buf: &mut Vec<u8>) -> JxResult<Option<ClientFrame>> {
+    if buf.len() < 2 {
         return Ok(None);
     }
-    let opcode = head[0] & 0x0F;
-    if head[0] & 0x70 != 0 {
+    let fin = buf[0] & 0x80 != 0;
+    let opcode = buf[0] & 0x0F;
+    if buf[0] & 0x70 != 0 {
         return Err(JxError::protocol("WebSocket RSV bits set"));
     }
-    let masked = head[1] & 0x80 != 0;
-    let mut len = (head[1] & 0x7F) as usize;
+    if !matches!(opcode, 0x0 | 0x1 | 0x2 | 0x8 | 0x9 | 0xA) {
+        return Err(JxError::protocol(format!(
+            "unknown WebSocket opcode {opcode:#x}"
+        )));
+    }
+    let masked = buf[1] & 0x80 != 0;
+    if !masked {
+        return Err(JxError::protocol("client frame must be masked"));
+    }
+    let mut len = (buf[1] & 0x7F) as usize;
+    let mut offset = 2usize;
     if len == 126 {
-        let mut b = [0u8; 2];
-        reader
-            .read_exact(&mut b)
-            .map_err(|e| JxError::protocol(format!("read frame length: {e}")))?;
-        len = u16::from_be_bytes(b) as usize;
+        if buf.len() < offset + 2 {
+            return Ok(None);
+        }
+        len = u16::from_be_bytes([buf[offset], buf[offset + 1]]) as usize;
+        offset += 2;
     } else if len == 127 {
-        let mut b = [0u8; 8];
-        reader
-            .read_exact(&mut b)
-            .map_err(|e| JxError::protocol(format!("read frame length: {e}")))?;
-        len = u64::from_be_bytes(b) as usize;
+        if buf.len() < offset + 8 {
+            return Ok(None);
+        }
+        let raw = u64::from_be_bytes(buf[offset..offset + 8].try_into().unwrap());
+        if raw > MAX_FRAME as u64 {
+            return Err(JxError::protocol(format!("frame too large: {raw} bytes")));
+        }
+        len = raw as usize;
+        offset += 8;
     }
     if len > MAX_FRAME {
         return Err(JxError::protocol(format!("frame too large: {len} bytes")));
     }
-    if !masked {
-        return Err(JxError::protocol("client frame must be masked"));
+    // Control frames must be unfragmented and at most 125 bytes (RFC 6455).
+    if opcode >= 0x8 && (!fin || len > 125) {
+        return Err(JxError::protocol("invalid WebSocket control frame"));
     }
-    let mut mask = [0u8; 4];
-    reader
-        .read_exact(&mut mask)
-        .map_err(|e| JxError::protocol(format!("read mask: {e}")))?;
-    let mut payload = vec![0u8; len];
-    reader
-        .read_exact(&mut payload)
-        .map_err(|e| JxError::protocol(format!("read payload: {e}")))?;
+    if buf.len() < offset + 4 + len {
+        return Ok(None);
+    }
+    let mask: [u8; 4] = buf[offset..offset + 4].try_into().unwrap();
+    offset += 4;
+    let mut payload = buf[offset..offset + len].to_vec();
     for (i, b) in payload.iter_mut().enumerate() {
         *b ^= mask[i % 4];
     }
+    buf.drain(..offset + len);
     Ok(Some(ClientFrame { opcode, payload }))
 }
 
@@ -172,115 +230,7 @@ pub fn encode_server_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn read_exact_optional(stream: &mut impl Read, buf: &mut [u8]) -> JxResult<bool> {
-    let mut read = 0;
-    while read < buf.len() {
-        match stream.read(&mut buf[read..]) {
-            Ok(0) => {
-                if read == 0 {
-                    return Ok(false);
-                }
-                return Err(JxError::protocol("truncated WebSocket frame"));
-            }
-            Ok(n) => read += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                return Err(JxError::new(
-                    jx_core::ErrorKind::Timeout,
-                    "websocket read timed out",
-                ))
-            }
-            Err(e) => return Err(JxError::protocol(format!("read frame: {e}"))),
-        }
-    }
-    Ok(true)
-}
-
-/// SHA-1 (FIPS 180-4). Only used for the handshake key.
-pub fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.chunks(64) {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
-        for (i, wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                _ => (b ^ c ^ d, 0xCA62_C1D6),
-            };
-            let tmp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(*wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = tmp;
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-    }
-
-    let mut out = [0u8; 20];
-    for (i, v) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
-    }
-    out
-}
-
-/// Standard base64 with padding.
-pub fn base64(data: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[(n >> 18) as usize & 63] as char);
-        out.push(TABLE[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
+pub use jx_core::hash::{base64, sha1};
 
 #[cfg(test)]
 mod tests {

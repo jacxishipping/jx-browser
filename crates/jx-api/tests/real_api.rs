@@ -18,6 +18,9 @@ fn browser(name: &str) -> Option<Browser> {
     let path = match discover_chromium(None) {
         Ok(b) => b.path,
         Err(_) => {
+            if std::env::var("JX_REQUIRE_BROWSER").is_ok_and(|v| v == "1") {
+                panic!("SKIP: no Chromium on this host (JX_REQUIRE_BROWSER=1)");
+            }
             eprintln!("SKIP: no Chromium on this host");
             return None;
         }

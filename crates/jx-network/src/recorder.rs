@@ -67,10 +67,19 @@ impl NetworkRecorder {
                     .unwrap_or("GET")
                     .to_string();
                 let headers = header_map(req.get("headers"));
-                self.inflight.insert(
-                    request_id.clone(),
-                    (url.clone(), method.clone(), Instant::now()),
-                );
+                // Bound in-flight tracking: a page flooding requests that
+                // never finish must not grow this map without limit.
+                if self.inflight.len() >= 4096 {
+                    self.inflight.retain(|_, (_, _, started)| {
+                        started.elapsed() < std::time::Duration::from_secs(120)
+                    });
+                }
+                if self.inflight.len() < 8192 {
+                    self.inflight.insert(
+                        request_id.clone(),
+                        (url.clone(), method.clone(), Instant::now()),
+                    );
+                }
                 let event = NetworkEvent {
                     event: "request".into(),
                     request_id,
@@ -114,6 +123,11 @@ impl NetworkRecorder {
                 };
                 self.push(event.clone());
                 Some(event)
+            }
+            "Network.loadingFinished" => {
+                let request_id = ev.params.get("requestId")?.as_str()?;
+                self.inflight.remove(request_id);
+                None
             }
             "Network.loadingFailed" => {
                 let p = &ev.params;

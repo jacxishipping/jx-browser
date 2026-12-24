@@ -161,11 +161,10 @@ impl WebSocket {
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         stream.set_nodelay(true)?;
-        let key = format!(
-            "{:016x}{:016x}",
-            std::process::id() as u64,
-            0x4a58_4252_4f57_5345u64
-        );
+        // Random handshake key (RFC 6455: base64 of 16 random bytes). A
+        // predictable key would let a local impostor racing the DevTools
+        // port pass the accept check below without being Chromium.
+        let key = jx_core::hash::base64(&random_bytes_16());
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
         );
@@ -190,9 +189,21 @@ impl WebSocket {
                 "WebSocket handshake rejected: {status_line}"
             )));
         }
-        if !head.to_ascii_lowercase().contains("sec-websocket-accept:") {
+        // Verify Sec-WebSocket-Accept == base64(sha1(key + GUID)), so the
+        // peer at least proves it received our random key.
+        let expected = {
+            let mut input = key.as_bytes().to_vec();
+            input.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            jx_core::hash::base64(&jx_core::hash::sha1(&input))
+        };
+        let accepted = head.lines().any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.trim().eq_ignore_ascii_case("sec-websocket-accept") && value.trim() == expected
+            })
+        });
+        if !accepted {
             return Err(JxError::protocol(
-                "WebSocket handshake missing Sec-WebSocket-Accept",
+                "WebSocket handshake: Sec-WebSocket-Accept mismatch",
             ));
         }
         Ok(Self {
@@ -314,6 +325,32 @@ impl WebSocket {
         self.closed = true;
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
+}
+
+/// 16 bytes from the OS RNG, falling back to a time/pid mix if the RNG is
+/// unavailable (handshake nonce only; never key material).
+fn random_bytes_16() -> [u8; 16] {
+    use std::io::Read;
+    let mut buf = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            return buf;
+        }
+    }
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+        ^ (std::process::id() as u64).rotate_left(32);
+    let mut x = seed | 1;
+    for b in &mut buf {
+        // xorshift64*
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *b = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
+    }
+    buf
 }
 
 #[cfg(test)]

@@ -18,21 +18,21 @@ Rust core ──► Chromium (headless shell / full) ──► CDP
 
 ## Status
 
-Early engineering preview (`0.1.0`). Everything below is implemented and
-tested against a real Chromium on Linux:
+Version `0.2.0`. Everything below is implemented and tested against a
+real Chromium on Linux (see `CHANGELOG.md`):
 
 | Area | State |
 |---|---|
-| Chromium discovery, spawn, clean shutdown, crash detection | Implemented, integration-tested |
+| Chromium discovery, spawn, clean shutdown, crash detection + dead-session eviction | Implemented, integration-tested |
 | CDP client (own WebSocket + HTTP implementation, no deps) | Implemented, unit-tested |
 | Session isolation (cookies, storage, auth per session) | Implemented, integration-tested |
 | Navigation, click, fill, type, keys, scroll, select, check | Implemented, integration-tested |
 | DOM / accessibility / interactive-element snapshot, multi-strategy locators | Implemented, integration-tested |
 | Screenshots (viewport, full page, element; PNG/JPEG) | Implemented, integration-tested |
 | Network monitoring with header/URL redaction | Implemented, integration-tested |
-| SSRF / private-network / metadata-endpoint navigation policy | Implemented, unit + integration-tested |
+| SSRF / private-network / metadata policy on every request (Fetch interception) | Implemented, unit + integration-tested |
 | Permissions (READ/INTERACT/DOWNLOAD/NETWORK/ADMIN) and ownership | Implemented, integration-tested |
-| Resource controller (idle suspension, memory pressure, concurrency cap) | Implemented, unit + integration-tested |
+| Resource controller + background reaper (idle suspension, memory pressure, TTL, concurrency cap, warm pool) | Implemented, unit + integration-tested |
 | MCP server with 25 tools | Implemented, e2e-tested through the shipped binary |
 | REST/WebSocket API service (`jx-browser serve`) | Implemented, e2e-tested against real Chromium |
 | TypeScript SDK `@jx-browser/sdk` | Implemented, e2e-tested against real Chromium |
@@ -58,7 +58,12 @@ Measured on this host (Ubuntu 26.04, x86_64, 2 vCPU, 7.7 GiB RAM; Chromium
 
 Lightweight mode uses the Chromium headless shell when installed; Full mode
 always uses the full browser. Numbers are host- and page-specific; reproduce
-them with `jx-browser benchmark` (see `benchmarks/README.md`).
+them with `jx-browser benchmark` (see `benchmarks/README.md`). Since these
+were measured, a performance pass made MCP/REST handling parallel across
+sessions (click 16.7 ms → ~2–3 ms in the same harness, 10-session
+navigation burst ~3 s → ~1 s) and added an opt-in warm pool
+(`optimization.warm_pool_size`) for instant session checkout on
+long-lived servers.
 
 ## Requirements
 
@@ -66,6 +71,11 @@ them with `jx-browser benchmark` (see `benchmarks/README.md`).
 - A Chromium-compatible browser. `jx-browser doctor` finds one, or set
   `JX_BROWSER_EXECUTABLE=/path/to/chrome`.
 - Rust 1.85+ to build from source; Node 20+ for the TS SDK; Python 3.10+ for the Python SDK.
+
+Configuration is read only from an explicit `JX_BROWSER_CONFIG` path
+(see `jx-browser.example.json`); a `jx-browser.json` in the working
+directory is not auto-loaded. `JX_LOG=error|warn|info|debug` controls
+stderr logging. `jx-browser doctor` checks the host end to end.
 
 ## Build and test
 
@@ -123,7 +133,9 @@ crates/jx-dom       DOM/accessibility/interactive snapshot, locators
 crates/jx-network   network recorder, redaction, SSRF policy
 crates/jx-resource  adaptive resource controller
 crates/jx-permission ownership and permission guard
-crates/jx-session   Browser/Session/Page automation API
+crates/jx-session   Browser/Session/Page automation API, reaper, warm pool
+crates/jx-api       REST/WebSocket API service + live viewer
+crates/jx-compress  compact agent page representation
 packages/…          TypeScript and Python SDKs
 tests/integration   end-to-end tests of the shipped binary over MCP
 docs/               architecture, API, security, SDK, deployment
@@ -133,9 +145,11 @@ benchmarks/         methodology and reproducible measurements
 ## Security
 
 Browser automation is security-sensitive infrastructure. Defaults: session
-isolation per agent, private-network navigation blocked, credentials redacted
-from logs, downloads denied unless allowed, page content treated as untrusted.
-See `docs/security/security-model.md`.
+isolation per agent, private-network requests blocked on every request
+(not just navigation), credentials redacted from logs, downloads denied
+unless a DOWNLOAD-permission caller enables one, page content treated as
+untrusted. One server process is one tenant. See
+`docs/security/security-model.md` and `SECURITY.md`.
 
 ## License
 

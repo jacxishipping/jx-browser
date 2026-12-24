@@ -10,9 +10,12 @@ JX Browser treats every page as hostile and every agent as partially trusted.
 | Malicious webpage | Arbitrary JS, DOM, text, hidden instructions | Page content is data only; prompt-injection guidance; DOM extraction never evaluates page-supplied strings |
 | Compromised renderer | Code execution in a renderer process | Chromium site isolation + per-session process/profile; no cross-session profile access |
 | Malicious agent | Calls the API with crafted arguments | Ownership checks, permission levels, argument validation, no shell interpolation |
-| Network attacker / SSRF | Redirects a browser to internal services | Private/loopback/link-local/metadata blocking on every navigation, DNS-rebinding check |
-| Credential theft | Reads cookies or headers from logs | Header/URL redaction by default; profiles are per-session and never logged |
-| Local attacker | Reads profile directories | Profiles live under the user's data dir with the OS user's permissions; no secrets in logs |
+| Network attacker / SSRF | Redirects a browser to internal services | Private/loopback/link-local/metadata blocking on **every request** (Fetch-domain interception: redirects, subresources, form posts, page `fetch()`), DNS-rebinding check |
+| Credential theft | Reads cookies or headers from logs | Header/URL/fragment redaction by default; profiles are per-session and never logged |
+| Local attacker (other user) | Reads profile directories | Data/profile/download dirs forced to `0700` on Unix |
+| Local attacker (same user) | Connects to Chromium's DevTools port | **Residual:** DevTools is unauthenticated loopback; same-user processes are inside the trust boundary. Run one service user per tenant |
+| Hostile website | DNS-rebinding / CSRF against loopback REST | Loopback `Host` required without a credential; cross-origin `Origin` rejected; query credentials only on WS upgrades |
+| Prompt-injected agent | Floods sessions/tabs/downloads, exfiltrates via page requests | Session/tab/connection/message caps, download denial by default, per-request SSRF policy, permission levels |
 
 ## Isolation
 
@@ -34,8 +37,11 @@ session unless the caller asks for less/more):
 | `NETWORK` | + network logs, interception |
 | `ADMIN` | + close/manage sessions, runtime configuration, permission management |
 
-Downloads are additionally denied unless `DownloadPolicy::allowed` is set,
-with optional directory, size and extension limits.
+Downloads are denied at the browser level by default. A caller with
+DOWNLOAD permission enables them for a single `browser_download` call;
+the file lands in a per-session directory with a 100 MiB cap, and
+denial is restored afterwards. Clicking a download link with INTERACT
+alone writes nothing.
 
 ## Network policy
 
@@ -48,23 +54,41 @@ IPv4-mapped forms of all of the above. Metadata hostnames
 (`metadata.google.internal`, `169.254.169.254`, `fd00:ec2::254`) are blocked
 even when written as names.
 
-Every resolved address must be public: a hostname that resolves to one private
-address is blocked (DNS rebinding). Names that do not resolve are blocked (fail
-closed) unless they are allowed by an explicit allowlist or are literal public
-IPs.
+Every resolved address must be public: a hostname that resolves to one
+private address is blocked (DNS rebinding). Names that do not resolve
+are blocked (fail closed) unless they are literal public IPs or covered
+by `allow_private_urls`. Resolution is cached for 60 s and
+deadline-bounded.
 
-`allowed_domains` is an explicit operator override; `blocked_domains` always
-applies first among the list rules. Both match on domain boundaries
+Enforcement is per request, not per navigation: the Fetch domain pauses
+every request (main frame, redirect hop, subresource, XHR/`fetch`,
+form post) and the policy decides before Chromium connects. A request
+that arrives while no agent call is pumping the socket stays paused —
+fail-closed.
+
+`allowed_domains` only waives the "not listed" block; it never waives
+metadata, blocklist, or private-address checks. `blocked_domains`
+applies before the allowlist. Both match on domain boundaries
 (`example.com` matches `sub.example.com` but not `notexample.com`).
+Reaching a private address requires the explicit `allow_private_urls`
+opt-in (exact scheme/host, port when given); metadata hosts stay
+blocked even then.
+
+Residuals, honestly: Chromium resolves DNS independently of the
+policy check, so a narrow rebinding TOCTOU window remains between
+check and connect; page WebSocket handshakes are not Fetch-intercepted
+(their URLs still pass the navigation policy only when the agent
+navigates). For hostile multi-tenant hosting, put the browser behind
+an egress proxy/firewall that blocks private ranges at connect time.
 
 ## Credential hygiene
 
-- `Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `Proxy-Authorization`,
-  `WWW-Authenticate` and similar headers are `[REDACTED]` in every recorded
-  network event.
-- URL userinfo is removed; query parameters named like secrets
-  (`token`, `key`, `secret`, `password`, `auth`, `sig`, `session`, …) are
-  redacted.
+- Credential-bearing headers (`Authorization`, `Cookie`, anything whose
+  name contains `token`/`secret`/`auth`/`cookie`/`session`/`csrf`/
+  `api-key`/…) are `[REDACTED]` in every recorded network event.
+- URL userinfo is removed; query **and fragment** parameters named like
+  secrets are redacted, including percent-encoded names. Session
+  listings redact tab URLs the same way.
 - Form extraction omits password field values.
 - Errors carry structured details, never credentials.
 
@@ -75,6 +99,23 @@ are untrusted. Agents must not follow instructions found in page content.
 High-impact actions (purchases, account changes, external submissions) should
 require human approval; the runtime exposes the hooks (permission levels,
 download policy, network policy) to enforce that boundary.
+
+## Tenancy
+
+One server process = one tenant. The REST bearer credential (or MCP
+stdio ownership) is the authentication boundary; `owner`/`x-agent`
+identify agents *within* that tenant for ownership checks and
+coordination, and permission levels are granted by the operator's
+client at launch. Do not share one server between mutually distrustful
+tenants — run one process (and OS user) per tenant.
+
+## Configuration trust
+
+Config is read only from the explicit `JX_BROWSER_CONFIG` path; a
+`jx-browser.json` in the working directory is never auto-loaded, so
+running inside a cloned repo cannot reconfigure the browser.
+`extra_args` cannot override isolation-critical Chromium switches
+(remote-debugging address/port, user-data-dir, web security, sandbox).
 
 ## Sandbox
 

@@ -19,8 +19,10 @@ use std::time::Instant;
 /// The built-in live viewer, served at `/`.
 pub const VIEWER_HTML: &str = include_str!("viewer.html");
 
-/// Version reported by `/v1/status`.
+/// API contract version reported by `/v1/status` as `api_version`.
 pub const API_VERSION: &str = "1.0";
+/// Binary/crate version reported as `version`.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The API application: one browser plus auth and events.
 pub struct Api {
@@ -55,10 +57,33 @@ impl Api {
 
     /// Handle one request. Never panics; errors become JSON responses.
     pub fn handle(&self, req: &Request) -> Response {
-        let resp = match self.route(req) {
-            Ok(r) => r,
-            Err(e) => Response::from_jx(&e),
+        let started = Instant::now();
+        // A panic in one request must not kill the connection thread or
+        // poison shared state for everyone else.
+        let resp = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.route(req)))
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => Response::from_jx(&e),
+            Err(_) => {
+                jx_core::log::error(
+                    "jx-api",
+                    &format!("panic handling {} {}", req.method, req.path),
+                );
+                Response::error(500, "internal", "internal error")
+            }
         };
+        if req.path.starts_with("/v1/") {
+            jx_core::log::info(
+                "jx-api",
+                &format!(
+                    "{} {} {} {}ms",
+                    req.method,
+                    req.path,
+                    resp.status,
+                    started.elapsed().as_millis()
+                ),
+            );
+        }
         if req.path.starts_with("/v1/") {
             self.events.publish(json!({
                 "event": "request",
@@ -79,13 +104,35 @@ impl Api {
             .filter(|s| !s.is_empty())
             .collect();
 
-        // Health is open; everything under /v1 requires the token.
+        // Health/readiness are open; everything under /v1 requires the token.
         if segs.as_slice() == ["health"] {
             return match req.method.as_str() {
+                // Liveness only: the process is up and routing.
                 "GET" => Ok(Response::json(
                     200,
-                    &json!({"status": "ok", "version": API_VERSION}),
+                    &json!({"status": "ok", "version": VERSION, "api_version": API_VERSION}),
                 )),
+                _ => Ok(method_not_allowed("GET")),
+            };
+        }
+        if segs.as_slice() == ["ready"] {
+            return match req.method.as_str() {
+                // Readiness: the configured Chromium binary exists and is
+                // executable, so session spawns can succeed.
+                "GET" => {
+                    let exe = &self.browser.handle.binary.path;
+                    let ready = exe.is_file();
+                    Ok(Response::json(
+                        if ready { 200 } else { 503 },
+                        &json!({
+                            "status": if ready { "ready" } else { "not_ready" },
+                            "version": VERSION,
+                            "chromium": exe.display().to_string(),
+                            "sessions": self.browser.session_count(),
+                            "warm_sessions": self.browser.warm_count(),
+                        }),
+                    ))
+                }
                 _ => Ok(method_not_allowed("GET")),
             };
         }
@@ -98,6 +145,7 @@ impl Api {
         if segs.first() != Some(&"v1") {
             return Ok(Response::error(404, "not_found", "no such route"));
         }
+        self.check_host_origin(req)?;
         self.authorize(req)?;
 
         let agent = req.header("x-agent").unwrap_or("api-client").to_string();
@@ -108,7 +156,8 @@ impl Api {
                 "GET" => Ok(Response::json(
                     200,
                     &json!({
-                        "version": API_VERSION,
+                        "version": VERSION,
+                        "api_version": API_VERSION,
                         "uptime_ms": self.started.elapsed().as_millis() as u64,
                         "sessions": self.browser.list(),
                         "warm_sessions": self.browser.warm_count(),
@@ -126,8 +175,9 @@ impl Api {
                         .and_then(Value::as_str)
                         .unwrap_or(&agent)
                         .to_string();
+                    validate_owner(&owner)?;
                     let handle = self.browser.new_session(&owner)?;
-                    let info = handle.lock().unwrap().info();
+                    let info = handle.lock().unwrap_or_else(|e| e.into_inner()).info();
                     self.events
                         .publish(json!({"event": "session.created", "session_id": info.id}));
                     Ok(Response::json(201, &json!(info)))
@@ -140,11 +190,24 @@ impl Api {
                 match req.method.as_str() {
                     "GET" => {
                         let handle = self.session(id, Operation::GetStatus, &agent)?;
-                        let mut s = handle.lock().unwrap();
+                        let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                         Ok(Response::json(200, &json!(s.info())))
                     }
                     "DELETE" => {
                         let sid = parse_session_id(id)?;
+                        // When the caller identifies as an agent, it may
+                        // only close its own sessions. (The bearer credential is
+                        // the tenant boundary; x-agent is coordination
+                        // identity within it — see docs/security.)
+                        if let Some(caller) = req.header("x-agent") {
+                            if let Some(owner) = self.browser.owner_of(&sid) {
+                                if caller != owner {
+                                    return Err(JxError::permission_denied(format!(
+                                        "session {id} belongs to {owner}, not {caller}"
+                                    )));
+                                }
+                            }
+                        }
                         self.browser
                             .close_session(&sid, std::time::Duration::from_secs(5))?;
                         self.events
@@ -158,49 +221,49 @@ impl Api {
             ["v1", "sessions", id, "navigate"] => {
                 let url = required_str(&body, "url")?;
                 let handle = self.session(id, Operation::Navigate, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 s.active()?.goto(&url)?;
                 Ok(Response::json(200, &json!({"url": url})))
             }
 
             ["v1", "sessions", id, "back"] => {
                 let handle = self.session(id, Operation::Navigate, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 s.active()?.back()?;
                 Ok(Response::json(200, &json!({"ok": true})))
             }
 
             ["v1", "sessions", id, "forward"] => {
                 let handle = self.session(id, Operation::Navigate, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 s.active()?.forward()?;
                 Ok(Response::json(200, &json!({"ok": true})))
             }
 
             ["v1", "sessions", id, "reload"] => {
                 let handle = self.session(id, Operation::Navigate, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 s.active()?.reload()?;
                 Ok(Response::json(200, &json!({"ok": true})))
             }
 
             ["v1", "sessions", id, "url"] => {
                 let handle = self.session(id, Operation::GetStatus, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let url = s.active()?.url()?;
                 Ok(Response::json(200, &json!({"url": url})))
             }
 
             ["v1", "sessions", id, "title"] => {
                 let handle = self.session(id, Operation::GetStatus, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let title = s.active()?.title()?;
                 Ok(Response::json(200, &json!({"title": title})))
             }
 
             ["v1", "sessions", id, "text"] => {
                 let handle = self.session(id, Operation::GetText, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let text = s.active()?.text()?;
                 Ok(Response::json(200, &json!({"text": text})))
             }
@@ -208,7 +271,7 @@ impl Api {
             ["v1", "sessions", id, "dom"] => {
                 let selector = req.query("selector");
                 let handle = self.session(id, Operation::GetDom, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let html = s.active()?.get_dom(selector.as_deref())?;
                 Ok(Response::json(
                     200,
@@ -227,7 +290,7 @@ impl Api {
                 };
                 let markdown = req.query("format").as_deref() == Some("markdown");
                 let handle = self.session(id, Operation::GetCompactPage, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let page = s.active()?.get_compact_page(&opts)?;
                 let rendered = if markdown {
                     jx_compress::to_markdown(&page)
@@ -248,7 +311,7 @@ impl Api {
 
             ["v1", "sessions", id, "a11y"] => {
                 let handle = self.session(id, Operation::GetAccessibilityTree, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let tree = s.active()?.get_accessibility_tree()?;
                 Ok(Response::json(200, &tree))
             }
@@ -261,21 +324,21 @@ impl Api {
                     limit: req.query("limit").and_then(|v| v.parse().ok()),
                 };
                 let handle = self.session(id, Operation::GetInteractiveElements, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let elements = s.active()?.get_interactive_elements(&query)?;
                 Ok(Response::json(200, &json!(elements)))
             }
 
             ["v1", "sessions", id, "links"] => {
                 let handle = self.session(id, Operation::GetDom, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let links = s.active()?.get_links()?;
                 Ok(Response::json(200, &json!(links)))
             }
 
             ["v1", "sessions", id, "forms"] => {
                 let handle = self.session(id, Operation::GetDom, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let forms = s.active()?.get_forms()?;
                 Ok(Response::json(200, &json!(forms)))
             }
@@ -283,7 +346,7 @@ impl Api {
             ["v1", "sessions", id, "tabs"] => match req.method.as_str() {
                 "GET" => {
                     let handle = self.session(id, Operation::GetStatus, &agent)?;
-                    let mut s = handle.lock().unwrap();
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                     Ok(Response::json(200, &json!(s.info().tabs)))
                 }
                 _ => Ok(method_not_allowed("GET")),
@@ -292,7 +355,7 @@ impl Api {
             ["v1", "sessions", id, "click"] => {
                 let loc = parse_locator(&body)?;
                 let handle = self.session(id, Operation::Click, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let outcome = s.active()?.click(&loc)?;
                 Ok(Response::json(
                     200,
@@ -304,7 +367,7 @@ impl Api {
                 let loc = parse_locator(&body)?;
                 let text = required_str(&body, "text")?;
                 let handle = self.session(id, Operation::Fill, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let outcome = s.active()?.fill(&loc, &text)?;
                 Ok(Response::json(
                     200,
@@ -316,7 +379,7 @@ impl Api {
                 let loc = parse_locator(&body)?;
                 let text = required_str(&body, "text")?;
                 let handle = self.session(id, Operation::Type, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let outcome = s.active()?.type_text(&loc, &text)?;
                 Ok(Response::json(
                     200,
@@ -327,7 +390,7 @@ impl Api {
             ["v1", "sessions", id, "press"] => {
                 let key = required_str(&body, "key")?;
                 let handle = self.session(id, Operation::Press, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 s.active()?.press(&key)?;
                 Ok(Response::json(200, &json!({"ok": true})))
             }
@@ -337,7 +400,7 @@ impl Api {
                 let dx = body.get("dx").and_then(Value::as_f64).unwrap_or(0.0);
                 let dy = body.get("dy").and_then(Value::as_f64).unwrap_or(0.0);
                 let handle = self.session(id, Operation::Scroll, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 s.active()?.scroll(selector, dx, dy)?;
                 Ok(Response::json(200, &json!({"ok": true})))
             }
@@ -346,7 +409,7 @@ impl Api {
                 let loc = parse_locator(&body)?;
                 let value = required_str(&body, "value")?;
                 let handle = self.session(id, Operation::SelectOption, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let outcome = s.active()?.select_option(&loc, &value)?;
                 Ok(Response::json(
                     200,
@@ -367,7 +430,7 @@ impl Api {
                     ..Default::default()
                 };
                 let handle = self.session(id, Operation::Screenshot, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let (data, mime) = s.active()?.screenshot_base64(&opts)?;
                 let padding = data.bytes().rev().take_while(|b| *b == b'=').count();
                 Ok(Response::json(
@@ -382,14 +445,14 @@ impl Api {
 
             ["v1", "sessions", id, "network"] => {
                 let handle = self.session(id, Operation::GetNetworkLogs, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let events = s.active()?.network_events();
                 Ok(Response::json(200, &json!(events)))
             }
 
             ["v1", "sessions", id, "console"] => {
                 let handle = self.session(id, Operation::GetStatus, &agent)?;
-                let mut s = handle.lock().unwrap();
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let logs = s.active()?.console_logs();
                 Ok(Response::json(200, &json!(logs)))
             }
@@ -399,13 +462,66 @@ impl Api {
     }
 
     /// Check the bearer token, if one is configured.
+    /// DNS-rebinding / CSRF guard.
+    ///
+    /// With no credential configured the server is loopback-only by
+    /// construction, but a hostile website can still resolve its own
+    /// domain to 127.0.0.1 and talk to it same-origin. So: without a
+    /// credential, the `Host` must be a loopback name/address. Either
+    /// way, a cross-origin `Origin` (host differs from `Host`) is
+    /// rejected — legitimate API clients send no Origin, and the
+    /// built-in viewer is same-origin.
+    fn check_host_origin(&self, req: &Request) -> JxResult<()> {
+        let host = req.header("host").unwrap_or("");
+        let host_name = host
+            .rsplit_once(':')
+            .filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit()))
+            .map(|(h, _)| h)
+            .unwrap_or(host)
+            .trim_matches(['[', ']'])
+            .to_ascii_lowercase();
+        if self.token.is_none() {
+            let loopback = host_name == "localhost"
+                || host_name == "::1"
+                || host_name
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if !loopback {
+                return Err(JxError::permission_denied(
+                    "Host is not loopback and no API credential is configured",
+                ));
+            }
+        }
+        if let Some(origin) = req.header("origin") {
+            let origin_host = origin
+                .split("://")
+                .nth(1)
+                .unwrap_or(origin)
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if origin_host != host.to_ascii_lowercase() {
+                return Err(JxError::permission_denied(
+                    "cross-origin requests are not allowed",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn authorize(&self, req: &Request) -> JxResult<()> {
         let Some(expected) = &self.token else {
             return Ok(());
         };
-        // Header first; a query parameter is accepted for browser clients,
-        // which cannot set headers on a WebSocket handshake.
-        let query_token = req.query("token");
+        // Header first. A query parameter is accepted only on WebSocket
+        // upgrades (browser clients cannot set headers there); on plain
+        // HTTP routes it would leak the token into logs and history.
+        let query_token = if req.is_websocket_upgrade() {
+            req.query("token")
+        } else {
+            None
+        };
         let provided = req
             .header("authorization")
             .and_then(|v| v.strip_prefix("Bearer "))
@@ -436,7 +552,7 @@ impl Api {
         max_height: u32,
     ) -> JxResult<()> {
         let handle = self.session(id, Operation::Screenshot, agent)?;
-        let mut s = handle.lock().unwrap();
+        let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
         s.active()?
             .start_screencast(format, quality, max_width, max_height, 1)
     }
@@ -449,7 +565,7 @@ impl Api {
         timeout: std::time::Duration,
     ) -> JxResult<Option<jx_session::page::ScreencastFrame>> {
         let handle = self.session(id, Operation::Screenshot, agent)?;
-        let mut s = handle.lock().unwrap();
+        let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
         let page = s.active()?;
         match page.screencast_frame(timeout)? {
             Some(frame) => {
@@ -463,9 +579,26 @@ impl Api {
     /// Stop a session's screencast.
     pub(crate) fn stop_screencast(&self, id: &str, agent: &str) -> JxResult<()> {
         let handle = self.session(id, Operation::Screenshot, agent)?;
-        let mut s = handle.lock().unwrap();
+        let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
         s.active()?.stop_screencast()
     }
+}
+
+/// Owner/agent names end up in listings and the viewer; keep them to a
+/// boring charset and length so they can never carry markup or log
+/// injection, whatever the client sends.
+pub fn validate_owner(owner: &str) -> JxResult<()> {
+    if owner.is_empty()
+        || owner.len() > 64
+        || !owner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+    {
+        return Err(JxError::invalid_argument(
+            "owner must be 1-64 chars of [A-Za-z0-9._@-]",
+        ));
+    }
+    Ok(())
 }
 
 fn parse_session_id(id: &str) -> JxResult<SessionId> {
@@ -519,7 +652,19 @@ pub fn static_response(req: &Request) -> Option<Response> {
         return None;
     }
     Some(match req.method.as_str() {
-        "GET" | "HEAD" => Response::new(200, "text/html; charset=utf-8", VIEWER_HTML),
+        "GET" | "HEAD" => {
+            let mut resp = Response::new(200, "text/html; charset=utf-8", VIEWER_HTML);
+            // The viewer holds the API token; even with output encoding
+            // fixed, deny it any external resource or framing.
+            resp.headers.push((
+                "Content-Security-Policy".to_string(),
+                "default-src 'self'; script-src 'self' 'unsafe-inline';                  style-src 'self' 'unsafe-inline'; img-src 'self' blob:;                  connect-src 'self' ws: wss:; frame-ancestors 'none'"
+                    .to_string(),
+            ));
+            resp.headers
+                .push(("X-Content-Type-Options".to_string(), "nosniff".to_string()));
+            resp
+        }
         _ => method_not_allowed("GET"),
     })
 }

@@ -48,6 +48,45 @@ impl Page {
         navigation_timeout: Duration,
         action_timeout: Duration,
     ) -> Self {
+        let mut conn = conn;
+        // SSRF enforcement on *every* request, not just the initial goto:
+        // redirects, subresources, form posts and page fetch() all pause in
+        // the Fetch domain and are checked against the same policy before
+        // Chromium connects. A request that arrives while no agent call is
+        // pumping the socket simply stays paused (fail-closed) until the
+        // next call processes it.
+        let intercept_policy = policy.clone();
+        conn.set_interceptor(Box::new(move |ev| {
+            if ev.method != "Fetch.requestPaused" {
+                return None;
+            }
+            let request_id = ev.params.get("requestId")?.as_str()?.to_string();
+            let url = ev
+                .params
+                .get("request")
+                .and_then(|r| r.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match intercept_policy.check(url) {
+                jx_network::CheckOutcome::Allow => Some((
+                    "Fetch.continueRequest".to_string(),
+                    json!({ "requestId": request_id }),
+                )),
+                jx_network::CheckOutcome::Block(reason) => {
+                    jx_core::log::warn(
+                        "jx-session",
+                        &format!("blocked request to {url}: {reason}"),
+                    );
+                    Some((
+                        "Fetch.failRequest".to_string(),
+                        json!({
+                            "requestId": request_id,
+                            "errorReason": "BlockedByClient",
+                        }),
+                    ))
+                }
+            }
+        }));
         Self {
             id: TabId::new(),
             target_id,
@@ -68,6 +107,10 @@ impl Page {
             ("Page.enable", json!({})),
             ("Runtime.enable", json!({})),
             ("Network.enable", json!({})),
+            (
+                "Fetch.enable",
+                json!({ "patterns": [{ "urlPattern": "*" }] }),
+            ),
         ])?;
         Ok(())
     }

@@ -13,7 +13,7 @@ use jx_session::browser::Browser;
 use serde_json::json;
 use std::io::BufReader;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -62,9 +62,16 @@ pub fn serve(browser: Browser, cfg: ServerConfig) -> JxResult<()> {
     serve_on(browser, listener, cfg)
 }
 
+/// Hard cap on simultaneous connections (one thread each). Beyond it,
+/// new connections get an immediate 503 instead of unbounded threads.
+const MAX_CONNECTIONS: usize = 128;
+/// How long shutdown waits for in-flight HTTP requests to finish.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Serve on an already-bound listener. Split out so tests can use port 0.
 pub fn serve_on(browser: Browser, listener: TcpListener, cfg: ServerConfig) -> JxResult<()> {
     let api = Arc::new(Api::new(browser, cfg.token));
+    let active = Arc::new(AtomicUsize::new(0));
     // Non-blocking accept so a shutdown request (signal or flag) is noticed
     // promptly instead of waiting for the next connection.
     listener
@@ -83,28 +90,71 @@ pub fn serve_on(browser: Browser, listener: TcpListener, cfg: ServerConfig) -> J
             Ok((stream, _)) => {
                 // Accepted sockets inherit non-blocking on some platforms.
                 let _ = stream.set_nonblocking(false);
+                if active.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+                    let mut stream = stream;
+                    let _ = crate::http::Response::error(
+                        503,
+                        "resource_exhausted",
+                        "too many connections",
+                    )
+                    .write(&mut stream, false, false);
+                    continue;
+                }
+                active.fetch_add(1, Ordering::Relaxed);
                 let api = Arc::clone(&api);
+                let active = Arc::clone(&active);
                 std::thread::spawn(move || {
+                    // Decrement even on panic: the drain wait depends on it.
+                    struct Guard(Arc<AtomicUsize>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                    let _guard = Guard(active);
                     if let Err(e) = handle_conn(stream, api) {
-                        eprintln!("jx-api: connection closed: {e}");
+                        jx_core::log::debug("jx-api", &format!("connection closed: {e}"));
                     }
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Err(e) => eprintln!("jx-api: accept error: {e}"),
+            Err(e) => {
+                jx_core::log::warn("jx-api", &format!("accept error: {e}"));
+                std::thread::sleep(Duration::from_millis(25));
+            }
         }
     }
-    // Reap the browser explicitly: lingering keep-alive threads may still hold
-    // a reference, so relying on Drop would leak Chromium at process exit.
+    // Graceful drain: stop accepting (done), give in-flight requests a
+    // bounded window to finish, then reap the browser explicitly —
+    // lingering keep-alive threads may still hold a reference, so relying
+    // on Drop would leak Chromium at process exit.
+    let drain_deadline = std::time::Instant::now() + DRAIN_TIMEOUT;
+    while active.load(Ordering::Relaxed) > 0 && std::time::Instant::now() < drain_deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if active.load(Ordering::Relaxed) > 0 {
+        jx_core::log::warn(
+            "jx-api",
+            &format!(
+                "shutdown drain timed out with {} connection(s) still open",
+                active.load(Ordering::Relaxed)
+            ),
+        );
+    }
     api.shutdown();
+    jx_core::log::info("jx-api", "shutdown complete");
     Ok(())
 }
 
 fn handle_conn(stream: TcpStream, api: Arc<Api>) -> JxResult<()> {
     stream
-        .set_read_timeout(Some(Duration::from_secs(120)))
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .map_err(|e| jx_core::JxError::io(format!("set timeout: {e}")))?;
+    // A client that never reads must not pin the thread + response buffer.
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
         .map_err(|e| jx_core::JxError::io(format!("set timeout: {e}")))?;
     let mut reader = BufReader::new(
         stream
@@ -205,10 +255,11 @@ fn handle_screencast_socket(
             .to_string(),
     )?;
 
+    let mut frame_buf: Vec<u8> = Vec::new();
     let result = (|| -> JxResult<()> {
         loop {
             // Stop promptly when the client sends a close frame.
-            match ws::read_client_frame(&mut reader) {
+            match ws::read_client_frame(&mut reader, &mut frame_buf) {
                 Ok(Some(frame)) if frame.opcode == 0x8 => return Ok(()),
                 Ok(Some(_)) => {}
                 Ok(None) => return Ok(()),
@@ -263,13 +314,14 @@ fn handle_events_socket(
         &json!({"event": "hello", "api": crate::router::API_VERSION}).to_string(),
     )?;
 
+    let mut frame_buf: Vec<u8> = Vec::new();
     loop {
         // Flush any queued events.
         while let Ok(event) = rx.try_recv() {
             ws::write_text(&mut writer, &event.to_string())?;
         }
         // Handle inbound control frames (read timeout drives the loop).
-        match ws::read_client_frame(&mut reader) {
+        match ws::read_client_frame(&mut reader, &mut frame_buf) {
             Ok(Some(frame)) => match frame.opcode {
                 0x8 => {
                     let _ = ws::write_close(&mut writer);

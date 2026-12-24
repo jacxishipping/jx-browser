@@ -70,6 +70,11 @@ fn p50_ms(samples: &[Duration]) -> f64 {
 }
 
 pub fn run(args: &[String]) -> JxResult<ExitCode> {
+    super::validate_flags(
+        args,
+        &["--json", "--rounds", "--executable"],
+        &["--no-sandbox"],
+    )?;
     let json_out = args
         .iter()
         .position(|a| a == "--json")

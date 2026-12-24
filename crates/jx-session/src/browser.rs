@@ -36,6 +36,14 @@ use crate::session::{Session, SessionOptions};
 /// wait and give up rather than deadlocking forever.
 pub type SessionHandle = Arc<Mutex<Session>>;
 
+/// Lock, recovering from poisoning: a panic while holding a lock must not
+/// brick the session/manager for every later call. The guarded state
+/// (registry map, session fields) is plain data with no invariant a panic
+/// mid-operation can leave torn beyond what the next operation tolerates.
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Lock a session, giving up after `timeout` instead of blocking forever
 /// (e.g. when the calling thread itself holds the lock).
 fn lock_with_timeout(
@@ -101,9 +109,10 @@ struct Registry {
 /// The browser manager: a registry of isolated sessions.
 pub struct Browser {
     pub handle: BrowserHandle,
-    registry: Mutex<Registry>,
+    registry: Arc<Mutex<Registry>>,
     warm: Arc<Mutex<WarmPool>>,
     pub controller: AdaptiveController,
+    closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for Browser {
@@ -125,13 +134,16 @@ impl Browser {
             handle.headless_shell = jx_platform::discover_headless_shell().map(|b| b.path);
         }
         let controller = AdaptiveController::new(handle.optimization.clone());
+        sweep_orphan_profiles(&handle.paths.profiles);
         let browser = Self {
             handle,
-            registry: Mutex::new(Registry::default()),
+            registry: Arc::new(Mutex::new(Registry::default())),
             warm: Arc::new(Mutex::new(WarmPool::default())),
             controller,
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         browser.ensure_warm_pool();
+        browser.start_reaper();
         Ok(browser)
     }
 
@@ -159,12 +171,12 @@ impl Browser {
 
     /// Number of live sessions (excluding ones still spawning).
     pub fn session_count(&self) -> usize {
-        self.registry.lock().unwrap().sessions.len()
+        lock(&self.registry).sessions.len()
     }
 
     /// Sessions currently pre-spawned and ready for instant checkout.
     pub fn warm_count(&self) -> usize {
-        self.warm.lock().unwrap().ready.len()
+        lock(&self.warm).ready.len()
     }
 
     /// Top the warm pool up to `warm_pool_size` from one background thread,
@@ -173,11 +185,11 @@ impl Browser {
     /// disabled, full, already refilling, or shut down.
     fn ensure_warm_pool(&self) {
         let target = self.handle.optimization.warm_pool_size;
-        if target == 0 {
+        if target == 0 || !self.handle.optimization.enabled {
             return;
         }
         {
-            let mut warm = self.warm.lock().unwrap();
+            let mut warm = lock(&self.warm);
             if warm.closed || warm.refilling || warm.ready.len() >= target {
                 return;
             }
@@ -187,7 +199,7 @@ impl Browser {
         let warm = Arc::clone(&self.warm);
         std::thread::spawn(move || loop {
             {
-                let mut pool = warm.lock().unwrap();
+                let mut pool = lock(&warm);
                 if pool.closed || pool.ready.len() >= target {
                     pool.refilling = false;
                     return;
@@ -203,9 +215,10 @@ impl Browser {
             opts.action_timeout = handle.action_timeout;
             opts.policy = handle.policy.clone();
             opts.headless_shell = handle.headless_shell.clone();
-            opts.extra_args = handle.extra_args.clone();
+            opts.extra_args = spawn_args(&handle);
+            opts.download_dir = Some(handle.paths.downloads.join(id.as_str()));
             let spawned = Session::open(opts);
-            let mut pool = warm.lock().unwrap();
+            let mut pool = lock(&warm);
             match spawned {
                 Ok(session) if !pool.closed => {
                     pool.ready.push(Arc::new(Mutex::new(session)));
@@ -238,13 +251,13 @@ impl Browser {
             return None;
         }
         loop {
-            let handle = self.warm.lock().unwrap().ready.pop()?;
-            let alive = handle.lock().unwrap().process.is_alive();
+            let handle = lock(&self.warm).ready.pop()?;
+            let alive = lock(&handle).process.is_alive();
             if alive {
                 return Some(handle);
             }
-            let id = handle.lock().unwrap().id.clone();
-            let _ = handle.lock().unwrap().close(Duration::from_secs(1));
+            let id = lock(&handle).id.clone();
+            let _ = lock(&handle).close(Duration::from_secs(1));
             let _ = std::fs::remove_dir_all(self.handle.paths.profiles.join(id.as_str()));
         }
     }
@@ -253,7 +266,7 @@ impl Browser {
     pub fn session_ids(&self) -> Vec<SessionId> {
         self.registry
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .sessions
             .keys()
             .cloned()
@@ -264,13 +277,13 @@ impl Browser {
     /// For embedders that manage their own access control; agent-facing
     /// surfaces should use [`Browser::get`].
     pub fn handle_of(&self, id: &SessionId) -> Option<SessionHandle> {
-        self.registry.lock().unwrap().sessions.get(id).cloned()
+        lock(&self.registry).sessions.get(id).cloned()
     }
 
     /// Owner of a session, if it exists. Cheap: no page round trips.
     pub fn owner_of(&self, id: &SessionId) -> Option<String> {
         let handle = self.handle_of(id)?;
-        let owner = handle.lock().unwrap().owner.clone();
+        let owner = lock(&handle).owner.clone();
         Some(owner)
     }
 
@@ -294,7 +307,7 @@ impl Browser {
     ) -> JxResult<SessionHandle> {
         self.ensure_warm_pool();
         {
-            let registry = self.registry.lock().unwrap();
+            let registry = lock(&self.registry);
             let live = registry.sessions.len() + registry.pending;
             if !self.controller.can_open_session(live) {
                 return Err(jx_core::JxError::new(
@@ -311,14 +324,14 @@ impl Browser {
         // to a cold spawn; only the startup wait is gone.
         if let Some(handle) = self.checkout_warm(mode) {
             let id = {
-                let mut session = handle.lock().unwrap();
+                let mut session = lock(&handle);
                 session.owner = owner.to_string();
                 session.grant = jx_permission::AgentGrant::new(owner, permission);
                 session.created_at = std::time::Instant::now();
                 session.touch();
                 session.id.clone()
             };
-            let mut registry = self.registry.lock().unwrap();
+            let mut registry = lock(&self.registry);
             // Another thread may have taken the last slot while we checked
             // out; if so, put the session back and fall through to the cap
             // error a cold spawn would have produced.
@@ -332,7 +345,7 @@ impl Browser {
                 return Ok(handle);
             }
             drop(registry);
-            self.warm.lock().unwrap().ready.push(handle);
+            lock(&self.warm).ready.push(handle);
             return Err(jx_core::JxError::new(
                 jx_core::ErrorKind::ResourceExhausted,
                 format!(
@@ -343,7 +356,7 @@ impl Browser {
         }
         let id = SessionId::new();
         {
-            let mut registry = self.registry.lock().unwrap();
+            let mut registry = lock(&self.registry);
             let live = registry.sessions.len() + registry.pending;
             if !self.controller.can_open_session(live) {
                 return Err(jx_core::JxError::new(
@@ -366,10 +379,11 @@ impl Browser {
         opts.action_timeout = self.handle.action_timeout;
         opts.policy = self.handle.policy.clone();
         opts.headless_shell = self.handle.headless_shell.clone();
-        opts.extra_args = self.handle.extra_args.clone();
+        opts.extra_args = spawn_args(&self.handle);
+        opts.download_dir = Some(self.handle.paths.downloads.join(id.as_str()));
 
         let spawned = Session::open(opts);
-        let mut registry = self.registry.lock().unwrap();
+        let mut registry = lock(&self.registry);
         registry.pending -= 1;
         let session = spawned?;
         let handle: SessionHandle = Arc::new(Mutex::new(session));
@@ -383,7 +397,17 @@ impl Browser {
             .handle_of(id)
             .ok_or_else(|| jx_core::JxError::not_found(format!("no session {id}")))?;
         {
-            let mut session = handle.lock().unwrap();
+            let mut session = lock(&handle);
+            if !session.process.is_alive() {
+                drop(session);
+                lock(&self.registry).sessions.remove(id);
+                return Err(jx_core::JxError::new(
+                    jx_core::ErrorKind::BrowserUnavailable,
+                    format!("session {id} browser process has exited; launch a new session"),
+                ));
+            }
+            // Idle suspension is transparent: authorized access resumes.
+            session.resume()?;
             let owner = session.owner.clone();
             let grant = session.grant.clone();
             let guard = session.guard.clone();
@@ -404,7 +428,7 @@ impl Browser {
         let handles: Vec<SessionHandle> = self
             .registry
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .sessions
             .values()
             .cloned()
@@ -412,23 +436,27 @@ impl Browser {
         std::thread::scope(|scope| {
             let joins: Vec<_> = handles
                 .iter()
-                .map(|h| scope.spawn(move || h.lock().unwrap().info()))
+                .map(|h| {
+                    scope.spawn(move || {
+                        lock_with_timeout(h, Duration::from_secs(2)).map(|mut s| s.info())
+                    })
+                })
                 .collect();
             joins
                 .into_iter()
-                .map(|j| j.join().expect("session info thread"))
+                .filter_map(|j| j.join().ok().flatten())
                 .collect()
         })
     }
 
-    /// Usage snapshot for every session, for the resource controller.
+    /// Usage snapshot for sessions not mid-operation, for the resource
+    /// controller. Busy sessions are skipped rather than queueing the
+    /// caller behind a long navigation.
     pub fn usages(&self) -> Vec<jx_resource::SessionUsage> {
-        self.registry
-            .lock()
-            .unwrap()
+        lock(&self.registry)
             .sessions
             .values()
-            .map(|h| h.lock().unwrap().usage())
+            .filter_map(|h| h.try_lock().ok().map(|s| s.usage()))
             .collect()
     }
 
@@ -437,7 +465,7 @@ impl Browser {
         let handle = self
             .registry
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .sessions
             .remove(id)
             .ok_or_else(|| jx_core::JxError::not_found(format!("no session {id}")))?;
@@ -454,29 +482,70 @@ impl Browser {
         result
     }
 
-    /// Run the resource controller over all sessions and apply its plan.
-    /// Returns (session id, recommendation) pairs that were acted on.
-    pub fn optimize(&self) -> Vec<(SessionId, jx_resource::Recommendation)> {
-        let entries: Vec<(SessionId, SessionHandle)> = self
-            .registry
-            .lock()
-            .unwrap()
+    /// One reaper pass: evict dead sessions, enforce the session TTL,
+    /// then apply the resource controller's plan (idle suspension, memory
+    /// pressure). Busy sessions (mid-operation) are skipped, never queued
+    /// behind. Returns (session id, recommendation) pairs acted on; dead
+    /// and TTL evictions report as `Close`.
+    ///
+    /// The manager runs this every 15 s from a background thread; it is
+    /// public so embedders and tests can force a pass.
+    pub fn reap_once(&self) -> Vec<(SessionId, jx_resource::Recommendation)> {
+        let entries: Vec<(SessionId, SessionHandle)> = lock(&self.registry)
             .sessions
             .iter()
             .map(|(id, h)| (id.clone(), Arc::clone(h)))
             .collect();
-        let usages: Vec<jx_resource::SessionUsage> = entries
-            .iter()
-            .map(|(_, h)| h.lock().unwrap().usage())
-            .collect();
-        let plan = self.controller.plan(&usages);
+        let ttl = self.handle.optimization.session_ttl_seconds;
         let mut acted = Vec::new();
-        for ((id, handle), rec) in entries.into_iter().zip(plan) {
+        let mut plan_entries: Vec<(SessionId, SessionHandle)> = Vec::new();
+        let mut usages = Vec::new();
+        for (id, handle) in entries {
+            let Ok(mut session) = handle.try_lock() else {
+                continue; // mid-operation; next pass will see it
+            };
+            let dead = !session.process.is_alive();
+            let expired = ttl > 0 && session.created_at.elapsed() > Duration::from_secs(ttl);
+            if dead || expired {
+                jx_core::log::info(
+                    "jx-session",
+                    &format!(
+                        "evicting session {id}: {}",
+                        if dead {
+                            "browser process exited"
+                        } else {
+                            "session TTL reached"
+                        }
+                    ),
+                );
+                drop(session);
+                if self.close_session(&id, Duration::from_secs(5)).is_ok() || dead {
+                    // close_session removes the registry entry; for a dead
+                    // process it may still error on shutdown, but the
+                    // session is gone either way.
+                    lock(&self.registry).sessions.remove(&id);
+                    let _ = std::fs::remove_dir_all(self.handle.paths.profiles.join(id.as_str()));
+                    acted.push((id, jx_resource::Recommendation::Close));
+                }
+                continue;
+            }
+            usages.push(session.usage());
+            drop(session);
+            plan_entries.push((id, handle));
+        }
+        let plan = self.controller.plan(&usages);
+        for ((id, handle), rec) in plan_entries.into_iter().zip(plan) {
             match rec {
                 jx_resource::Recommendation::Keep => {}
                 jx_resource::Recommendation::Suspend => {
-                    if handle.lock().unwrap().suspend().is_ok() {
-                        acted.push((id, rec));
+                    if let Ok(mut session) = handle.try_lock() {
+                        if !session.suspended && session.suspend().is_ok() {
+                            jx_core::log::debug(
+                                "jx-session",
+                                &format!("suspended idle session {id}"),
+                            );
+                            acted.push((id, rec));
+                        }
                     }
                 }
                 jx_resource::Recommendation::Close => {
@@ -489,22 +558,73 @@ impl Browser {
         acted
     }
 
+    /// Backwards-compatible name for [`Browser::reap_once`].
+    pub fn optimize(&self) -> Vec<(SessionId, jx_resource::Recommendation)> {
+        self.reap_once()
+    }
+
+    /// Background reaper: without it, idle suspension, memory-budget
+    /// eviction, dead-session cleanup and the TTL would be inert config.
+    /// Exits when the manager shuts down.
+    fn start_reaper(&self) {
+        let registry = Arc::clone(&self.registry);
+        let closed = Arc::clone(&self.closed);
+        let handle = self.handle.clone();
+        let controller = self.controller.clone();
+        std::thread::spawn(move || {
+            // A lightweight Browser view over the same shared state.
+            let view = Browser {
+                handle,
+                registry,
+                warm: Arc::new(Mutex::new(WarmPool {
+                    ready: Vec::new(),
+                    refilling: false,
+                    closed: true,
+                })),
+                controller,
+                closed: Arc::clone(&closed),
+            };
+            while !closed.load(std::sync::atomic::Ordering::Relaxed) {
+                // Sleep in slices so shutdown is noticed promptly.
+                for _ in 0..15 {
+                    if closed.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                if closed.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                // A panic in one pass must not kill the reaper forever.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    view.reap_once();
+                }));
+            }
+            // The view shares the real manager's registry; dropping it
+            // would run Browser::shutdown on shared state. Leak the view
+            // (a few Arcs) instead — the thread is ending anyway.
+            std::mem::forget(view);
+        });
+    }
+
     /// Shut every browser down, in parallel: each Chromium gets its grace
     /// period concurrently instead of one after another.
     pub fn shutdown(&self) {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         // Stop the pool refilling and take its sessions for closing too;
         // spawns still in flight see `closed` and reap themselves.
         let warm_ready: Vec<SessionHandle> = {
-            let mut warm = self.warm.lock().unwrap();
+            let mut warm = lock(&self.warm);
             warm.closed = true;
             std::mem::take(&mut warm.ready)
         };
         let mut entries: Vec<(SessionId, SessionHandle)> = {
-            let mut registry = self.registry.lock().unwrap();
+            let mut registry = lock(&self.registry);
             std::mem::take(&mut registry.sessions).into_iter().collect()
         };
         for handle in warm_ready {
-            let id = handle.lock().unwrap().id.clone();
+            let id = lock(&handle).id.clone();
             entries.push((id, handle));
         }
         if entries.is_empty() {
@@ -542,4 +662,60 @@ pub fn default_paths() -> PlatformPaths {
 /// Convenience used by the CLI: a data dir override.
 pub fn paths_at(root: PathBuf) -> PlatformPaths {
     PlatformPaths::new(root)
+}
+
+/// Chromium switches for a spawn: operator `extra_args` first, then the
+/// switches derived from optimization config (image loading, disk cache)
+/// so config intent wins over a conflicting extra_arg.
+fn spawn_args(handle: &BrowserHandle) -> Vec<String> {
+    let mut args = handle.extra_args.clone();
+    let o = &handle.optimization;
+    if o.image_loading == "disabled" {
+        args.push("--blink-settings=imagesEnabled=false".to_string());
+    }
+    if !o.cache {
+        args.push("--disk-cache-size=1".to_string());
+    } else if let Some(mb) = o.cache_max_mb {
+        args.push(format!(
+            "--disk-cache-size={}",
+            mb.saturating_mul(1024 * 1024)
+        ));
+    }
+    args
+}
+
+/// Remove profile directories abandoned by a previous manager process
+/// (kill -9, host crash). A profile is swept only when its owner marker
+/// names a pid that no longer exists and is not this process, so a second
+/// live manager sharing the data dir keeps its profiles.
+fn sweep_orphan_profiles(profiles: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(profiles) else {
+        return;
+    };
+    let own_pid = std::process::id();
+    let mut swept = 0usize;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(marker) = std::fs::read_to_string(dir.join(".jx-owner-pid")) else {
+            continue;
+        };
+        let Ok(pid) = marker.trim().parse::<u32>() else {
+            continue;
+        };
+        if pid != own_pid
+            && !jx_platform::process_control::pid_alive(pid)
+            && std::fs::remove_dir_all(&dir).is_ok()
+        {
+            swept += 1;
+        }
+    }
+    if swept > 0 {
+        jx_core::log::info(
+            "jx-session",
+            &format!("swept {swept} orphaned session profile(s)"),
+        );
+    }
 }

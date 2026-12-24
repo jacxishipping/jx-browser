@@ -26,9 +26,12 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OptimizationConfig {
+    /// Master switch for resource optimization: idle suspension, memory
+    /// pressure eviction and the warm pool. Dead-session eviction and the
+    /// session TTL always run.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Seconds an idle session may live before suspension/cleanup.
+    /// Seconds idle before suspension. `0` disables idle suspension.
     #[serde(default = "default_idle_timeout")]
     pub idle_session_timeout: u64,
     #[serde(default = "default_max_sessions")]
@@ -38,14 +41,16 @@ pub struct OptimizationConfig {
     pub memory_budget_mb: u64,
     #[serde(default = "default_true")]
     pub suspend_idle_sessions: bool,
-    /// `enabled` or `disabled`. Disabling images is a compatibility tradeoff;
-    /// the default keeps them on.
+    /// `enabled` or `disabled` (Chromium `--blink-settings=imagesEnabled`).
+    /// Disabling images is a compatibility tradeoff; the default keeps
+    /// them on.
     #[serde(default = "default_images")]
     pub image_loading: String,
     /// JavaScript is always `enabled` in supported configurations; kept for
     /// forward compatibility and validated at startup.
     #[serde(default = "default_enabled")]
     pub javascript: String,
+    /// Disk cache on/off (`--disk-cache-size`). Off is a 1-byte cache.
     #[serde(default = "default_true")]
     pub cache: bool,
     /// Disk cache limit in MB for each browser process.
@@ -59,6 +64,12 @@ pub struct OptimizationConfig {
     /// benefit most, one-shot CLI runs should leave it off.
     #[serde(default)]
     pub warm_pool_size: usize,
+    /// Hard lifetime cap for a session in seconds, enforced by the
+    /// manager's reaper regardless of activity. `0` (default) disables it;
+    /// set it on shared servers so a forgotten session cannot hold a
+    /// browser process and profile forever.
+    #[serde(default)]
+    pub session_ttl_seconds: u64,
 }
 
 fn default_images() -> String {
@@ -81,6 +92,7 @@ impl Default for OptimizationConfig {
             cache: true,
             cache_max_mb: None,
             warm_pool_size: 0,
+            session_ttl_seconds: 0,
         }
     }
 }
@@ -176,6 +188,78 @@ impl BrowserConfig {
         if self.navigation_timeout_ms == 0 || self.action_timeout_ms == 0 {
             return Err("timeouts must be > 0".into());
         }
+        // Upper bounds: a config typo must not become a spawn storm or an
+        // effectively unbounded wait. Generous, but finite.
+        if o.max_concurrent_sessions > 256 {
+            return Err("optimization.max_concurrent_sessions must be <= 256".into());
+        }
+        if o.warm_pool_size > 64 {
+            return Err("optimization.warm_pool_size must be <= 64".into());
+        }
+        if o.idle_session_timeout > 86_400 {
+            return Err("optimization.idle_session_timeout must be <= 86400 (24h)".into());
+        }
+        if o.session_ttl_seconds > 604_800 {
+            return Err("optimization.session_ttl_seconds must be <= 604800 (7d)".into());
+        }
+        if o.memory_budget_mb > 1_048_576 {
+            return Err("optimization.memory_budget_mb must be <= 1048576".into());
+        }
+        if self.navigation_timeout_ms > 600_000 || self.action_timeout_ms > 600_000 {
+            return Err("timeouts must be <= 600000 ms (10 min)".into());
+        }
+        for domain in self
+            .network
+            .allowed_domains
+            .iter()
+            .chain(self.network.blocked_domains.iter())
+        {
+            let d = domain.trim();
+            if d.is_empty()
+                || d.contains(char::is_whitespace)
+                || d.contains('/')
+                || d.contains(':')
+                || d.starts_with('.')
+                || d.ends_with('.')
+                || d.contains("..")
+            {
+                return Err(format!(
+                    "invalid domain entry {domain:?}: use a bare host suffix like \"example.com\""
+                ));
+            }
+        }
+        // extra_args is operator-supplied, but these switches would silently
+        // undo the runtime's isolation guarantees (unauthenticated CDP on
+        // the LAN, another user's real profile, web security off). The
+        // manager sets them itself; refuse overrides rather than letting
+        // Chromium's last-switch-wins decide.
+        const DENIED: &[&str] = &[
+            "--remote-debugging-address",
+            "--remote-debugging-port",
+            "--remote-debugging-pipe",
+            "--user-data-dir",
+            "--disable-web-security",
+            "--allow-running-insecure-content",
+            "--ignore-certificate-errors",
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--headless",
+            "--load-extension",
+            "--disable-extensions-except",
+        ];
+        for arg in &self.extra_args {
+            let name = arg.split('=').next().unwrap_or(arg);
+            if DENIED.contains(&name) {
+                return Err(format!(
+                    "extra_args may not set {name}: it would override JX Browser's isolation guarantees (use no_sandbox config for the sandbox)"
+                ));
+            }
+            if !arg.starts_with("--") {
+                return Err(format!(
+                    "extra_args entries must be Chromium switches starting with --, got {arg:?}"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -232,5 +316,25 @@ mod tests {
         );
         assert!(BrowserConfig::from_json(r#"{"optimization":{"image_loading":"maybe"}}"#).is_err());
         assert!(BrowserConfig::from_json(r#"{"unknown_field":1}"#).is_err());
+    }
+
+    #[test]
+    fn bounds_and_dangerous_args_rejected() {
+        assert!(BrowserConfig::from_json(r#"{"optimization":{"warm_pool_size":100000}}"#).is_err());
+        assert!(
+            BrowserConfig::from_json(r#"{"optimization":{"max_concurrent_sessions":10000}}"#)
+                .is_err()
+        );
+        assert!(BrowserConfig::from_json(r#"{"navigation_timeout_ms":99999999}"#).is_err());
+        assert!(BrowserConfig::from_json(
+            r#"{"extra_args":["--remote-debugging-address=0.0.0.0"]}"#
+        )
+        .is_err());
+        assert!(BrowserConfig::from_json(r#"{"extra_args":["--user-data-dir=/home/x"]}"#).is_err());
+        assert!(BrowserConfig::from_json(r#"{"extra_args":["--mute-audio"]}"#).is_ok());
+        assert!(BrowserConfig::from_json(r#"{"network":{"allowed_domains":[""]}}"#).is_err());
+        assert!(
+            BrowserConfig::from_json(r#"{"network":{"allowed_domains":["example.com"]}}"#).is_ok()
+        );
     }
 }

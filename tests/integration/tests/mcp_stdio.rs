@@ -155,10 +155,16 @@ fn serve(body: &'static str) -> String {
 #[test]
 fn mcp_stdio_end_to_end() {
     let Some(bin) = bin_path() else {
+        if std::env::var("JX_REQUIRE_BROWSER").is_ok_and(|v| v == "1") {
+            panic!("SKIP: jx-browser binary not built (cargo build -p jx-browser) (JX_REQUIRE_BROWSER=1)");
+        }
         eprintln!("SKIP: jx-browser binary not built (cargo build -p jx-browser)");
         return;
     };
     let Some(chromium) = chromium_path() else {
+        if std::env::var("JX_REQUIRE_BROWSER").is_ok_and(|v| v == "1") {
+            panic!("SKIP: no Chromium available (JX_REQUIRE_BROWSER=1)");
+        }
         eprintln!("SKIP: no Chromium available");
         return;
     };

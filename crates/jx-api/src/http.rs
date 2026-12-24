@@ -11,6 +11,45 @@ use std::io::{BufRead, Write};
 
 /// Largest request body accepted. Agent calls carry small JSON documents.
 pub const MAX_BODY: usize = 8 * 1024 * 1024;
+/// Largest request/header line. Without a cap, one connection can stream
+/// an unbounded "header" and grow memory until the process dies.
+pub const MAX_LINE: usize = 8 * 1024;
+/// Largest total header block (all lines) and header count, counted on
+/// raw lines — duplicate names count too, so repeating one header cannot
+/// loop forever past a map-size check.
+pub const MAX_HEADERS_BYTES: usize = 64 * 1024;
+pub const MAX_HEADERS: usize = 100;
+
+/// Read one line with a hard length cap. Returns bytes read (0 = EOF).
+/// The line is appended to `out` (cleared first by the caller).
+fn read_line_bounded(stream: &mut impl BufRead, out: &mut String) -> JxResult<usize> {
+    let mut buf = Vec::new();
+    loop {
+        let available = stream
+            .fill_buf()
+            .map_err(|e| JxError::internal(format!("read line: {e}")))?;
+        if available.is_empty() {
+            break; // EOF
+        }
+        let (chunk, consumed, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(i) => (&available[..=i], i + 1, true),
+            None => (available, available.len(), false),
+        };
+        if buf.len() + chunk.len() > MAX_LINE {
+            return Err(JxError::invalid_argument(format!(
+                "HTTP line too long (max {MAX_LINE} bytes)"
+            )));
+        }
+        buf.extend_from_slice(chunk);
+        stream.consume(consumed);
+        if done {
+            break;
+        }
+    }
+    let n = buf.len();
+    *out = String::from_utf8_lossy(&buf).into_owned();
+    Ok(n)
+}
 
 /// One parsed HTTP request.
 #[derive(Debug, Clone)]
@@ -31,9 +70,7 @@ impl Request {
         let mut line = String::new();
         loop {
             line.clear();
-            let n = stream
-                .read_line(&mut line)
-                .map_err(|e| JxError::internal(format!("read request line: {e}")))?;
+            let n = read_line_bounded(stream, &mut line)?;
             if n == 0 {
                 return Ok(None);
             }
@@ -56,13 +93,18 @@ impl Request {
         };
 
         let mut headers = BTreeMap::new();
+        let mut header_lines = 0usize;
+        let mut header_bytes = 0usize;
         loop {
             let mut h = String::new();
-            let n = stream
-                .read_line(&mut h)
-                .map_err(|e| JxError::internal(format!("read header: {e}")))?;
+            let n = read_line_bounded(stream, &mut h)?;
             if n == 0 {
                 return Err(JxError::invalid_argument("truncated HTTP headers"));
+            }
+            header_lines += 1;
+            header_bytes += n;
+            if header_lines > MAX_HEADERS || header_bytes > MAX_HEADERS_BYTES {
+                return Err(JxError::invalid_argument("too many HTTP headers"));
             }
             let h = h.trim_end();
             if h.is_empty() {
@@ -71,10 +113,19 @@ impl Request {
             let (name, value) = h
                 .split_once(':')
                 .ok_or_else(|| JxError::invalid_argument(format!("malformed header: {h}")))?;
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
-            if headers.len() > 100 {
-                return Err(JxError::invalid_argument("too many HTTP headers"));
+            let name = name.trim().to_ascii_lowercase();
+            // Duplicate Content-Length / any Transfer-Encoding is a
+            // request-smuggling surface behind proxies; reject both
+            // instead of guessing at framing.
+            if name == "transfer-encoding" {
+                return Err(JxError::invalid_argument(
+                    "Transfer-Encoding is not supported; send Content-Length",
+                ));
             }
+            if name == "content-length" && headers.contains_key(&name) {
+                return Err(JxError::invalid_argument("duplicate Content-Length"));
+            }
+            headers.insert(name, value.trim().to_string());
         }
 
         let len = headers
@@ -194,17 +245,18 @@ impl Response {
     pub fn from_jx(err: &JxError) -> Self {
         let status = match err.kind {
             jx_core::ErrorKind::InvalidArgument => 400,
-            jx_core::ErrorKind::NotFound => 404,
+            jx_core::ErrorKind::NotFound | jx_core::ErrorKind::ElementNotFound => 404,
             jx_core::ErrorKind::PermissionDenied => 403,
             jx_core::ErrorKind::Timeout => 504,
             jx_core::ErrorKind::Unsupported => 501,
+            jx_core::ErrorKind::ResourceExhausted => 429,
+            jx_core::ErrorKind::BrowserUnavailable => 503,
+            jx_core::ErrorKind::NavigationFailed => 502,
             _ => 500,
         };
-        Self::error(
-            status,
-            &format!("{:?}", err.kind).to_lowercase(),
-            err.to_string(),
-        )
+        // Stable snake_case kind, as documented (not Debug-lowercased
+        // "invalidargument").
+        Self::error(status, err.kind.as_str(), err.to_string())
     }
 
     /// Serialize and write the response. `head_only` suppresses the body.
@@ -250,6 +302,9 @@ fn reason(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
         426 => "Upgrade Required",
         500 => "Internal Server Error",
         501 => "Not Implemented",
@@ -342,6 +397,40 @@ mod tests {
         );
         let mut c = Cursor::new(raw.into_bytes());
         assert!(Request::read(&mut c).is_err());
+    }
+
+    #[test]
+    fn rejects_smuggling_and_oversized_headers() {
+        let parse_err = |raw: String| {
+            let mut c = Cursor::new(raw.into_bytes());
+            Request::read(&mut c).unwrap_err()
+        };
+        // Duplicate Content-Length.
+        parse_err("POST /x HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}".into());
+        // Transfer-Encoding.
+        parse_err("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".into());
+        // One endless header line.
+        parse_err(format!(
+            "GET / HTTP/1.1\r\nX-A: {}\r\n\r\n",
+            "a".repeat(9000)
+        ));
+        // Duplicate-name header flood (map size never grows).
+        let mut raw = String::from("GET / HTTP/1.1\r\n");
+        for _ in 0..200 {
+            raw.push_str("X-A: 1\r\n");
+        }
+        raw.push_str("\r\n");
+        parse_err(raw);
+    }
+
+    #[test]
+    fn error_kind_is_snake_case_with_mapped_status() {
+        let r = Response::from_jx(&JxError::new(
+            jx_core::ErrorKind::ResourceExhausted,
+            "cap reached",
+        ));
+        assert_eq!(r.status, 429);
+        assert!(String::from_utf8_lossy(&r.body).contains("\"resource_exhausted\""));
     }
 
     #[test]

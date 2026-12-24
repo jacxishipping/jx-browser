@@ -4,12 +4,16 @@
 //! receiver. Slow or closed peers are dropped rather than blocking a request.
 
 use serde_json::Value;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::Mutex;
 
 /// Fan-out of JSON events to WebSocket subscribers.
+/// Per-subscriber queue bound. A slow WebSocket consumer is dropped
+/// rather than buffering events without limit.
+const SUBSCRIBER_QUEUE: usize = 256;
+
 pub struct EventBus {
-    subscribers: Mutex<Vec<Sender<Value>>>,
+    subscribers: Mutex<Vec<SyncSender<Value>>>,
 }
 
 impl EventBus {
@@ -21,20 +25,30 @@ impl EventBus {
 
     /// Register a new subscriber.
     pub fn subscribe(&self) -> Receiver<Value> {
-        let (tx, rx) = mpsc::channel();
-        self.subscribers.lock().unwrap().push(tx);
+        let (tx, rx) = mpsc::sync_channel(SUBSCRIBER_QUEUE);
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(tx);
         rx
     }
 
-    /// Publish an event to every live subscriber.
+    /// Publish an event to every live subscriber. Subscribers whose queue
+    /// is full (not reading) or closed are dropped.
     pub fn publish(&self, event: Value) {
-        let mut subs = self.subscribers.lock().unwrap();
-        subs.retain(|tx| tx.send(event.clone()).is_ok());
+        let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        subs.retain(|tx| match tx.try_send(event.clone()) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+        });
     }
 
     /// Number of connected subscribers.
     pub fn subscriber_count(&self) -> usize {
-        self.subscribers.lock().unwrap().len()
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 }
 

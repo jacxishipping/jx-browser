@@ -1,0 +1,23 @@
+# @jx-browser/sdk
+
+TypeScript SDK for [JX Browser](https://github.com/jacxishipping/jx-browser),
+the agent-native Chromium runtime. The SDK spawns `jx-browser mcp start`
+(or a command you provide) and speaks MCP over stdio; all browser logic
+runs in the Rust engine. Zero runtime dependencies; wire types are
+bundled.
+
+```ts
+import { JXBrowser } from "@jx-browser/sdk";
+
+const browser = await JXBrowser.launch({ owner: "my-agent", permission: "NETWORK" });
+const session = await browser.newSession();
+await session.goto("https://example.com");
+console.log(await session.text());
+const shot = await session.screenshot({ full_page: true });
+console.log(shot.mimeType, shot.data.length);
+await browser.close();
+```
+
+Requires Node 20+ and the `jx-browser` binary on PATH (or pass its
+path/command to `launch`), plus a Chromium-compatible browser for the
+engine to drive (`jx-browser doctor` checks). Apache-2.0.
