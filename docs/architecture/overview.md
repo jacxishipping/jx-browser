@@ -108,7 +108,7 @@ closed).
 
 ## Communication layer
 
-- **MCP over stdio** (implemented): JSON-RPC 2.0, 25 tools, per-session
+- **MCP over stdio** (implemented): JSON-RPC 2.0, 26 tools, per-session
   permission checks. Each message is handled on its own thread; replies are
   matched by JSON-RPC id and may be written out of order.
 - **REST + WebSocket API** (implemented): same operations over HTTP with

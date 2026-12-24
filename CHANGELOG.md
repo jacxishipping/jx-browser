@@ -103,7 +103,7 @@ security, lifecycle, operability, and packaging.
 Initial engineering preview: Rust CDP client, isolated
 process-per-session manager, DOM/accessibility/compact snapshots,
 network monitoring with redaction, SSRF navigation policy,
-permissions, MCP server (25 tools), REST/WebSocket API, TypeScript and
+permissions, MCP server (26 tools), REST/WebSocket API, TypeScript and
 Python SDKs, benchmark harness. Linux x64 tested against real
 Chromium; Windows/macOS behind the platform abstraction, not yet
 executed on those hosts.
