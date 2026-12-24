@@ -11,6 +11,7 @@ publish.workspace = true
 
 [dependencies]
 jx-core = { workspace = true }
+jx-cdp = { workspace = true }
 jx-compress = { workspace = true }
 jx-permission = { workspace = true }
 jx-session = { workspace = true }

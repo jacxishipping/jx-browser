@@ -42,6 +42,10 @@ pub struct ServerConfig {
     /// connection. Lets embedders and tests shut the service down cleanly so
     /// the browser process is reaped.
     pub shutdown: Option<Arc<AtomicBool>>,
+    /// Expose the Browserless-compatible raw CDP endpoints. Off unless
+    /// the operator opted in via config (raw CDP = full session
+    /// control, SSRF interception disabled while attached).
+    pub cdp_endpoint_enabled: bool,
 }
 
 /// Serve forever on the configured address.
@@ -70,7 +74,7 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Serve on an already-bound listener. Split out so tests can use port 0.
 pub fn serve_on(browser: Browser, listener: TcpListener, cfg: ServerConfig) -> JxResult<()> {
-    let api = Arc::new(Api::new(browser, cfg.token));
+    let api = Arc::new(Api::new(browser, cfg.token, cfg.cdp_endpoint_enabled));
     let active = Arc::new(AtomicUsize::new(0));
     // Non-blocking accept so a shutdown request (signal or flag) is noticed
     // promptly instead of waiting for the next connection.
@@ -174,6 +178,12 @@ fn handle_conn(stream: TcpStream, api: Arc<Api>) -> JxResult<()> {
             }
             if let Some(session_id) = screencast_session_id(path) {
                 return handle_screencast_socket(req, reader, writer, api, session_id);
+            }
+            if path == "/cdp" {
+                return handle_cdp_socket(req, reader, writer, api, None);
+            }
+            if let Some(session_id) = cdp_session_id(path) {
+                return handle_cdp_socket(req, reader, writer, api, Some(session_id));
             }
         }
         let keep_alive = req.keep_alive();
@@ -340,4 +350,223 @@ fn handle_events_socket(
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Extract the session id from `/v1/sessions/{id}/cdp`.
+fn cdp_session_id(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/v1/sessions/")?;
+    let (id, tail) = rest.split_once('/')?;
+    if tail == "cdp" && !id.is_empty() {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+/// Largest CDP message proxied in either direction. Screenshots and
+/// large DOM/evaluate results run to megabytes; 64 MiB matches the
+/// frame cap on the Chromium side.
+const MAX_CDP_MESSAGE: usize = 64 * 1024 * 1024;
+
+/// Browserless-compatible raw CDP proxy.
+///
+/// `GET /cdp` (WebSocket) launches a fresh session and closes it on
+/// disconnect; `GET /v1/sessions/{id}/cdp` attaches to a managed
+/// session. Messages are proxied verbatim to Chromium's browser-level
+/// DevTools endpoint, so Puppeteer `connect({ browserWSEndpoint })`
+/// and Playwright `connectOverCDP` work unchanged.
+///
+/// Raw CDP is full control of the session and Fetch SSRF interception
+/// is disabled while attached (see `Page::set_fetch_interception`), so
+/// the endpoint exists only when the operator enabled it in config,
+/// and always behind the API credential.
+fn handle_cdp_socket(
+    req: Request,
+    mut reader: BufReader<TcpStream>,
+    mut writer: TcpStream,
+    api: Arc<Api>,
+    session_id: Option<String>,
+) -> JxResult<()> {
+    if let Err(e) = api.authorize_cdp(&req) {
+        let _ = crate::http::Response::from_jx(&e).write(&mut writer, false, false);
+        return Ok(());
+    }
+    let agent = req.header("x-agent").unwrap_or("cdp-client").to_string();
+    let attach = match &session_id {
+        None => api.cdp_new(&agent),
+        Some(id) => api.cdp_attach(id, req.header("x-agent")),
+    };
+    let attach = match attach {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = crate::http::Response::from_jx(&e).write(&mut writer, false, false);
+            return Ok(());
+        }
+    };
+    let resp = match ws::upgrade_response(&req) {
+        Ok(resp) => resp,
+        Err(e) => {
+            api.cdp_detach(&attach);
+            let _ = crate::http::Response::from_jx(&e).write(&mut writer, false, false);
+            return Ok(());
+        }
+    };
+    if let Err(e) = ws::write_upgrade(&mut writer, &resp) {
+        api.cdp_detach(&attach);
+        return Err(jx_core::JxError::io(format!("write upgrade: {e}")));
+    }
+    jx_core::log::info(
+        "jx-api",
+        &format!(
+            "CDP client attached to session {} ({})",
+            attach.session_id,
+            if attach.close_on_disconnect {
+                "ephemeral"
+            } else {
+                "managed"
+            }
+        ),
+    );
+
+    let result = proxy_cdp(&mut reader, writer, &api, &attach);
+    api.cdp_detach(&attach);
+    jx_core::log::info(
+        "jx-api",
+        &format!("CDP client detached from session {}", attach.session_id),
+    );
+    result
+}
+
+fn proxy_cdp(
+    reader: &mut BufReader<TcpStream>,
+    writer: TcpStream,
+    api: &Arc<Api>,
+    attach: &crate::router::CdpAttach,
+) -> JxResult<()> {
+    use std::io::Write as _;
+    use std::sync::mpsc;
+
+    let mut upstream =
+        jx_cdp::ws::WebSocket::connect(attach.addr, &attach.path, Duration::from_secs(5))?;
+    upstream.set_read_timeout(Some(Duration::from_millis(5)))?;
+
+    // One upstream thread owns the Chromium socket (reads and writes),
+    // so frames can never interleave; the client loop feeds it through
+    // a channel. Client-bound writes share a mutex with the pongs and
+    // synthetic errors the client loop writes itself.
+    let client_writer = Arc::new(std::sync::Mutex::new(writer));
+    let (to_upstream, from_client) = mpsc::channel::<String>();
+    let upstream_writer = Arc::clone(&client_writer);
+    let upstream_thread = std::thread::spawn(move || {
+        loop {
+            match from_client.try_recv() {
+                Ok(msg) => {
+                    if upstream.send_text(&msg).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            match upstream.read_text() {
+                Ok(Some(msg)) => {
+                    let mut w = upstream_writer.lock().unwrap_or_else(|e| e.into_inner());
+                    if ws::write_text(&mut *w, &msg).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) if e.kind == ErrorKind::Timeout => {}
+                Err(_) => break,
+            }
+        }
+        upstream.close();
+        // Wake the client loop: Chromium is gone or the client left.
+        if let Ok(w) = upstream_writer.lock() {
+            let _ = w.shutdown(std::net::Shutdown::Both);
+        }
+    });
+
+    // Poll with a timeout so a quiet-but-connected client still counts
+    // as activity (no idle suspension mid-connection) and server
+    // shutdown is noticed.
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| jx_core::JxError::io(format!("set timeout: {e}")))?;
+
+    let mut frame_buf: Vec<u8> = Vec::new();
+    let mut fragment: Vec<u8> = Vec::new();
+    let result = (|| -> JxResult<()> {
+        loop {
+            let frame = match ws::read_client_frame_capped(reader, &mut frame_buf, MAX_CDP_MESSAGE)
+            {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return Ok(()),
+                Err(e) if e.kind == ErrorKind::Timeout => {
+                    if shutdown_requested() {
+                        return Ok(());
+                    }
+                    api.cdp_touch(&attach.session_id);
+                    continue;
+                }
+                Err(_) => return Ok(()),
+            };
+            match frame.opcode {
+                0x8 => return Ok(()), // close
+                0x9 => {
+                    // Ping -> pong with the same payload.
+                    let pong = ws::encode_server_frame(0xA, &frame.payload);
+                    let mut w = client_writer.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = w.write_all(&pong).and_then(|_| w.flush());
+                }
+                0xA => {} // pong
+                0x0..=0x2 => {
+                    fragment.extend_from_slice(&frame.payload);
+                    if fragment.len() > MAX_CDP_MESSAGE {
+                        return Ok(());
+                    }
+                    if !frame.fin {
+                        continue;
+                    }
+                    let message = String::from_utf8_lossy(&fragment).into_owned();
+                    fragment.clear();
+                    // On a managed session, Browser.close would kill a
+                    // browser other callers may still be using; the
+                    // session lifecycle belongs to the REST API there.
+                    // Ephemeral sessions may close their browser, as
+                    // Browserless clients expect.
+                    if !attach.close_on_disconnect {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&message) {
+                            if v.get("method").and_then(|m| m.as_str()) == Some("Browser.close") {
+                                let reply = json!({
+                                    "id": v.get("id").cloned().unwrap_or(json!(0)),
+                                    "error": {
+                                        "code": -32000,
+                                        "message": "Browser.close is disabled on a managed session; DELETE /v1/sessions/{id} instead"
+                                    }
+                                });
+                                let mut w = client_writer.lock().unwrap_or_else(|e| e.into_inner());
+                                let _ = ws::write_text(&mut *w, &reply.to_string());
+                                continue;
+                            }
+                        }
+                    }
+                    if to_upstream.send(message).is_err() {
+                        return Ok(());
+                    }
+                }
+                _ => return Ok(()),
+            }
+        }
+    })();
+
+    drop(to_upstream);
+    if let Ok(w) = client_writer.lock() {
+        let _ = ws::write_close(&mut &*w);
+        let _ = w.shutdown(std::net::Shutdown::Both);
+    }
+    let _ = upstream_thread.join();
+    result
 }

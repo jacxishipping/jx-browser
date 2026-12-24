@@ -31,6 +31,14 @@ pub struct DevToolsTarget {
 pub struct DevToolsVersion {
     #[serde(rename = "Browser", default)]
     pub browser: String,
+    #[serde(rename = "Protocol-Version", default)]
+    pub protocol_version: String,
+    #[serde(rename = "User-Agent", default)]
+    pub user_agent: String,
+    #[serde(rename = "V8-Version", default)]
+    pub v8_version: String,
+    #[serde(rename = "WebKit-Version", default)]
+    pub webkit_version: String,
     #[serde(rename = "webSocketDebuggerUrl", default)]
     pub web_socket_debugger_url: Option<String>,
 }

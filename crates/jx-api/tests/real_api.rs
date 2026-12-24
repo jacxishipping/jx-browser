@@ -77,6 +77,10 @@ impl Drop for ServerHandle {
 
 /// Bind on port 0 and start the server on a background thread.
 fn start_server(b: Browser, token: Option<&str>) -> ServerHandle {
+    start_server_cdp(b, token, false)
+}
+
+fn start_server_cdp(b: Browser, token: Option<&str>, cdp: bool) -> ServerHandle {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let addr = listener.local_addr().expect("addr");
     let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -84,6 +88,7 @@ fn start_server(b: Browser, token: Option<&str>) -> ServerHandle {
         addr,
         token: token.map(str::to_string),
         shutdown: Some(shutdown.clone()),
+        cdp_endpoint_enabled: cdp,
     };
     std::thread::spawn(move || {
         let _ = serve_on(b, listener, cfg);
@@ -461,4 +466,227 @@ fn websocket_requires_token() {
     stream.read_to_end(&mut raw).unwrap();
     let text = String::from_utf8_lossy(&raw).to_string();
     assert!(text.starts_with("HTTP/1.1 403"), "{text}");
+}
+
+/// One CDP call over the proxy; skips events until the reply id matches.
+fn cdp_call(
+    ws: &mut jx_cdp::ws::WebSocket,
+    id: u64,
+    method: &str,
+    params: serde_json::Value,
+    session_id: Option<&str>,
+) -> serde_json::Value {
+    let mut msg = serde_json::json!({ "id": id, "method": method, "params": params });
+    if let Some(sid) = session_id {
+        msg["sessionId"] = serde_json::json!(sid);
+    }
+    ws.send_text(&msg.to_string()).expect("cdp send");
+    loop {
+        let text = ws
+            .read_text()
+            .expect("cdp read")
+            .expect("cdp connection stays open");
+        let v: serde_json::Value = serde_json::from_str(&text).expect("cdp json");
+        if v.get("id").and_then(|i| i.as_u64()) == Some(id) {
+            return v;
+        }
+    }
+}
+
+fn session_count(addr: SocketAddr) -> usize {
+    let (status, body) = request(addr, "GET", "/v1/sessions", Some(TOKEN), None);
+    assert_eq!(status, 200, "{body}");
+    serde_json::from_str::<serde_json::Value>(&body)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .len()
+}
+
+fn wait_sessions(addr: SocketAddr, want: usize) {
+    for _ in 0..50 {
+        if session_count(addr) == want {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("sessions did not reach {want}");
+}
+
+#[test]
+fn cdp_endpoint_disabled_by_default() {
+    let Some(b) = browser("cdp-off") else { return };
+    let server = start_server(b, Some(TOKEN));
+    let (status, body) = request(
+        server.addr,
+        "GET",
+        &format!("/json/version?token={TOKEN}"),
+        None,
+        None,
+    );
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("cdp_endpoint_enabled"), "{body}");
+}
+
+#[test]
+fn cdp_proxy_browserless_flow() {
+    let Some(b) = browser("cdp-flow") else { return };
+    let server = start_server_cdp(b, Some(TOKEN), true);
+    let addr = server.addr;
+
+    // Puppeteer-style: connect straight to /cdp, a session launches.
+    let mut ws = jx_cdp::ws::WebSocket::connect(
+        addr,
+        &format!("/cdp?token={TOKEN}"),
+        Duration::from_secs(10),
+    )
+    .expect("cdp connect");
+    ws.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+
+    let version = cdp_call(
+        &mut ws,
+        1,
+        "Browser.getVersion",
+        serde_json::json!({}),
+        None,
+    );
+    assert!(
+        version["result"]["product"]
+            .as_str()
+            .is_some_and(|p| p.contains("Chrome") || p.contains("Chromium")),
+        "{version}"
+    );
+    let targets = cdp_call(&mut ws, 2, "Target.getTargets", serde_json::json!({}), None);
+    let target_id = targets["result"]["targetInfos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["type"] == "page")
+        .expect("page target")["targetId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let attach = cdp_call(
+        &mut ws,
+        3,
+        "Target.attachToTarget",
+        serde_json::json!({ "targetId": target_id, "flatten": true }),
+        None,
+    );
+    let sid = attach["result"]["sessionId"].as_str().unwrap().to_string();
+    cdp_call(&mut ws, 4, "Page.enable", serde_json::json!({}), Some(&sid));
+    let nav = cdp_call(
+        &mut ws,
+        5,
+        "Page.navigate",
+        serde_json::json!({ "url": "data:text/html,<title>cdp-ok</title><h1>hi</h1>" }),
+        Some(&sid),
+    );
+    assert!(nav["result"]["frameId"].is_string(), "{nav}");
+    // Poll until the data page commits.
+    let mut title = String::new();
+    for i in 0..50 {
+        let eval = cdp_call(
+            &mut ws,
+            100 + i,
+            "Runtime.evaluate",
+            serde_json::json!({ "expression": "document.title", "returnByValue": true }),
+            Some(&sid),
+        );
+        title = eval["result"]["result"]["value"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        if title == "cdp-ok" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(title, "cdp-ok");
+    assert_eq!(session_count(addr), 1);
+
+    // Disconnect closes the ephemeral session (Browserless semantics).
+    ws.close();
+    wait_sessions(addr, 0);
+}
+
+#[test]
+fn cdp_json_version_and_managed_attach() {
+    let Some(b) = browser("cdp-json") else { return };
+    let server = start_server_cdp(b, Some(TOKEN), true);
+    let addr = server.addr;
+
+    // Playwright connectOverCDP discovery.
+    let (status, body) = request(
+        addr,
+        "GET",
+        &format!("/json/version?token={TOKEN}"),
+        None,
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let ws_url = v["webSocketDebuggerUrl"].as_str().unwrap().to_string();
+    assert!(
+        ws_url.contains("/v1/sessions/") && ws_url.contains("/cdp?token="),
+        "{ws_url}"
+    );
+    assert!(v["Browser"].as_str().is_some_and(|b| !b.is_empty()));
+    let path = ws_url
+        .strip_prefix("ws://")
+        .and_then(|rest| rest.find('/').map(|i| &rest[i..]))
+        .unwrap()
+        .to_string();
+    let mut ws =
+        jx_cdp::ws::WebSocket::connect(addr, &path, Duration::from_secs(10)).expect("connect");
+    ws.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let version = cdp_call(
+        &mut ws,
+        1,
+        "Browser.getVersion",
+        serde_json::json!({}),
+        None,
+    );
+    assert!(version["result"]["product"].is_string(), "{version}");
+    ws.close();
+    wait_sessions(addr, 0);
+
+    // Managed session: attach, Browser.close is refused, session lives.
+    let (status, body) = request(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(r#"{"owner":"api-client","permission":"ADMIN"}"#),
+    );
+    assert_eq!(status, 201, "{body}");
+    let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut ws = jx_cdp::ws::WebSocket::connect(
+        addr,
+        &format!("/v1/sessions/{id}/cdp?token={TOKEN}"),
+        Duration::from_secs(10),
+    )
+    .expect("attach");
+    ws.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let reply = cdp_call(&mut ws, 1, "Browser.close", serde_json::json!({}), None);
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("managed session")),
+        "{reply}"
+    );
+    ws.close();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(session_count(addr), 1, "managed session survives detach");
+    let (status, _) = request(
+        addr,
+        "DELETE",
+        &format!("/v1/sessions/{id}"),
+        Some(TOKEN),
+        None,
+    );
+    assert_eq!(status, 200);
 }

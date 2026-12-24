@@ -8,12 +8,16 @@
 use crate::events::EventBus;
 use crate::http::{Request, Response};
 use jx_core::{
-    ElementType, InteractiveQuery, JxError, JxResult, Locator, ScreenshotOptions, SessionId,
+    BrowserMode, ElementType, InteractiveQuery, JxError, JxResult, Locator, Permission,
+    ScreenshotOptions, SessionId,
 };
 use jx_permission::guard::Operation;
 use jx_session::browser::Browser;
 use jx_session::SessionHandle;
 use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::sync::Mutex;
 use std::time::Instant;
 
 /// The built-in live viewer, served at `/`.
@@ -27,6 +31,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The API application: one browser plus auth and events.
 pub struct Api {
     browser: Browser,
+    /// Raw CDP proxy endpoints enabled (operator opt-in; see config).
+    cdp_enabled: bool,
+    /// Sessions created by `/json/version` that close when their CDP
+    /// WebSocket disconnects (Browserless semantics).
+    ephemeral_cdp: Mutex<HashSet<String>>,
     /// Required bearer token; `None` disables auth (loopback dev only).
     token: Option<String>,
     events: EventBus,
@@ -34,9 +43,11 @@ pub struct Api {
 }
 
 impl Api {
-    pub fn new(browser: Browser, token: Option<String>) -> Self {
+    pub fn new(browser: Browser, token: Option<String>, cdp_enabled: bool) -> Self {
         Self {
             browser,
+            cdp_enabled,
+            ephemeral_cdp: Mutex::new(HashSet::new()),
             token,
             events: EventBus::new(),
             started: Instant::now(),
@@ -142,6 +153,25 @@ impl Api {
             return Ok(resp);
         }
 
+        // Browserless-compatible discovery. `/json/version` launches an
+        // ephemeral session and returns the CDP WebSocket URL for it
+        // (Playwright `connectOverCDP`, Puppeteer `browserURL`).
+        if segs.as_slice() == ["json", "version"] {
+            if req.method != "GET" {
+                return Ok(method_not_allowed("GET"));
+            }
+            self.authorize_cdp(req)?;
+            return self.cdp_version(req);
+        }
+        if segs.as_slice() == ["json", "list"] {
+            self.authorize_cdp(req)?;
+            return Ok(Response::error(
+                501,
+                "unsupported",
+                "target listing is per-session; connect to /cdp or /json/version and use Target.getTargets",
+            ));
+        }
+
         if segs.first() != Some(&"v1") {
             return Ok(Response::error(404, "not_found", "no such route"));
         }
@@ -176,7 +206,19 @@ impl Api {
                         .unwrap_or(&agent)
                         .to_string();
                     validate_owner(&owner)?;
-                    let handle = self.browser.new_session(&owner)?;
+                    let mode = match body.get("mode").and_then(Value::as_str) {
+                        Some(m) => BrowserMode::parse(m).ok_or_else(|| {
+                            JxError::invalid_argument(format!("unknown mode {m}"))
+                        })?,
+                        None => self.browser.handle.default_mode,
+                    };
+                    let permission = match body.get("permission").and_then(Value::as_str) {
+                        Some(p) => Permission::parse(p).ok_or_else(|| {
+                            JxError::invalid_argument(format!("unknown permission {p}"))
+                        })?,
+                        None => Permission::Interact,
+                    };
+                    let handle = self.browser.new_session_with(&owner, mode, permission)?;
                     let info = handle.lock().unwrap_or_else(|e| e.into_inner()).info();
                     self.events
                         .publish(json!({"event": "session.created", "session_id": info.id}));
@@ -511,13 +553,28 @@ impl Api {
     }
 
     pub(crate) fn authorize(&self, req: &Request) -> JxResult<()> {
+        self.authorize_inner(req, false)
+    }
+
+    /// Auth for the raw CDP endpoints. Browserless clients pass the
+    /// credential as `?token=` on `/cdp` and `/json/version` (they
+    /// cannot always set headers), so the query form is accepted here
+    /// even on the plain-HTTP discovery route. Prefer the header:
+    /// query strings leak into proxy logs.
+    pub(crate) fn authorize_cdp(&self, req: &Request) -> JxResult<()> {
+        self.ensure_cdp_enabled()?;
+        self.check_host_origin(req)?;
+        self.authorize_inner(req, true)
+    }
+
+    fn authorize_inner(&self, req: &Request, allow_query: bool) -> JxResult<()> {
         let Some(expected) = &self.token else {
             return Ok(());
         };
         // Header first. A query parameter is accepted only on WebSocket
         // upgrades (browser clients cannot set headers there); on plain
         // HTTP routes it would leak the token into logs and history.
-        let query_token = if req.is_websocket_upgrade() {
+        let query_token = if allow_query || req.is_websocket_upgrade() {
             req.query("token")
         } else {
             None
@@ -539,6 +596,166 @@ impl Api {
     pub(crate) fn session(&self, id: &str, op: Operation, agent: &str) -> JxResult<SessionHandle> {
         let sid = parse_session_id(id)?;
         self.browser.get(&sid, agent, op)
+    }
+
+    fn ensure_cdp_enabled(&self) -> JxResult<()> {
+        if self.cdp_enabled {
+            Ok(())
+        } else {
+            Err(JxError::permission_denied(
+                "raw CDP endpoint is disabled; set cdp_endpoint_enabled in config to enable it",
+            ))
+        }
+    }
+
+    /// Fresh session for a `/cdp` connection (Browserless semantics:
+    /// connect launches, disconnect closes).
+    pub(crate) fn cdp_new(&self, agent: &str) -> JxResult<CdpAttach> {
+        self.ensure_cdp_enabled()?;
+        let owner = if validate_owner(agent).is_ok() {
+            agent
+        } else {
+            "cdp-client"
+        };
+        let handle = self.browser.new_session_with(
+            owner,
+            self.browser.handle.default_mode,
+            Permission::Admin,
+        )?;
+        let mut session = handle.lock().unwrap_or_else(|e| e.into_inner());
+        let (addr, path) = session.cdp_browser_endpoint()?;
+        session.set_fetch_interception(false);
+        let session_id = session.id.clone();
+        drop(session);
+        self.events.publish(json!({
+            "event": "session.created", "session_id": session_id.as_str(), "via": "cdp"
+        }));
+        Ok(CdpAttach {
+            session_id,
+            addr,
+            path,
+            close_on_disconnect: true,
+        })
+    }
+
+    /// Attach to an existing session's Chromium. The API credential is
+    /// the tenant boundary; when the caller identifies with `x-agent`
+    /// it must own the session (same rule as DELETE). Ephemeral
+    /// `/json/version` sessions close on disconnect; managed sessions
+    /// stay alive and get Fetch interception back.
+    pub(crate) fn cdp_attach(&self, id: &str, caller: Option<&str>) -> JxResult<CdpAttach> {
+        self.ensure_cdp_enabled()?;
+        let sid = parse_session_id(id)?;
+        let owner = self
+            .browser
+            .owner_of(&sid)
+            .ok_or_else(|| JxError::not_found(format!("no session {id}")))?;
+        if let Some(caller) = caller {
+            if caller != owner {
+                return Err(JxError::permission_denied(format!(
+                    "session {id} belongs to {owner}, not {caller}"
+                )));
+            }
+        }
+        // Resumes a suspended session and fails if the process died.
+        let handle = self.browser.get(&sid, &owner, Operation::GetStatus)?;
+        let mut session = handle.lock().unwrap_or_else(|e| e.into_inner());
+        let (addr, path) = session.cdp_browser_endpoint()?;
+        session.set_fetch_interception(false);
+        drop(session);
+        let close_on_disconnect = self
+            .ephemeral_cdp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        Ok(CdpAttach {
+            session_id: sid,
+            addr,
+            path,
+            close_on_disconnect,
+        })
+    }
+
+    /// End a CDP attachment: close ephemeral/fresh sessions, restore
+    /// Fetch interception on managed ones.
+    pub(crate) fn cdp_detach(&self, attach: &CdpAttach) {
+        if attach.close_on_disconnect {
+            let _ = self
+                .browser
+                .close_session(&attach.session_id, std::time::Duration::from_secs(5));
+            self.events.publish(json!({
+                "event": "session.closed",
+                "session_id": attach.session_id.as_str(),
+                "via": "cdp"
+            }));
+        } else if let Some(handle) = self.browser.handle_of(&attach.session_id) {
+            if let Ok(mut session) = handle.try_lock() {
+                session.set_fetch_interception(true);
+            }
+        }
+    }
+
+    /// Keep a CDP-driven session from looking idle to the reaper while
+    /// its client is connected but quiet.
+    pub(crate) fn cdp_touch(&self, id: &SessionId) {
+        if let Some(handle) = self.browser.handle_of(id) {
+            if let Ok(mut session) = handle.try_lock() {
+                session.touch();
+            }
+        }
+    }
+
+    /// `GET /json/version`: launch an ephemeral session and report its
+    /// version payload with our proxy URL as `webSocketDebuggerUrl`.
+    fn cdp_version(&self, req: &Request) -> JxResult<Response> {
+        let agent = req.header("x-agent").unwrap_or("cdp-client");
+        let owner = if validate_owner(agent).is_ok() {
+            agent
+        } else {
+            "cdp-client"
+        };
+        let handle = self.browser.new_session_with(
+            owner,
+            self.browser.handle.default_mode,
+            Permission::Admin,
+        )?;
+        let (id, version) = {
+            let session = handle.lock().unwrap_or_else(|e| e.into_inner());
+            (session.id.clone(), session.devtools_version()?)
+        };
+        {
+            let mut ephemeral = self.ephemeral_cdp.lock().unwrap_or_else(|e| e.into_inner());
+            // Drop marks for sessions that died before connecting.
+            ephemeral.retain(|sid| {
+                SessionId::parse(sid)
+                    .is_some_and(|parsed| self.browser.handle_of(&parsed).is_some())
+            });
+            ephemeral.insert(id.as_str().to_string());
+        }
+        let host = req.header("host").unwrap_or("127.0.0.1");
+        // Puppeteer `browserURL` connects to the returned URL without
+        // extra headers; echo a query credential back when one was used.
+        let query = match req.query("token") {
+            Some(t) => format!("?token={t}"),
+            None => String::new(),
+        };
+        self.events.publish(json!({
+            "event": "session.created", "session_id": id.as_str(), "via": "cdp"
+        }));
+        Ok(Response::json(
+            200,
+            &json!({
+                "Browser": version.browser,
+                "Protocol-Version": version.protocol_version,
+                "User-Agent": version.user_agent,
+                "V8-Version": version.v8_version,
+                "WebKit-Version": version.webkit_version,
+                "webSocketDebuggerUrl": format!(
+                    "ws://{host}/v1/sessions/{}/cdp{query}",
+                    id.as_str()
+                ),
+            }),
+        ))
     }
 
     /// Start a live screencast for a session's active page.
@@ -582,6 +799,16 @@ impl Api {
         let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
         s.active()?.stop_screencast()
     }
+}
+
+/// A raw CDP attachment: where to proxy, and what to do at the end.
+/// The address is Chromium's loopback DevTools endpoint; it stays
+/// server-side and is never returned to clients.
+pub(crate) struct CdpAttach {
+    pub session_id: SessionId,
+    pub addr: SocketAddr,
+    pub path: String,
+    pub close_on_disconnect: bool,
 }
 
 /// Owner/agent names end up in listings and the viewer; keep them to a

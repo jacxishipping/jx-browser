@@ -109,6 +109,19 @@ coordination, and permission levels are granted by the operator's
 client at launch. Do not share one server between mutually distrustful
 tenants — run one process (and OS user) per tenant.
 
+## Raw CDP endpoint (opt-in)
+
+`cdp_endpoint_enabled` (default off) exposes Browserless-compatible
+`/cdp` + `/json/version` proxying to Chromium's browser-level DevTools
+endpoint for Puppeteer/Playwright clients. A raw CDP client has full
+control of its session — navigation, evaluation, downloads, target
+management — and Fetch SSRF interception is disabled while attached,
+so the network policy does not protect that session. It is
+trusted-operator mode: same credential as the REST API, ephemeral
+sessions closed on disconnect, `Browser.close` refused on managed
+sessions. Leave it off for agent-facing deployments; agents get the
+permission-scoped MCP/REST surface instead.
+
 ## Configuration trust
 
 Config is read only from the explicit `JX_BROWSER_CONFIG` path; a

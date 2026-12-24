@@ -152,3 +152,51 @@ curl -s -H "Authorization: Bearer $JX_API_TOKEN" \
 curl -s -H "Authorization: Bearer $JX_API_TOKEN" \
      "http://127.0.0.1:8080/v1/sessions/ses_.../compact?format=markdown"
 ```
+
+## Raw CDP endpoint (Browserless-compatible)
+
+Opt-in via `"cdp_endpoint_enabled": true` in config (default off).
+Existing Puppeteer/Playwright code then works against `serve` by
+changing only the endpoint:
+
+```js
+// Puppeteer
+const browser = await puppeteer.connect({
+  browserWSEndpoint: "ws://127.0.0.1:8080/cdp?token=$JX_API_TOKEN",
+});
+// or discovery style:
+const browser2 = await puppeteer.connect({
+  browserURL: "http://127.0.0.1:8080?token=$JX_API_TOKEN",
+});
+
+// Playwright
+const browser3 = await chromium.connectOverCDP("http://127.0.0.1:8080", {
+  headers: { Authorization: "Bearer $JX_API_TOKEN" },
+});
+```
+
+Semantics:
+
+- `GET /cdp` (WebSocket upgrade) launches a fresh session; disconnect
+  (or `Browser.close`) closes it. `GET /json/version` launches an
+  ephemeral session and returns its `webSocketDebuggerUrl` at
+  `/v1/sessions/{id}/cdp`; that session likewise closes on disconnect.
+  Connect promptly — an unconnected ephemeral session is subject to
+  idle suspension/reaping like any other.
+- `GET /v1/sessions/{id}/cdp` attaches to a managed session (create it
+  via `POST /v1/sessions`, optionally with `"mode"`/`"permission"`).
+  The session survives disconnect; `Browser.close` is refused there —
+  `DELETE` the session instead. With `x-agent` set, the caller must
+  own the session.
+- Auth is the API credential, as `Authorization: Bearer` or, for
+  Browserless-style clients, `?token=` on these routes only. Prefer
+  the header; query strings leak into proxy logs.
+- Messages up to 64 MiB are proxied verbatim to Chromium's
+  browser-level DevTools endpoint. Playwright's own protocol
+  (`chromium.connect()`, non-CDP) is not supported.
+
+**Security:** raw CDP is full control of the session, and Fetch SSRF
+interception is disabled while a CDP client is attached (two Fetch
+clients on one target would stall each other). Treat the credential
+as browser-admin, keep the endpoint off unless you need Puppeteer/
+Playwright compatibility, and terminate TLS in front off-loopback.

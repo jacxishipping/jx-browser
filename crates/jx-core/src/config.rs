@@ -149,6 +149,14 @@ pub struct BrowserConfig {
     /// Extra Chromium switches.
     #[serde(default)]
     pub extra_args: Vec<String>,
+    /// Expose the Browserless-compatible raw CDP endpoint (`/cdp`,
+    /// `/json/version`, `/v1/sessions/{id}/cdp`) on the REST server.
+    /// Default off: a raw CDP client has full control of its session
+    /// and the SSRF Fetch interception is disabled for that session
+    /// while attached, so this is an explicit operator opt-in for
+    /// trusted Puppeteer/Playwright clients.
+    #[serde(default)]
+    pub cdp_endpoint_enabled: bool,
 }
 
 impl Default for BrowserConfig {
@@ -162,6 +170,7 @@ impl Default for BrowserConfig {
             action_timeout_ms: default_action_timeout(),
             data_dir: None,
             extra_args: Vec::new(),
+            cdp_endpoint_enabled: false,
         }
     }
 }

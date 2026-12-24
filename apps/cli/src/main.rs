@@ -535,7 +535,14 @@ fn serve(args: &[String]) -> JxResult<ExitCode> {
              pass --token or set JX_API_TOKEN",
         ));
     }
+    if cfg.cdp_endpoint_enabled {
+        jx_core::log::warn(
+            "jx-browser",
+            "raw CDP endpoint enabled (/cdp, /json/version): CDP clients have full              control of their session and SSRF interception is off while attached;              keep the API credential secret and terminate TLS in front",
+        );
+    }
     install_shutdown_handlers();
+    let cdp_endpoint_enabled = cfg.cdp_endpoint_enabled;
     let browser = make_browser(&cfg)?;
     jx_api::serve(
         browser,
@@ -543,6 +550,7 @@ fn serve(args: &[String]) -> JxResult<ExitCode> {
             addr,
             token,
             shutdown: None,
+            cdp_endpoint_enabled,
         },
     )
     .map(|_| ExitCode::SUCCESS)

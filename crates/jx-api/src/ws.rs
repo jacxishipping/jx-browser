@@ -52,8 +52,9 @@ pub fn upgrade_response(req: &crate::http::Request) -> JxResult<Response> {
 pub fn write_upgrade(stream: &mut impl Write, resp: &Response) -> std::io::Result<()> {
     let mut out = Vec::new();
     out.extend_from_slice(b"HTTP/1.1 101 Switching Protocols\r\n");
-    out.extend_from_slice(b"Upgrade: websocket\r\n");
-    out.extend_from_slice(b"Connection: Upgrade\r\n");
+    // Upgrade/Connection/Sec-WebSocket-Accept all come from
+    // upgrade_response; writing them twice makes strict clients
+    // (Node `ws`, i.e. Puppeteer) reject the handshake.
     for (name, value) in &resp.headers {
         out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
@@ -67,6 +68,8 @@ pub fn write_upgrade(stream: &mut impl Write, resp: &Response) -> std::io::Resul
 pub struct ClientFrame {
     /// Raw opcode (0x1 text, 0x8 close, 0x9 ping, 0xA pong, ...).
     pub opcode: u8,
+    /// Final fragment of the message.
+    pub fin: bool,
     pub payload: Vec<u8>,
 }
 
@@ -92,8 +95,19 @@ pub fn read_client_frame(
     reader: &mut impl Read,
     buf: &mut Vec<u8>,
 ) -> JxResult<Option<ClientFrame>> {
+    read_client_frame_capped(reader, buf, MAX_FRAME)
+}
+
+/// Like [`read_client_frame`] with a caller-chosen frame cap. The CDP
+/// proxy needs far more than the 1 MiB control-channel cap (large
+/// `Runtime.evaluate` results, screenshots).
+pub fn read_client_frame_capped(
+    reader: &mut impl Read,
+    buf: &mut Vec<u8>,
+    max_frame: usize,
+) -> JxResult<Option<ClientFrame>> {
     loop {
-        if let Some(frame) = try_parse_frame(buf)? {
+        if let Some(frame) = try_parse_frame(buf, max_frame)? {
             return Ok(Some(frame));
         }
         let mut chunk = [0u8; 8192];
@@ -106,7 +120,7 @@ pub fn read_client_frame(
             }
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
-                if buf.len() > MAX_FRAME + 14 {
+                if buf.len() > max_frame + 14 {
                     return Err(JxError::protocol("WebSocket frame too large"));
                 }
             }
@@ -127,7 +141,7 @@ pub fn read_client_frame(
 
 /// Parse one complete frame from the front of `buf`, consuming it.
 /// `Ok(None)` means more bytes are needed.
-fn try_parse_frame(buf: &mut Vec<u8>) -> JxResult<Option<ClientFrame>> {
+fn try_parse_frame(buf: &mut Vec<u8>, max_frame: usize) -> JxResult<Option<ClientFrame>> {
     if buf.len() < 2 {
         return Ok(None);
     }
@@ -158,13 +172,13 @@ fn try_parse_frame(buf: &mut Vec<u8>) -> JxResult<Option<ClientFrame>> {
             return Ok(None);
         }
         let raw = u64::from_be_bytes(buf[offset..offset + 8].try_into().unwrap());
-        if raw > MAX_FRAME as u64 {
+        if raw > max_frame as u64 {
             return Err(JxError::protocol(format!("frame too large: {raw} bytes")));
         }
         len = raw as usize;
         offset += 8;
     }
-    if len > MAX_FRAME {
+    if len > max_frame {
         return Err(JxError::protocol(format!("frame too large: {len} bytes")));
     }
     // Control frames must be unfragmented and at most 125 bytes (RFC 6455).
@@ -181,7 +195,11 @@ fn try_parse_frame(buf: &mut Vec<u8>) -> JxResult<Option<ClientFrame>> {
         *b ^= mask[i % 4];
     }
     buf.drain(..offset + len);
-    Ok(Some(ClientFrame { opcode, payload }))
+    Ok(Some(ClientFrame {
+        opcode,
+        fin,
+        payload,
+    }))
 }
 
 /// Send a text frame.
@@ -281,6 +299,37 @@ mod tests {
         assert_eq!(long[1], 126);
         assert_eq!(u16::from_be_bytes([long[2], long[3]]) as usize, 300);
         assert_eq!(long.len(), 4 + 300);
+    }
+
+    #[test]
+    fn upgrade_response_has_single_upgrade_header() {
+        // Duplicate Upgrade headers make Node `ws` (Puppeteer) reject
+        // the handshake with "Invalid Upgrade header".
+        let req = crate::http::Request {
+            method: "GET".to_string(),
+            path: "/cdp".to_string(),
+            query_string: String::new(),
+            headers: [
+                ("host".to_string(), "localhost".to_string()),
+                ("upgrade".to_string(), "websocket".to_string()),
+                ("connection".to_string(), "Upgrade".to_string()),
+                (
+                    "sec-websocket-key".to_string(),
+                    "dGhlIHNhbXBsZSBub25jZQ==".to_string(),
+                ),
+                ("sec-websocket-version".to_string(), "13".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            body: Vec::new(),
+        };
+        let resp = upgrade_response(&req).unwrap();
+        let mut out = Vec::new();
+        write_upgrade(&mut out, &resp).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.matches("Upgrade:").count(), 1, "{text}");
+        assert_eq!(text.matches("Connection:").count(), 1, "{text}");
+        assert!(text.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
     }
 
     fn hex(bytes: &[u8]) -> String {

@@ -179,8 +179,10 @@ impl Session {
         Ok(self.pages.last().expect("just pushed"))
     }
 
-    /// Connect to the browser-level CDP endpoint (Target/Browser domains).
-    fn browser_conn(&self) -> JxResult<CdpConnection> {
+    /// Browser-level DevTools endpoint (address + WS path) for this
+    /// session's Chromium. Used by the raw CDP proxy; the address is
+    /// loopback and must never be handed to clients directly.
+    pub fn cdp_browser_endpoint(&self) -> JxResult<(std::net::SocketAddr, String)> {
         let addr = self.process.addr();
         let browser_ws = jx_cdp::http::version(addr, Duration::from_secs(5))?
             .web_socket_debugger_url
@@ -192,6 +194,27 @@ impl Session {
             .and_then(|rest| rest.find('/').map(|i| &rest[i..]))
             .ok_or_else(|| JxError::new(ErrorKind::Protocol, "unsupported browser ws url"))?
             .to_string();
+        Ok((addr, path))
+    }
+
+    /// This Chromium's `/json/version` payload (for the
+    /// Browserless-compatible discovery endpoint).
+    pub fn devtools_version(&self) -> JxResult<jx_cdp::http::DevToolsVersion> {
+        jx_cdp::http::version(self.process.addr(), Duration::from_secs(5))
+    }
+
+    /// Enable/disable Fetch SSRF interception on every page we hold a
+    /// connection to. Best effort per page: tabs the external CDP
+    /// client opened/closed are not in our list.
+    pub fn set_fetch_interception(&mut self, enabled: bool) {
+        for page in &mut self.pages {
+            let _ = page.set_fetch_interception(enabled);
+        }
+    }
+
+    /// Connect to the browser-level CDP endpoint (Target/Browser domains).
+    fn browser_conn(&self) -> JxResult<CdpConnection> {
+        let (addr, path) = self.cdp_browser_endpoint()?;
         CdpConnection::connect(addr, &path, Duration::from_secs(5))
     }
 

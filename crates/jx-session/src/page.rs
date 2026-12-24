@@ -115,6 +115,26 @@ impl Page {
         Ok(())
     }
 
+    /// Enable/disable Fetch-domain SSRF interception on this page.
+    ///
+    /// Disabled while a raw CDP client (Browserless-compatible
+    /// endpoint) drives the session: two Fetch clients on one target
+    /// would each have to continue every paused request, and our
+    /// connection only pumps during agent calls, so the external
+    /// client's navigation would stall. Raw CDP mode is therefore
+    /// trusted-operator mode without policy interception.
+    pub fn set_fetch_interception(&mut self, enabled: bool) -> JxResult<()> {
+        if enabled {
+            self.conn.call(
+                "Fetch.enable",
+                json!({ "patterns": [{ "urlPattern": "*" }] }),
+            )?;
+        } else {
+            self.conn.call("Fetch.disable", json!({}))?;
+        }
+        Ok(())
+    }
+
     // ----- Navigation -----
 
     /// Navigate and wait for the load event. Rejects URLs the policy blocks.

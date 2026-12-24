@@ -5,6 +5,21 @@ workspace and both SDKs; bump them together (workspace `Cargo.toml`,
 `packages/typescript-sdk/package.json`, `packages/shared-types/package.json`,
 `packages/python-sdk/pyproject.toml`, and the SDK `clientInfo` strings).
 
+## [Unreleased]
+
+- Browserless-compatible raw CDP endpoint (opt-in
+  `cdp_endpoint_enabled`, default off): `GET /cdp` launches an
+  ephemeral session per WebSocket connection, `GET /json/version`
+  discovery for Playwright `connectOverCDP` / Puppeteer `browserURL`,
+  `GET /v1/sessions/{id}/cdp` attaches to a managed session
+  (`Browser.close` refused there). Verified with real Puppeteer
+  (`connect` both styles) and Playwright (`connectOverCDP`) clients.
+  Raw CDP is full session control and Fetch SSRF interception is
+  disabled while attached; see `docs/api/rest.md`.
+- Fixed duplicate `Upgrade`/`Connection` headers in WebSocket
+  handshakes, which strict clients (Node `ws`) reject.
+- `POST /v1/sessions` accepts optional `mode` and `permission`.
+
 ## [0.2.0] - 2026-12-24
 
 Production-hardening release. No new agent-facing tools; the work is

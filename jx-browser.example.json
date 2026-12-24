@@ -23,5 +23,6 @@
   "navigation_timeout_ms": 30000,
   "action_timeout_ms": 10000,
   "data_dir": null,
-  "extra_args": []
+  "extra_args": [],
+  "cdp_endpoint_enabled": false
 }
