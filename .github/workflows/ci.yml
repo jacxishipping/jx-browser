@@ -20,7 +20,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   # Pin Chrome for Testing; bump deliberately, not implicitly.
-  CFT_VERSION: "131.0.6778.204"
+  CFT_VERSION: "159.0.8154.112"
 
 jobs:
   rust:
@@ -60,7 +60,7 @@ jobs:
       - name: Test
         # Linux: real-Chromium tests must run (JX_REQUIRE_BROWSER=1).
         # Windows/macOS: browser tests skip; unit tests still gate.
-        run: cargo test --workspace
+        run: cargo test --workspace -- --test-threads=2
 
   msrv:
     runs-on: runcloud-standard-4
@@ -74,6 +74,7 @@ jobs:
     runs-on: runcloud-standard-4
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
