@@ -55,6 +55,17 @@ jobs:
           echo "JX_HEADLESS_SHELL=/tmp/chrome-headless-shell-linux64/chrome-headless-shell" >> "$GITHUB_ENV"
           echo "JX_BROWSER_NO_SANDBOX=1" >> "$GITHUB_ENV"
           echo "JX_REQUIRE_BROWSER=1" >> "$GITHUB_ENV"
+      - name: Chromium launch check (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          "$JX_BROWSER_EXECUTABLE" --version || echo "::error::chrome --version failed"
+          "$JX_HEADLESS_SHELL" --version || echo "::error::headless-shell --version failed"
+          ldd "$JX_HEADLESS_SHELL" 2>/dev/null | grep "not found" |
+            while IFS= read -r line; do echo "::error::missing lib: $line"; done || true
+          timeout 30 "$JX_HEADLESS_SHELL" --no-sandbox --dump-dom about:blank >/dev/null 2>/tmp/chrome-err.log ||
+            { echo "::error::headless-shell launch failed:"; head -20 /tmp/chrome-err.log |
+              while IFS= read -r line; do echo "::error::$line"; done; }
       - name: Build (MCP e2e drives the debug binary)
         run: cargo build --workspace
       - name: Test
@@ -64,7 +75,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --workspace -- --test-threads=2 2>&1 | tee /tmp/cargo-test.log || {
-            grep -E "FAILED|panicked at|failures:$" -A 6 /tmp/cargo-test.log | head -60 |
+            grep -E "FAILED|panicked at" -B 2 -A 10 /tmp/cargo-test.log | head -80 |
               while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           }
@@ -114,6 +125,7 @@ jobs:
           echo "JX_HEADLESS_SHELL=/tmp/chrome-headless-shell-linux64/chrome-headless-shell" >> "$GITHUB_ENV"
           echo "JX_BROWSER_NO_SANDBOX=1" >> "$GITHUB_ENV"
       - run: cargo build -p jx-browser
+      - run: echo "${{ github.workspace }}/target/debug" >> "$GITHUB_PATH"
       - shell: bash
         run: |
           set -o pipefail
@@ -123,8 +135,6 @@ jobs:
             exit 1
           }
         working-directory: packages/typescript-sdk
-        env:
-          PATH: ${{ github.workspace }}/target/debug:${{ env.PATH }}
       - name: Package contents
         run: npm run build && npm pack --dry-run
         working-directory: packages/typescript-sdk
@@ -150,6 +160,7 @@ jobs:
           echo "JX_HEADLESS_SHELL=/tmp/chrome-headless-shell-linux64/chrome-headless-shell" >> "$GITHUB_ENV"
           echo "JX_BROWSER_NO_SANDBOX=1" >> "$GITHUB_ENV"
       - run: cargo build -p jx-browser
+      - run: echo "${{ github.workspace }}/target/debug" >> "$GITHUB_PATH"
       - run: pip install -e packages/python-sdk pytest build
       - shell: bash
         run: |
@@ -159,7 +170,5 @@ jobs:
               while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           }
-        env:
-          PATH: ${{ github.workspace }}/target/debug:${{ env.PATH }}
       - name: Package builds
         run: python -m build packages/python-sdk
