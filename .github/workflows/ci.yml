@@ -1,3 +1,8 @@
+# .github/workflows/ci.yml for jacxishipping/jx-browser.
+# Linux jobs run on run.cloud (runcloud-standard-4, per PR #1);
+# Windows/macOS stay GitHub-hosted. TODO: pin actions to full SHAs
+# (dependabot github-actions is configured to keep them updated).
+
 name: CI
 
 on:
@@ -5,16 +10,24 @@ on:
     branches: [master, main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pin Chrome for Testing; bump deliberately, not implicitly.
+  CFT_VERSION: "131.0.6778.204"
 
 jobs:
   rust:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [runcloud-standard-4, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -26,26 +39,105 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Docs
+        run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: Install Chrome for Testing (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cd /tmp
+          curl -fsSLO "https://storage.googleapis.com/chrome-for-testing-public/${CFT_VERSION}/linux64/chrome-linux64.zip"
+          curl -fsSLO "https://storage.googleapis.com/chrome-for-testing-public/${CFT_VERSION}/linux64/chrome-headless-shell-linux64.zip"
+          unzip -q chrome-linux64.zip
+          unzip -q chrome-headless-shell-linux64.zip
+          echo "JX_BROWSER_EXECUTABLE=/tmp/chrome-linux64/chrome" >> "$GITHUB_ENV"
+          echo "JX_HEADLESS_SHELL=/tmp/chrome-headless-shell-linux64/chrome-headless-shell" >> "$GITHUB_ENV"
+          echo "JX_BROWSER_NO_SANDBOX=1" >> "$GITHUB_ENV"
+          echo "JX_REQUIRE_BROWSER=1" >> "$GITHUB_ENV"
+      - name: Build (MCP e2e drives the debug binary)
+        run: cargo build --workspace
       - name: Test
-        # Browser-dependent tests skip when no Chromium is available.
+        # Linux: real-Chromium tests must run (JX_REQUIRE_BROWSER=1).
+        # Windows/macOS: browser tests skip; unit tests still gate.
         run: cargo test --workspace
+
+  msrv:
+    runs-on: runcloud-standard-4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --workspace
+
+  audit:
+    runs-on: runcloud-standard-4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
 
   typescript-sdk:
     runs-on: runcloud-standard-4
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: (cd packages/shared-types && npm install && npm run build)
-      - run: (cd packages/typescript-sdk && npm install && npm run build)
+          cache: npm
+          cache-dependency-path: packages/typescript-sdk/package-lock.json
+      - name: Bundled types in sync with shared-types
+        run: |
+          # types.ts = header + shared-types body from "Execution profile"
+          tail -n +9 packages/typescript-sdk/src/types.ts > /tmp/bundled.ts
+          tail -n +8 packages/shared-types/src/index.ts > /tmp/canonical.ts
+          diff /tmp/bundled.ts /tmp/canonical.ts
+      - name: Install Chrome for Testing
+        run: |
+          cd /tmp
+          curl -fsSLO "https://storage.googleapis.com/chrome-for-testing-public/${CFT_VERSION}/linux64/chrome-linux64.zip"
+          curl -fsSLO "https://storage.googleapis.com/chrome-for-testing-public/${CFT_VERSION}/linux64/chrome-headless-shell-linux64.zip"
+          unzip -q chrome-linux64.zip
+          unzip -q chrome-headless-shell-linux64.zip
+          echo "JX_BROWSER_EXECUTABLE=/tmp/chrome-linux64/chrome" >> "$GITHUB_ENV"
+          echo "JX_HEADLESS_SHELL=/tmp/chrome-headless-shell-linux64/chrome-headless-shell" >> "$GITHUB_ENV"
+          echo "JX_BROWSER_NO_SANDBOX=1" >> "$GITHUB_ENV"
+      - run: cargo build -p jx-browser
+      - run: npm ci && npm test
+        working-directory: packages/typescript-sdk
+        env:
+          PATH: ${{ github.workspace }}/target/debug:${{ env.PATH }}
+      - name: Package contents
+        run: npm run build && npm pack --dry-run
+        working-directory: packages/typescript-sdk
 
   python-sdk:
     runs-on: runcloud-standard-4
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e packages/python-sdk pytest
+          cache: pip
+      - name: Install Chrome for Testing
+        run: |
+          cd /tmp
+          curl -fsSLO "https://storage.googleapis.com/chrome-for-testing-public/${CFT_VERSION}/linux64/chrome-linux64.zip"
+          curl -fsSLO "https://storage.googleapis.com/chrome-for-testing-public/${CFT_VERSION}/linux64/chrome-headless-shell-linux64.zip"
+          unzip -q chrome-linux64.zip
+          unzip -q chrome-headless-shell-linux64.zip
+          echo "JX_BROWSER_EXECUTABLE=/tmp/chrome-linux64/chrome" >> "$GITHUB_ENV"
+          echo "JX_HEADLESS_SHELL=/tmp/chrome-headless-shell-linux64/chrome-headless-shell" >> "$GITHUB_ENV"
+          echo "JX_BROWSER_NO_SANDBOX=1" >> "$GITHUB_ENV"
+      - run: cargo build -p jx-browser
+      - run: pip install -e packages/python-sdk pytest build
       - run: pytest -q packages/python-sdk/tests
+        env:
+          PATH: ${{ github.workspace }}/target/debug:${{ env.PATH }}
+      - name: Package builds
+        run: python -m build packages/python-sdk
