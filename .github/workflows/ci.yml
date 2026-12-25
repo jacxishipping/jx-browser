@@ -43,6 +43,18 @@ jobs:
         run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
+      - name: Install Chromium system libraries (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libnss3 libnspr4 libatk1.0-0t64 \
+            libatk-bridge2.0-0t64 libatspi2.0-0t64 libxcomposite1 \
+            libxdamage1 libxrandr2 libgbm1 libasound2t64 libpango-1.0-0 \
+            libcairo2 2>/dev/null || \
+          sudo apt-get install -y libnss3 libnspr4 libatk1.0-0 \
+            libatk-bridge2.0-0 libatspi2.0-0 libxcomposite1 libxdamage1 \
+            libxrandr2 libgbm1 libasound2 libpango-1.0-0 libcairo2
       - name: Install Chrome for Testing (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -114,6 +126,18 @@ jobs:
           tail -n +9 packages/typescript-sdk/src/types.ts > /tmp/bundled.ts
           tail -n +8 packages/shared-types/src/index.ts > /tmp/canonical.ts
           diff /tmp/bundled.ts /tmp/canonical.ts
+      - name: Install Chromium system libraries (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libnss3 libnspr4 libatk1.0-0t64 \
+            libatk-bridge2.0-0t64 libatspi2.0-0t64 libxcomposite1 \
+            libxdamage1 libxrandr2 libgbm1 libasound2t64 libpango-1.0-0 \
+            libcairo2 2>/dev/null || \
+          sudo apt-get install -y libnss3 libnspr4 libatk1.0-0 \
+            libatk-bridge2.0-0 libatspi2.0-0 libxcomposite1 libxdamage1 \
+            libxrandr2 libgbm1 libasound2 libpango-1.0-0 libcairo2
       - name: Install Chrome for Testing
         run: |
           cd /tmp
@@ -149,6 +173,18 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+      - name: Install Chromium system libraries (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libnss3 libnspr4 libatk1.0-0t64 \
+            libatk-bridge2.0-0t64 libatspi2.0-0t64 libxcomposite1 \
+            libxdamage1 libxrandr2 libgbm1 libasound2t64 libpango-1.0-0 \
+            libcairo2 2>/dev/null || \
+          sudo apt-get install -y libnss3 libnspr4 libatk1.0-0 \
+            libatk-bridge2.0-0 libatspi2.0-0 libxcomposite1 libxdamage1 \
+            libxrandr2 libgbm1 libasound2 libpango-1.0-0 libcairo2
       - name: Install Chrome for Testing
         run: |
           cd /tmp
