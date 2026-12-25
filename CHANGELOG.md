@@ -7,6 +7,8 @@ workspace and both SDKs; bump them together (workspace `Cargo.toml`,
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-25
+
 - Browserless-compatible raw CDP endpoint (opt-in
   `cdp_endpoint_enabled`, default off): `GET /cdp` launches an
   ephemeral session per WebSocket connection, `GET /json/version`

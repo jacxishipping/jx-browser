@@ -18,7 +18,7 @@ Rust core ──► Chromium (headless shell / full) ──► CDP
 
 ## Status
 
-Version `0.2.0`. Everything below is implemented and tested against a
+Version `0.2.1`. Everything below is implemented and tested against a
 real Chromium on Linux (see `CHANGELOG.md`):
 
 | Area | State |

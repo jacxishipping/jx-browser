@@ -110,7 +110,7 @@ class McpClient:
             {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "jx-browser-python", "version": "0.2.0"},
+                "clientInfo": {"name": "jx-browser-python", "version": "0.2.1"},
             },
         )
         self.notify("notifications/initialized")
