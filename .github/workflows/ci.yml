@@ -60,7 +60,14 @@ jobs:
       - name: Test
         # Linux: real-Chromium tests must run (JX_REQUIRE_BROWSER=1).
         # Windows/macOS: browser tests skip; unit tests still gate.
-        run: cargo test --workspace -- --test-threads=2
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace -- --test-threads=2 2>&1 | tee /tmp/cargo-test.log || {
+            grep -E "FAILED|panicked at|failures:$" -A 6 /tmp/cargo-test.log | head -60 |
+              while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
 
   msrv:
     runs-on: runcloud-standard-4
@@ -107,7 +114,14 @@ jobs:
           echo "JX_HEADLESS_SHELL=/tmp/chrome-headless-shell-linux64/chrome-headless-shell" >> "$GITHUB_ENV"
           echo "JX_BROWSER_NO_SANDBOX=1" >> "$GITHUB_ENV"
       - run: cargo build -p jx-browser
-      - run: npm ci && npm test
+      - shell: bash
+        run: |
+          set -o pipefail
+          npm ci && npm test 2>&1 | tee /tmp/npm-test.log || {
+            tail -40 /tmp/npm-test.log |
+              while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
         working-directory: packages/typescript-sdk
         env:
           PATH: ${{ github.workspace }}/target/debug:${{ env.PATH }}
@@ -137,7 +151,14 @@ jobs:
           echo "JX_BROWSER_NO_SANDBOX=1" >> "$GITHUB_ENV"
       - run: cargo build -p jx-browser
       - run: pip install -e packages/python-sdk pytest build
-      - run: pytest -q packages/python-sdk/tests
+      - shell: bash
+        run: |
+          set -o pipefail
+          pytest -q packages/python-sdk/tests 2>&1 | tee /tmp/pytest.log || {
+            tail -40 /tmp/pytest.log |
+              while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
         env:
           PATH: ${{ github.workspace }}/target/debug:${{ env.PATH }}
       - name: Package builds
