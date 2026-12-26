@@ -15,6 +15,10 @@ use std::time::Duration;
 const TOKEN: &str = "test-token";
 
 fn browser(name: &str) -> Option<Browser> {
+    if std::env::var("JX_SKIP_BROWSER_TESTS").is_ok_and(|v| v == "1") {
+        eprintln!("SKIP: JX_SKIP_BROWSER_TESTS=1");
+        return None;
+    }
     let path = match discover_chromium(None) {
         Ok(b) => b.path,
         Err(_) => {

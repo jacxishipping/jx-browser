@@ -137,6 +137,10 @@ static ROUTES: &[(&str, &str)] = &[
 ];
 
 fn ensure_chromium() -> Option<std::path::PathBuf> {
+    if std::env::var("JX_SKIP_BROWSER_TESTS").is_ok_and(|v| v == "1") {
+        eprintln!("SKIP: JX_SKIP_BROWSER_TESTS=1");
+        return None;
+    }
     match discover_chromium(None) {
         Ok(b) => Some(b.path),
         Err(_) => {

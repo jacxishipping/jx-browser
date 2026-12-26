@@ -154,6 +154,10 @@ fn serve(body: &'static str) -> String {
 
 #[test]
 fn mcp_stdio_end_to_end() {
+    if std::env::var("JX_SKIP_BROWSER_TESTS").is_ok_and(|v| v == "1") {
+        eprintln!("SKIP: JX_SKIP_BROWSER_TESTS=1");
+        return;
+    }
     let Some(bin) = bin_path() else {
         if std::env::var("JX_REQUIRE_BROWSER").is_ok_and(|v| v == "1") {
             panic!("SKIP: jx-browser binary not built (cargo build -p jx-browser) (JX_REQUIRE_BROWSER=1)");

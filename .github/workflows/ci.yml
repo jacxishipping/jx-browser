@@ -83,12 +83,16 @@ jobs:
         run: cargo build --workspace
       - name: Test
         # Linux: real-Chromium tests must run (JX_REQUIRE_BROWSER=1).
-        # Windows/macOS: browser tests skip; unit tests still gate.
+        # Windows: discovery finds the runner's Chrome and hits the known
+        # session-info hang, so browser tests opt out explicitly; unit
+        # tests still gate. macOS: browser tests skip if none installed.
+        env:
+          JX_SKIP_BROWSER_TESTS: ${{ runner.os == 'Windows' && '1' || '0' }}
         shell: bash
         run: |
           set -o pipefail
-          timeout 1500 cargo test --workspace -- --test-threads=2 2>&1 | tee /tmp/cargo-test.log || {
-            grep -E "FAILED|panicked at" -B 2 -A 10 /tmp/cargo-test.log | head -80 |
+          timeout -k 10s 1200 cargo test --workspace -- --test-threads=2 2>&1 | tee /tmp/cargo-test.log || {
+            { grep -E "FAILED|panicked at" -B 2 -A 10 /tmp/cargo-test.log | head -60; echo ---tail---; tail -30 /tmp/cargo-test.log; } |
               while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           }

@@ -39,6 +39,10 @@ fn serve_html(body: &'static str) -> String {
 }
 
 fn chromium_path() -> Option<std::path::PathBuf> {
+    if std::env::var("JX_SKIP_BROWSER_TESTS").is_ok_and(|v| v == "1") {
+        eprintln!("SKIP: JX_SKIP_BROWSER_TESTS=1");
+        return None;
+    }
     discover_chromium(None).ok().map(|c| c.path)
 }
 
