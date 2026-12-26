@@ -31,7 +31,7 @@ jobs:
         os: [runcloud-standard-4, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -97,7 +97,7 @@ jobs:
     timeout-minutes: 20
     runs-on: runcloud-standard-4
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.85
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace
@@ -106,7 +106,7 @@ jobs:
     timeout-minutes: 15
     runs-on: runcloud-standard-4
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: rustsec/audit-check@v2
         with:
@@ -116,7 +116,7 @@ jobs:
     timeout-minutes: 25
     runs-on: runcloud-standard-4
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
@@ -171,7 +171,7 @@ jobs:
     timeout-minutes: 25
     runs-on: runcloud-standard-4
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v5
