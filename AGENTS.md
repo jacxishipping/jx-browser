@@ -70,10 +70,9 @@ no test may require public internet or DNS.
   the rest will deadlock.
 - **Version bumps are shared**: workspace `Cargo.toml`, both SDK
   package files, shared-types, SDK `clientInfo` strings, CHANGELOG.
-- **Don't auto-commit or push** without the owner's go-ahead. Pushes
-  from the Muse GitHub App are file snapshots (no history/tags/
-  deletions, and `.github/workflows/` cannot be written) — verify the
-  pushed tree back from GitHub; the SHA will differ from local.
+- **Don't auto-commit or push** without the owner's go-ahead. Dash
+  pushes over SSH with a repo deploy key (real history/tags/workflow
+  files); the older Muse GitHub App snapshot pushes are obsolete.
 
 ## Known limitations (documented, don't paper over)
 
