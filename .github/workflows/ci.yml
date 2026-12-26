@@ -91,7 +91,9 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          timeout -k 10s 1200 cargo test --workspace -- --test-threads=2 2>&1 | tee /tmp/cargo-test.log || {
+          # GNU timeout is absent on macOS runners; job timeout still caps.
+          TIMEOUT="$(command -v timeout || command -v gtimeout || true)"
+          ${TIMEOUT:+$TIMEOUT -k 10s 1200} cargo test --workspace -- --test-threads=2 2>&1 | tee /tmp/cargo-test.log || {
             { grep -E "FAILED|panicked at" -B 2 -A 10 /tmp/cargo-test.log | head -60; echo ---tail---; tail -30 /tmp/cargo-test.log; } |
               while IFS= read -r line; do echo "::error::$line"; done
             exit 1
