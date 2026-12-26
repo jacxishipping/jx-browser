@@ -84,7 +84,7 @@ fn hanging_browser_is_terminated_at_deadline() {
         .parse()
         .expect("pid is a number");
     assert!(
-        !jx_platform::process_control::group_alive(pid),
+        jx_platform::process_control::wait_group_gone(pid, Duration::from_secs(5)),
         "hanging browser process group {pid} was terminated, not leaked"
     );
 }

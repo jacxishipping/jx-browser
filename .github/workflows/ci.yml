@@ -24,6 +24,7 @@ env:
 
 jobs:
   rust:
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -86,13 +87,14 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo test --workspace -- --test-threads=2 2>&1 | tee /tmp/cargo-test.log || {
+          timeout 1500 cargo test --workspace -- --test-threads=2 2>&1 | tee /tmp/cargo-test.log || {
             grep -E "FAILED|panicked at" -B 2 -A 10 /tmp/cargo-test.log | head -80 |
               while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           }
 
   msrv:
+    timeout-minutes: 20
     runs-on: runcloud-standard-4
     steps:
       - uses: actions/checkout@v4
@@ -101,6 +103,7 @@ jobs:
       - run: cargo build --workspace
 
   audit:
+    timeout-minutes: 15
     runs-on: runcloud-standard-4
     steps:
       - uses: actions/checkout@v4
@@ -110,6 +113,7 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
   typescript-sdk:
+    timeout-minutes: 25
     runs-on: runcloud-standard-4
     steps:
       - uses: actions/checkout@v4
@@ -164,6 +168,7 @@ jobs:
         working-directory: packages/typescript-sdk
 
   python-sdk:
+    timeout-minutes: 25
     runs-on: runcloud-standard-4
     steps:
       - uses: actions/checkout@v4

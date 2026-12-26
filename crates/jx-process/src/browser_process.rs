@@ -2,6 +2,7 @@
 //! endpoint, expose its address, and shut down cleanly (or force-kill).
 
 use jx_core::{ErrorKind, JxError, JxResult};
+use jx_platform::process_control::wait_group_gone;
 use jx_platform::{kill_tree, Platform};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -78,7 +79,13 @@ fn terminate_startup_child(child: &mut Child, pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
+            Ok(Some(_)) | Err(_) => {
+                // Leader reaped; give the rest of the group a bounded
+                // moment to disappear (killed children reparented to init
+                // can linger as zombies briefly on some hosts).
+                let _ = wait_group_gone(pid, Duration::from_secs(2));
+                return;
+            }
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(50));
             }
