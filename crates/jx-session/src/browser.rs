@@ -293,6 +293,15 @@ impl Browser {
         lock(&self.registry).sessions.get(id).cloned()
     }
 
+    /// Live sessions owned by `owner` (per-principal quota checks).
+    pub fn session_count_for(&self, owner: &str) -> usize {
+        lock(&self.registry)
+            .sessions
+            .values()
+            .filter(|h| h.try_lock().map(|s| s.owner == owner).unwrap_or(false))
+            .count()
+    }
+
     /// Owner of a session, if it exists. Cheap: no page round trips.
     pub fn owner_of(&self, id: &SessionId) -> Option<String> {
         let handle = self.handle_of(id)?;
@@ -400,6 +409,22 @@ impl Browser {
         permission: Permission,
         profile: Option<&str>,
     ) -> JxResult<SessionHandle> {
+        self.new_session_scoped(owner, mode, permission, profile, &[], 0)
+    }
+
+    /// Like `new_session_profile`, with per-principal scoping: a domain
+    /// allowlist intersected into the session policy and a TTL cap.
+    /// Scoped sessions bypass the warm pool (their policy differs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_session_scoped(
+        &self,
+        owner: &str,
+        mode: BrowserMode,
+        permission: Permission,
+        profile: Option<&str>,
+        allowed_domains: &[String],
+        ttl_seconds: u64,
+    ) -> JxResult<SessionHandle> {
         let auth_profile = match profile {
             Some(name) => Some(self.auth_profile_path(owner, name)?),
             None => None,
@@ -421,7 +446,7 @@ impl Browser {
         // Warm checkout: reassign ownership on the never-navigated session
         // and register it. Its profile is fresh, so isolation is identical
         // to a cold spawn; only the startup wait is gone.
-        if auth_profile.is_none() {
+        if auth_profile.is_none() && allowed_domains.is_empty() && ttl_seconds == 0 {
             if let Some(handle) = self.checkout_warm(mode) {
                 let id = {
                     let mut session = lock(&handle);
@@ -478,11 +503,12 @@ impl Browser {
         opts.no_sandbox = self.handle.no_sandbox;
         opts.navigation_timeout = self.handle.navigation_timeout;
         opts.action_timeout = self.handle.action_timeout;
-        opts.policy = self.handle.policy.clone();
+        opts.policy = self.handle.policy.with_allowed_domains(allowed_domains);
         opts.headless_shell = self.handle.headless_shell.clone();
         opts.extra_args = spawn_args(&self.handle);
         opts.download_dir = Some(self.handle.paths.downloads.join(id.as_str()));
         opts.auth_profile = auth_profile;
+        opts.ttl_seconds = ttl_seconds;
 
         let spawned = Session::open(opts);
         let mut registry = lock(&self.registry);
@@ -607,7 +633,13 @@ impl Browser {
                 continue; // mid-operation; next pass will see it
             };
             let dead = !session.process.is_alive();
-            let expired = ttl > 0 && session.created_at.elapsed() > Duration::from_secs(ttl);
+            let session_ttl = match (ttl, session.ttl_seconds) {
+                (0, t) => t,
+                (t, 0) => t,
+                (a, b) => a.min(b),
+            };
+            let expired =
+                session_ttl > 0 && session.created_at.elapsed() > Duration::from_secs(session_ttl);
             if dead || expired {
                 jx_core::log::info(
                     "jx-session",

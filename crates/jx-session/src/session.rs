@@ -42,6 +42,9 @@ pub struct SessionOptions {
     /// Saved auth-state file to restore (cookies + localStorage) after
     /// the initial page opens, if it exists. See `save_storage_state`.
     pub auth_profile: Option<PathBuf>,
+    /// Per-session TTL cap in seconds (per-token scoping); 0 = manager
+    /// default only.
+    pub ttl_seconds: u64,
 }
 
 impl SessionOptions {
@@ -61,6 +64,7 @@ impl SessionOptions {
             policy: NavigationPolicy::new(jx_core::NetworkPolicy::default()),
             download_dir: None,
             auth_profile: None,
+            ttl_seconds: 0,
         }
     }
 }
@@ -81,6 +85,8 @@ pub struct Session {
     pub suspended: bool,
     /// Where downloads land when enabled for a call.
     pub download_dir: Option<PathBuf>,
+    /// Per-session TTL cap in seconds; 0 = manager default only.
+    pub ttl_seconds: u64,
 }
 
 /// Maximum tabs per session. Each tab is a renderer; uncapped tab
@@ -139,6 +145,7 @@ impl Session {
             last_activity: Instant::now(),
             suspended: false,
             download_dir: opts.download_dir.clone(),
+            ttl_seconds: opts.ttl_seconds,
         };
         session.new_page_with(&opts)?;
         if let Some(state) = &opts.auth_profile {

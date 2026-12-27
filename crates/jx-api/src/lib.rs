@@ -13,6 +13,7 @@
 //! runtime, no TLS (terminate that in front), and one browser process shared by
 //! all sessions.
 
+pub mod auth;
 pub mod events;
 pub mod http;
 pub mod router;

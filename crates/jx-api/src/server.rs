@@ -46,6 +46,8 @@ pub struct ServerConfig {
     /// the operator opted in via config (raw CDP = full session
     /// control, SSRF interception disabled while attached).
     pub cdp_endpoint_enabled: bool,
+    /// Scoped per-agent tokens from config (multi-tenancy).
+    pub api_tokens: Vec<jx_core::ApiTokenConfig>,
 }
 
 /// Serve forever on the configured address.
@@ -74,7 +76,12 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Serve on an already-bound listener. Split out so tests can use port 0.
 pub fn serve_on(browser: Browser, listener: TcpListener, cfg: ServerConfig) -> JxResult<()> {
-    let api = Arc::new(Api::new(browser, cfg.token, cfg.cdp_endpoint_enabled));
+    let api = Arc::new(Api::with_tokens(
+        browser,
+        cfg.token,
+        cfg.cdp_endpoint_enabled,
+        cfg.api_tokens,
+    ));
     let active = Arc::new(AtomicUsize::new(0));
     // Non-blocking accept so a shutdown request (signal or flag) is noticed
     // promptly instead of waiting for the next connection.

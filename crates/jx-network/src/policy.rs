@@ -73,6 +73,34 @@ impl NavigationPolicy {
         self.via_proxy
     }
 
+    /// Clone with `domains` intersected into the allowlist (per-token
+    /// scoping): if the global policy already allowlists, only domains
+    /// present in both survive; an empty intersection blocks everything
+    /// rather than silently widening.
+    pub fn with_allowed_domains(&self, domains: &[String]) -> Self {
+        let mut config = self.config.clone();
+        if !domains.is_empty() {
+            if config.allowed_domains.is_empty() {
+                config.allowed_domains = domains.to_vec();
+            } else {
+                config.allowed_domains.retain(|d| {
+                    domains
+                        .iter()
+                        .any(|t| domain_matches(d, t) || domain_matches(t, d))
+                });
+                if config.allowed_domains.is_empty() {
+                    // Sentinel that matches no host.
+                    config.allowed_domains = vec!["none.invalid".to_string()];
+                }
+            }
+        }
+        Self {
+            config,
+            dns_cache: self.dns_cache.clone(),
+            via_proxy: self.via_proxy,
+        }
+    }
+
     /// Configured forward-proxy URL, if any.
     pub fn proxy_url(&self) -> Option<&str> {
         self.config.proxy_url.as_deref()

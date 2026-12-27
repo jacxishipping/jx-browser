@@ -136,6 +136,35 @@ impl Default for NetworkPolicy {
     }
 }
 
+/// One scoped API token for `serve` (multi-tenancy). The token itself
+/// is never stored: config carries its SHA-256 hex digest, so a leaked
+/// config does not leak usable credentials. Generate with
+/// `printf %s "$TOKEN" | sha256sum`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiTokenConfig {
+    /// Principal name; becomes the session owner for this token.
+    pub name: String,
+    /// SHA-256 hex digest (64 chars) of the bearer token.
+    pub token_sha256: String,
+    /// Permission ceiling for sessions this token creates.
+    #[serde(default = "default_ceiling")]
+    pub permission: String,
+    /// Max live sessions for this principal. `None` = global cap only.
+    #[serde(default)]
+    pub max_sessions: Option<usize>,
+    /// Domain allowlist intersected with the global network policy.
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+    /// Per-session TTL cap in seconds for this principal.
+    #[serde(default)]
+    pub session_ttl_seconds: Option<u64>,
+}
+
+fn default_ceiling() -> String {
+    "INTERACT".into()
+}
+
 /// Top-level configuration, serializable to `jx-browser.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -167,6 +196,13 @@ pub struct BrowserConfig {
     /// trusted Puppeteer/Playwright clients.
     #[serde(default)]
     pub cdp_endpoint_enabled: bool,
+    /// Scoped per-agent API tokens for `serve`. When non-empty, a token
+    /// matching one of these authenticates as that principal (owner
+    /// forced to its name, ceiling/quota/domains/TTL enforced); the
+    /// legacy single token (env/CLI) remains an unrestricted operator
+    /// credential. Revoke by removing the entry and restarting.
+    #[serde(default)]
+    pub api_tokens: Vec<ApiTokenConfig>,
 }
 
 impl Default for BrowserConfig {
@@ -181,6 +217,7 @@ impl Default for BrowserConfig {
             data_dir: None,
             extra_args: Vec::new(),
             cdp_endpoint_enabled: false,
+            api_tokens: Vec::new(),
         }
     }
 }
@@ -227,11 +264,43 @@ impl BrowserConfig {
         if self.navigation_timeout_ms > 600_000 || self.action_timeout_ms > 600_000 {
             return Err("timeouts must be <= 600000 ms (10 min)".into());
         }
+        for t in &self.api_tokens {
+            if t.name.is_empty()
+                || t.name.len() > 64
+                || !t
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+            {
+                return Err(format!("invalid api_tokens name {:?}", t.name));
+            }
+            if t.token_sha256.len() != 64 || !t.token_sha256.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return Err(format!(
+                    "api_tokens[{}].token_sha256 must be 64 hex chars (sha256 of the token)",
+                    t.name
+                ));
+            }
+            if crate::Permission::parse(&t.permission).is_none() {
+                return Err(format!(
+                    "api_tokens[{}].permission must be READ/INTERACT/DOWNLOAD/NETWORK/ADMIN",
+                    t.name
+                ));
+            }
+            if t.max_sessions == Some(0) {
+                return Err(format!("api_tokens[{}].max_sessions must be >= 1", t.name));
+            }
+        }
         for domain in self
             .network
             .allowed_domains
             .iter()
             .chain(self.network.blocked_domains.iter())
+            .chain(
+                self.api_tokens
+                    .iter()
+                    .flat_map(|t| t.allowed_domains.iter()),
+            )
         {
             let d = domain.trim();
             if d.is_empty()

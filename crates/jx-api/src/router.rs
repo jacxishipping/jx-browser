@@ -5,6 +5,7 @@
 //! from a thread per connection and the browser manager's per-session locks,
 //! so requests against different sessions run in parallel.
 
+use crate::auth::{constant_time_eq, match_scoped, Principal};
 use crate::events::EventBus;
 use crate::http::{Request, Response};
 use jx_core::{
@@ -38,6 +39,8 @@ pub struct Api {
     ephemeral_cdp: Mutex<HashSet<String>>,
     /// Required bearer token; `None` disables auth (loopback dev only).
     token: Option<String>,
+    /// Scoped per-agent tokens (multi-tenancy); see `auth::Principal`.
+    api_tokens: Vec<jx_core::ApiTokenConfig>,
     events: EventBus,
     started: Instant,
     /// Request counters by status class for /metrics.
@@ -53,11 +56,21 @@ struct Metrics {
 
 impl Api {
     pub fn new(browser: Browser, token: Option<String>, cdp_enabled: bool) -> Self {
+        Self::with_tokens(browser, token, cdp_enabled, Vec::new())
+    }
+
+    pub fn with_tokens(
+        browser: Browser,
+        token: Option<String>,
+        cdp_enabled: bool,
+        api_tokens: Vec<jx_core::ApiTokenConfig>,
+    ) -> Self {
         Self {
             browser,
             cdp_enabled,
             ephemeral_cdp: Mutex::new(HashSet::new()),
             token,
+            api_tokens,
             events: EventBus::new(),
             started: Instant::now(),
             metrics: Metrics::default(),
@@ -231,9 +244,15 @@ impl Api {
             return Ok(Response::error(404, "not_found", "no such route"));
         }
         self.check_host_origin(req)?;
-        self.authorize(req)?;
+        let principal = self.authorize(req)?;
 
-        let agent = req.header("x-agent").unwrap_or("api-client").to_string();
+        // A scoped token's identity is its name; x-agent cannot
+        // impersonate another principal. The operator token keeps the
+        // coordination-identity behavior.
+        let agent = match &principal {
+            Principal::Scoped(t) => t.name.clone(),
+            Principal::Operator => req.header("x-agent").unwrap_or("api-client").to_string(),
+        };
         let body = req.json()?;
 
         match segs.as_slice() {
@@ -274,9 +293,40 @@ impl Api {
                         None => Permission::Interact,
                     };
                     let profile = body.get("profile").and_then(Value::as_str);
-                    let handle = self
-                        .browser
-                        .new_session_profile(&owner, mode, permission, profile)?;
+                    let handle = match &principal {
+                        Principal::Operator => self
+                            .browser
+                            .new_session_profile(&owner, mode, permission, profile)?,
+                        Principal::Scoped(t) => {
+                            if owner != t.name {
+                                return Err(JxError::permission_denied(
+                                    "scoped token may only create sessions for itself",
+                                ));
+                            }
+                            if permission > principal.ceiling() {
+                                return Err(JxError::permission_denied(format!(
+                                    "permission {permission:?} exceeds token ceiling {:?}",
+                                    principal.ceiling()
+                                )));
+                            }
+                            if let Some(max) = t.max_sessions {
+                                if self.browser.session_count_for(&t.name) >= max {
+                                    return Err(JxError::new(
+                                        jx_core::ErrorKind::ResourceExhausted,
+                                        format!("token {} session quota ({max}) reached", t.name),
+                                    ));
+                                }
+                            }
+                            self.browser.new_session_scoped(
+                                &owner,
+                                mode,
+                                permission,
+                                profile,
+                                &t.allowed_domains,
+                                t.session_ttl_seconds.unwrap_or(0),
+                            )?
+                        }
+                    };
                     self.metrics
                         .sessions_created
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -649,7 +699,7 @@ impl Api {
             .unwrap_or(host)
             .trim_matches(['[', ']'])
             .to_ascii_lowercase();
-        if self.token.is_none() {
+        if self.token.is_none() && self.api_tokens.is_empty() {
             let loopback = host_name == "localhost"
                 || host_name == "::1"
                 || host_name
@@ -679,7 +729,7 @@ impl Api {
         Ok(())
     }
 
-    pub(crate) fn authorize(&self, req: &Request) -> JxResult<()> {
+    pub(crate) fn authorize(&self, req: &Request) -> JxResult<Principal> {
         self.authorize_inner(req, false)
     }
 
@@ -688,16 +738,24 @@ impl Api {
     /// cannot always set headers), so the query form is accepted here
     /// even on the plain-HTTP discovery route. Prefer the header:
     /// query strings leak into proxy logs.
-    pub(crate) fn authorize_cdp(&self, req: &Request) -> JxResult<()> {
+    pub(crate) fn authorize_cdp(&self, req: &Request) -> JxResult<Principal> {
         self.ensure_cdp_enabled()?;
         self.check_host_origin(req)?;
-        self.authorize_inner(req, true)
+        let principal = self.authorize_inner(req, true)?;
+        // Raw CDP is full session control with SSRF interception off:
+        // a scoped token needs an ADMIN ceiling to use it.
+        if principal.ceiling() < Permission::Admin {
+            return Err(JxError::permission_denied(
+                "raw CDP endpoint requires an ADMIN-ceiling token",
+            ));
+        }
+        Ok(principal)
     }
 
-    fn authorize_inner(&self, req: &Request, allow_query: bool) -> JxResult<()> {
-        let Some(expected) = &self.token else {
-            return Ok(());
-        };
+    fn authorize_inner(&self, req: &Request, allow_query: bool) -> JxResult<Principal> {
+        if self.token.is_none() && self.api_tokens.is_empty() {
+            return Ok(Principal::Operator);
+        }
         // Header first. A query parameter is accepted only on WebSocket
         // upgrades (browser clients cannot set headers there); on plain
         // HTTP routes it would leak the token into logs and history.
@@ -712,8 +770,17 @@ impl Api {
             .map(str::trim)
             .or(query_token.as_deref());
         match provided {
-            Some(t) if constant_time_eq(t.as_bytes(), expected.as_bytes()) => Ok(()),
-            Some(_) => Err(JxError::permission_denied("invalid API token")),
+            Some(t)
+                if self.token.as_deref().is_some_and(|expected| {
+                    constant_time_eq(t.as_bytes(), expected.as_bytes())
+                }) =>
+            {
+                Ok(Principal::Operator)
+            }
+            Some(t) => match match_scoped(&self.api_tokens, t) {
+                Some(scoped) => Ok(Principal::Scoped(scoped.clone())),
+                None => Err(JxError::permission_denied("invalid API token")),
+            },
             None => Err(JxError::permission_denied(
                 "missing Authorization: Bearer <token>",
             )),
@@ -1027,18 +1094,6 @@ fn method_not_allowed(allow: &str) -> Response {
     let mut r = Response::error(405, "method_not_allowed", format!("allowed: {allow}"));
     r.headers.push(("Allow".to_string(), allow.to_string()));
     r
-}
-
-/// Compare in time independent of where the strings differ.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 #[cfg(test)]

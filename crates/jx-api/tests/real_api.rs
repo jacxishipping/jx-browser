@@ -84,6 +84,28 @@ fn start_server(b: Browser, token: Option<&str>) -> ServerHandle {
     start_server_cdp(b, token, false)
 }
 
+fn start_server_tokens(
+    b: Browser,
+    token: Option<&str>,
+    api_tokens: Vec<jx_core::ApiTokenConfig>,
+) -> ServerHandle {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cfg = ServerConfig {
+        addr,
+        token: token.map(str::to_string),
+        shutdown: Some(shutdown.clone()),
+        cdp_endpoint_enabled: false,
+        api_tokens,
+    };
+    std::thread::spawn(move || {
+        let _ = serve_on(b, listener, cfg);
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    ServerHandle { addr, shutdown }
+}
+
 fn start_server_cdp(b: Browser, token: Option<&str>, cdp: bool) -> ServerHandle {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -93,6 +115,7 @@ fn start_server_cdp(b: Browser, token: Option<&str>, cdp: bool) -> ServerHandle 
         token: token.map(str::to_string),
         shutdown: Some(shutdown.clone()),
         cdp_endpoint_enabled: cdp,
+        api_tokens: Vec::new(),
     };
     std::thread::spawn(move || {
         let _ = serve_on(b, listener, cfg);
@@ -693,4 +716,94 @@ fn cdp_json_version_and_managed_attach() {
         None,
     );
     assert_eq!(status, 200);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "session info CDP round trip hangs on Windows"
+)]
+fn scoped_token_is_confined() {
+    let Some(b) = browser("scoped") else { return };
+    let scoped = jx_core::ApiTokenConfig {
+        name: "agent-a".into(),
+        token_sha256: jx_api::auth::sha256_hex(b"scoped-secret"),
+        permission: "READ".into(),
+        max_sessions: Some(1),
+        allowed_domains: vec!["example.com".into()],
+        session_ttl_seconds: Some(600),
+    };
+    let server = start_server_tokens(b, Some(TOKEN), vec![scoped]);
+    let addr = server.addr;
+
+    // Scoped token authenticates; wrong token does not.
+    let (status, _) = request(addr, "GET", "/v1/status", Some("scoped-secret"), None);
+    assert_eq!(status, 200);
+    let (status, _) = request(addr, "GET", "/v1/status", Some("nope"), None);
+    assert_eq!(status, 403);
+
+    // Ceiling: READ token cannot create an INTERACT session.
+    let (status, body) = request(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some("scoped-secret"),
+        Some(r#"{"permission":"INTERACT"}"#),
+    );
+    assert_eq!(status, 403, "{body}");
+
+    // Cannot create sessions for another owner.
+    let (status, _) = request(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some("scoped-secret"),
+        Some(r#"{"owner":"agent-b","permission":"READ"}"#),
+    );
+    assert_eq!(status, 403);
+
+    // Within scope: READ session for itself.
+    let (status, body) = request(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some("scoped-secret"),
+        Some(r#"{"permission":"READ"}"#),
+    );
+    assert_eq!(status, 201, "{body}");
+    assert!(body.contains("\"owner\":\"agent-a\""), "{body}");
+    let session_id = body
+        .split("\"id\":\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("session id")
+        .to_string();
+
+    // Quota: max_sessions=1.
+    let (status, _) = request(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some("scoped-secret"),
+        Some(r#"{"permission":"READ"}"#),
+    );
+    assert_eq!(status, 429);
+
+    // Domain scope: navigation outside the allowlist is blocked.
+    let payload = serde_json::json!({ "url": "https://other.example/" }).to_string();
+    let (status, _) = request(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{session_id}/navigate"),
+        Some("scoped-secret"),
+        Some(&payload),
+    );
+    assert!(
+        status == 403 || status == 400,
+        "blocked nav status {status}"
+    );
+
+    // Operator token remains unrestricted.
+    let (status, _) = request(addr, "POST", "/v1/sessions", Some(TOKEN), Some("{}"));
+    assert_eq!(status, 201);
 }

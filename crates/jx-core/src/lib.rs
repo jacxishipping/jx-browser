@@ -7,7 +7,7 @@ pub mod ids;
 pub mod log;
 pub mod types;
 
-pub use config::{BrowserConfig, NetworkPolicy, OptimizationConfig};
+pub use config::{ApiTokenConfig, BrowserConfig, NetworkPolicy, OptimizationConfig};
 pub use error::{ErrorKind, JxError, JxResult};
 pub use ids::{IdGen, SessionId, TabId};
 pub use types::{
