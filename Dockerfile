@@ -16,14 +16,15 @@
 # linux64); other architectures build from source.
 
 # ---- build: static musl binary ----
-FROM rust:1.85-bookworm AS build
+FROM rust:bookworm AS build
 RUN apt-get update \
- && apt-get install -y --no-install-recommends musl-tools \
+ && apt-get install -y --no-install-recommends musl-tools gcc \
  && rm -rf /var/lib/apt/lists/* \
  && rustup target add x86_64-unknown-linux-musl
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked -p jx-browser \
+RUN rustc --version && cargo --version && musl-gcc --version | head -1 \
+ && cargo build --release --locked -p jx-browser \
       --target x86_64-unknown-linux-musl \
  && cp target/x86_64-unknown-linux-musl/release/jx-browser /jx-browser
 
