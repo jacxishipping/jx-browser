@@ -781,3 +781,67 @@ fn image_loading_disabled_reaches_chromium() {
     drop(s);
     b.shutdown();
 }
+
+#[test]
+fn auto_wait_stable_refs_and_snapshot_diff() {
+    let Some(b) = browser("autowait") else {
+        return;
+    };
+    let base = serve(&[(
+        "/late",
+        r#"<!doctype html><title>Late</title><body>
+        <button id="early" type="button">Early</button>
+        <button id="slow" type="button" disabled>Slow</button>
+        <div id="out"></div>
+        <script>
+          setTimeout(() => { document.getElementById('slow').disabled = false; }, 600);
+          setTimeout(() => {
+            const btn = document.createElement('button');
+            btn.id = 'late'; btn.textContent = 'Late arrival';
+            btn.onclick = () => document.getElementById('out').innerText = 'clicked-late';
+            document.body.appendChild(btn);
+          }, 800);
+        </script></body>"#,
+    )]);
+    {
+        let handle = b.new_session("agent-a").expect("session");
+        let mut s = handle.lock().unwrap();
+        let page = s.active().expect("page");
+        page.goto(&format!("{base}/late")).expect("goto");
+
+        let first = page
+            .get_compact_page(&jx_compress::CompressOptions::default())
+            .unwrap();
+        let early_ref = first
+            .elements
+            .iter()
+            .find(|e| e.label == "Early")
+            .expect("early button")
+            .r#ref
+            .clone();
+
+        // Auto-wait: element does not exist yet, then appears; click must
+        // wait for it instead of failing immediately.
+        page.click(&Locator::css("#late")).expect("auto-wait click");
+        page.wait_for_function("document.getElementById('out').innerText === 'clicked-late'")
+            .unwrap();
+
+        // Stable refs: Early keeps its ref; the late button is an addition.
+        let diff = page
+            .get_compact_diff(&jx_compress::CompressOptions::default(), first.snapshot_id)
+            .unwrap();
+        assert!(
+            diff.added.iter().any(|e| e.label == "Late arrival"),
+            "late button in added: {diff:?}"
+        );
+        assert!(
+            !diff.removed.contains(&early_ref),
+            "early ref {early_ref} must survive: {diff:?}"
+        );
+        // A stale since id is an explicit error, not a wrong diff.
+        assert!(page
+            .get_compact_diff(&jx_compress::CompressOptions::default(), first.snapshot_id)
+            .is_err());
+    }
+    b.shutdown();
+}

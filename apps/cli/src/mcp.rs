@@ -149,12 +149,13 @@ pub fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "browser_get_compact_page",
-            description: "Compact agent-oriented page representation: only actionable elements, with stable refs, labels and actions. Far smaller than a full DOM dump.",
+            description: "Compact agent-oriented page representation: only actionable elements, with stable refs, labels and actions. Far smaller than a full DOM dump. The result carries snapshot_id; pass it back as since after acting to get only added/changed/removed elements instead of the whole page.",
             input_schema: obj(json!({
                 "session_id": session_id_prop(),
                 "max_elements": { "type": "integer", "minimum": 1, "maximum": 500 },
                 "include_hidden": { "type": "boolean" },
                 "include_hrefs": { "type": "boolean" },
+                "since": { "type": "integer", "description": "snapshot_id from a previous compact page on this tab; returns a diff" },
                 "format": { "type": "string", "enum": ["json", "markdown"], "default": "json" }
             }), &["session_id"]),
         },
@@ -499,6 +500,13 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             };
             let handle = browser.get(&session_id, &agent, Operation::GetCompactPage)?;
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(since) = args.get("since").and_then(Value::as_u64) {
+                let diff = s.active()?.get_compact_diff(&opts, since)?;
+                if args.get("format").and_then(Value::as_str) == Some("markdown") {
+                    return Ok(text(jx_compress::diff_to_markdown(&diff)));
+                }
+                return Ok(text(serde_json::to_string(&diff)?));
+            }
             let page = s.active()?.get_compact_page(&opts)?;
             if args.get("format").and_then(Value::as_str) == Some("markdown") {
                 Ok(text(jx_compress::to_markdown(&page)))

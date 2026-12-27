@@ -3,8 +3,10 @@
 //! The snapshot runs a single self-contained JavaScript function in the page.
 //! It walks the DOM, keeps elements that are visible and interactive, assigns
 //! each a stable `data-jx-ref` attribute (`e1`, `e2`, ...), and returns
-//! structured metadata. References survive until the next snapshot, so an
-//! agent can inspect and then act on `ref: "e3"` without re-deriving selectors.
+//! structured metadata. An element keeps its ref across snapshots for as
+//! long as it stays in the DOM (new elements continue the numbering), so
+//! an agent can inspect, act, and re-inspect without refs being
+//! renumbered under it after every action.
 //!
 //! All page content is untrusted data: the extractor only reads attributes and
 //! text, never evaluates page-provided strings.
@@ -121,7 +123,15 @@ const SNAPSHOT_JS: &str = r#"
     return 'other';
   };
   const results = [];
+  // Stable refs: elements already tagged keep their ref; numbering for
+  // new elements continues past the highest existing ref, so a snapshot
+  // after an action does not renumber everything the agent already saw.
   let n = 0;
+  for (const el of document.querySelectorAll('[data-jx-ref]')) {
+    const m = /^e(\d+)$/.exec(el.getAttribute('data-jx-ref') || '');
+    if (m) n = Math.max(n, parseInt(m[1], 10));
+  }
+  const seenRefs = new Set();
   const all = document.querySelectorAll('body *');
   for (const el of all) {
     const tag = el.tagName.toLowerCase();
@@ -132,9 +142,13 @@ const SNAPSHOT_JS: &str = r#"
     if (!interactive) continue;
     const r = visibleRect(el);
     if (!r) continue;
-    n += 1;
-    const ref = 'e' + n;
-    el.setAttribute('data-jx-ref', ref);
+    let ref = el.getAttribute('data-jx-ref');
+    if (!ref || seenRefs.has(ref)) {
+      n += 1;
+      ref = 'e' + n;
+      el.setAttribute('data-jx-ref', ref);
+    }
+    seenRefs.add(ref);
     const disabled = el.disabled === true || el.getAttribute('aria-disabled') === 'true';
     const labelText = el.id ? labelsByFor.get(el.id) : undefined;
     // innerText forces layout; read it once and share between fields.
@@ -361,7 +375,7 @@ pub fn resolve_locator(conn: &mut CdpConnection, locator: &Locator) -> JxResult<
                 .and_then(Value::as_str)
                 .map(str::to_string),
             visible: true,
-            enabled: true,
+            enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             bounding_box: v.get("bbox").and_then(|b| {
                 Some(BoundingBox {
                     x: b.get("x")?.as_f64()?,
@@ -388,6 +402,66 @@ pub fn resolve_locator(conn: &mut CdpConnection, locator: &Locator) -> JxResult<
                 .join(", ")
         ),
     ))
+}
+
+/// Auto-waiting locator resolution: poll until the element exists, is
+/// visible, enabled (when `require_enabled`), and its bounding box is
+/// stable across two consecutive polls (not mid-animation), or `timeout`
+/// elapses. The timeout error names the last observed blocker instead of
+/// a bare "not found", so an agent can tell "never appeared" from
+/// "appeared but stayed disabled".
+pub fn resolve_locator_wait(
+    conn: &mut CdpConnection,
+    locator: &Locator,
+    timeout: std::time::Duration,
+    require_enabled: bool,
+) -> JxResult<LocatorOutcome> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut blocker = "element not found".to_string();
+    let mut last_box: Option<(i64, i64, i64, i64)> = None;
+    loop {
+        match resolve_locator(conn, locator) {
+            Ok(out) => {
+                if require_enabled && !out.element.enabled {
+                    blocker = "element is disabled".to_string();
+                    last_box = None;
+                } else {
+                    // Stability: same box (to the pixel) twice in a row.
+                    let key = out.element.bounding_box.map(|b| {
+                        (
+                            b.x.round() as i64,
+                            b.y.round() as i64,
+                            b.width.round() as i64,
+                            b.height.round() as i64,
+                        )
+                    });
+                    if key.is_some() && key == last_box {
+                        return Ok(out);
+                    }
+                    if key.is_none() {
+                        return Ok(out);
+                    }
+                    blocker = "element is still moving (layout/animation)".to_string();
+                    last_box = key;
+                }
+            }
+            Err(e) if e.kind == ErrorKind::ElementNotFound => {
+                blocker = "element not found or not visible".to_string();
+                last_box = None;
+            }
+            Err(e) => return Err(e),
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(JxError::new(
+                ErrorKind::Timeout,
+                format!(
+                    "auto-wait timed out after {timeout:?} for locator [{}]: {blocker}",
+                    locator.describe()
+                ),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// Scroll an element into view and return its center point (viewport CSS px).

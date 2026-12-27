@@ -6,7 +6,8 @@ use jx_core::{
     NetworkEvent, ScreenshotFormat, ScreenshotOptions, TabId,
 };
 use jx_dom::snapshot::{
-    build_snapshot, filter_snapshot, resolve_locator, ElementSnapshot, LocatorOutcome,
+    build_snapshot, filter_snapshot, resolve_locator, resolve_locator_wait, ElementSnapshot,
+    LocatorOutcome,
 };
 use jx_network::{policy::NavigationPolicy, recorder::NetworkRecorder};
 use serde_json::{json, Value};
@@ -25,6 +26,10 @@ pub struct Page {
     pub navigation_timeout: Duration,
     pub action_timeout: Duration,
     next_dialog_handler: bool,
+    /// Last compact snapshot and its id, for `since` diffs. Bounded:
+    /// only the most recent snapshot is retained.
+    last_compact: Option<jx_compress::CompactPage>,
+    next_snapshot_id: u64,
 }
 
 /// One frame from a live screencast.
@@ -97,6 +102,8 @@ impl Page {
             navigation_timeout,
             action_timeout,
             next_dialog_handler: false,
+            last_compact: None,
+            next_snapshot_id: 1,
         }
     }
 
@@ -381,12 +388,42 @@ impl Page {
     }
 
     /// A compact, agent-oriented view of the page's actionable elements.
+    /// The result carries a `snapshot_id`; pass it to
+    /// [`Page::get_compact_diff`] after acting to receive only changes.
     pub fn get_compact_page(
         &mut self,
         opts: &jx_compress::CompressOptions,
     ) -> JxResult<jx_compress::CompactPage> {
         let snap = self.snapshot()?;
-        Ok(jx_compress::compress(&snap, opts))
+        let mut page = jx_compress::compress(&snap, opts);
+        page.snapshot_id = self.next_snapshot_id;
+        self.next_snapshot_id += 1;
+        self.last_compact = Some(page.clone());
+        Ok(page)
+    }
+
+    /// Diff the current compact page against the snapshot with id
+    /// `since`. Only the most recent snapshot is retained, so `since`
+    /// must be that snapshot's id; anything else is an explicit error
+    /// (take a fresh full snapshot) rather than a silently wrong diff.
+    pub fn get_compact_diff(
+        &mut self,
+        opts: &jx_compress::CompressOptions,
+        since: u64,
+    ) -> JxResult<jx_compress::CompactDiff> {
+        let previous = self.last_compact.clone().ok_or_else(|| {
+            JxError::invalid_argument(
+                "no previous snapshot on this page; take a full compact page first",
+            )
+        })?;
+        if previous.snapshot_id != since {
+            return Err(JxError::invalid_argument(format!(
+                "snapshot {since} is no longer retained (latest is {}); take a full compact page",
+                previous.snapshot_id
+            )));
+        }
+        let current = self.get_compact_page(opts)?;
+        Ok(jx_compress::diff(&previous, &current))
     }
 
     /// Start streaming frames of this page (JPEG by default). Frames arrive as
@@ -516,6 +553,12 @@ impl Page {
         resolve_locator(&mut self.conn, locator)
     }
 
+    /// Auto-waiting resolution for actions: visible + enabled + stable
+    /// bounding box, bounded by the action timeout.
+    fn resolve_for_action(&mut self, locator: &Locator) -> JxResult<LocatorOutcome> {
+        resolve_locator_wait(&mut self.conn, locator, self.action_timeout, true)
+    }
+
     /// Click using any locator strategy.
     pub fn click(&mut self, locator: &Locator) -> JxResult<LocatorOutcome> {
         self.click_count(locator, 1)
@@ -528,7 +571,7 @@ impl Page {
     fn click_count(&mut self, locator: &Locator, count: u32) -> JxResult<LocatorOutcome> {
         // resolve() already scrolled the element into view, so its bounding
         // box centre is the click point; no second scroll evaluate needed.
-        let out = self.resolve(locator)?;
+        let out = self.resolve_for_action(locator)?;
         match out.element.bounding_box {
             Some(b) => {
                 super::actions::click_at(
@@ -553,7 +596,7 @@ impl Page {
     }
 
     pub fn hover(&mut self, locator: &Locator) -> JxResult<LocatorOutcome> {
-        let out = self.resolve(locator)?;
+        let out = self.resolve_for_action(locator)?;
         match out.element.bounding_box {
             Some(b) => {
                 self.conn.call(
@@ -576,7 +619,7 @@ impl Page {
 
     /// Fill an input: clears and types. Returns the resolved element.
     pub fn fill(&mut self, locator: &Locator, text: &str) -> JxResult<LocatorOutcome> {
-        let out = self.resolve(locator)?;
+        let out = self.resolve_for_action(locator)?;
         let sel = out.element.selector.clone().ok_or_else(|| {
             JxError::new(
                 ErrorKind::ElementNotFound,
@@ -589,7 +632,7 @@ impl Page {
 
     /// Type text without clearing.
     pub fn type_text(&mut self, locator: &Locator, text: &str) -> JxResult<LocatorOutcome> {
-        let out = self.resolve(locator)?;
+        let out = self.resolve_for_action(locator)?;
         let sel = out.element.selector.clone().ok_or_else(|| {
             JxError::new(
                 ErrorKind::ElementNotFound,
@@ -609,7 +652,7 @@ impl Page {
     }
 
     pub fn select_option(&mut self, locator: &Locator, value: &str) -> JxResult<LocatorOutcome> {
-        let out = self.resolve(locator)?;
+        let out = self.resolve_for_action(locator)?;
         let sel = out.element.selector.clone().ok_or_else(|| {
             JxError::new(
                 ErrorKind::ElementNotFound,
@@ -621,7 +664,7 @@ impl Page {
     }
 
     pub fn check(&mut self, locator: &Locator) -> JxResult<LocatorOutcome> {
-        let out = self.resolve(locator)?;
+        let out = self.resolve_for_action(locator)?;
         let sel = out.element.selector.clone().ok_or_else(|| {
             JxError::new(
                 ErrorKind::ElementNotFound,
@@ -633,7 +676,7 @@ impl Page {
     }
 
     pub fn uncheck(&mut self, locator: &Locator) -> JxResult<LocatorOutcome> {
-        let out = self.resolve(locator)?;
+        let out = self.resolve_for_action(locator)?;
         let sel = out.element.selector.clone().ok_or_else(|| {
             JxError::new(
                 ErrorKind::ElementNotFound,

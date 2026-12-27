@@ -331,8 +331,34 @@ impl Api {
                     include_hrefs: req.query("include_hrefs").as_deref() != Some("false"),
                 };
                 let markdown = req.query("format").as_deref() == Some("markdown");
+                let since: Option<u64> = req.query("since").and_then(|v| v.parse().ok());
                 let handle = self.session(id, Operation::GetCompactPage, &agent)?;
                 let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(since) = since {
+                    // Delta view: only added/changed/removed since that
+                    // snapshot_id (see CompactPage.snapshot_id).
+                    let diff = s.active()?.get_compact_diff(&opts, since)?;
+                    let rendered = if markdown {
+                        jx_compress::diff_to_markdown(&diff)
+                    } else {
+                        serde_json::to_string(&diff).unwrap_or_default()
+                    };
+                    return Ok(Response::json(
+                        200,
+                        &json!({
+                            "format": if markdown { "markdown" } else { "json" },
+                            "diff": true,
+                            "since": diff.since,
+                            "snapshot_id": diff.snapshot_id,
+                            "added": diff.added.len(),
+                            "changed": diff.changed.len(),
+                            "removed": diff.removed.len(),
+                            "unchanged": diff.unchanged,
+                            "bytes": rendered.len(),
+                            "page": rendered,
+                        }),
+                    ));
+                }
                 let page = s.active()?.get_compact_page(&opts)?;
                 let rendered = if markdown {
                     jx_compress::to_markdown(&page)
@@ -343,6 +369,7 @@ impl Api {
                     200,
                     &json!({
                         "format": if markdown { "markdown" } else { "json" },
+                        "snapshot_id": page.snapshot_id,
                         "elements": page.elements.len(),
                         "omitted": page.omitted,
                         "bytes": rendered.len(),

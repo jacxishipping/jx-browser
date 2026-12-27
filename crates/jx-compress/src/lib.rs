@@ -13,6 +13,102 @@ pub struct CompactPage {
     pub elements: Vec<CompactElement>,
     /// Elements dropped because of the `max_elements` cap.
     pub omitted: usize,
+    /// Monotonic id assigned by the page that produced this snapshot
+    /// (0 when built standalone). Pass it back as `since` to get only
+    /// what changed instead of the whole page again.
+    #[serde(default)]
+    pub snapshot_id: u64,
+}
+
+/// What changed between two compact snapshots, keyed by stable ref.
+/// This is the token-saving view: after an action, an agent usually
+/// needs the delta, not another full page dump.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactDiff {
+    pub url: String,
+    pub title: String,
+    /// Id of the snapshot this diff was computed from.
+    pub since: u64,
+    /// Id of the new snapshot; pass as `since` next time.
+    pub snapshot_id: u64,
+    /// Elements present now that were not in the previous snapshot.
+    pub added: Vec<CompactElement>,
+    /// Elements whose label/value/href/actions changed (new state).
+    pub changed: Vec<CompactElement>,
+    /// Refs present before and gone now.
+    pub removed: Vec<String>,
+    /// Elements identical in both snapshots.
+    pub unchanged: usize,
+    pub omitted: usize,
+}
+
+/// Diff `current` against `previous` by stable element ref.
+pub fn diff(previous: &CompactPage, current: &CompactPage) -> CompactDiff {
+    use std::collections::HashMap;
+    let prev: HashMap<&str, &CompactElement> = previous
+        .elements
+        .iter()
+        .map(|e| (e.r#ref.as_str(), e))
+        .collect();
+    let mut added = Vec::new();
+    let mut changed = Vec::new();
+    let mut unchanged = 0usize;
+    for el in &current.elements {
+        match prev.get(el.r#ref.as_str()) {
+            None => added.push(el.clone()),
+            Some(old) if *old != el => changed.push(el.clone()),
+            Some(_) => unchanged += 1,
+        }
+    }
+    let cur: std::collections::HashSet<&str> =
+        current.elements.iter().map(|e| e.r#ref.as_str()).collect();
+    let removed = previous
+        .elements
+        .iter()
+        .filter(|e| !cur.contains(e.r#ref.as_str()))
+        .map(|e| e.r#ref.clone())
+        .collect();
+    CompactDiff {
+        url: current.url.clone(),
+        title: current.title.clone(),
+        since: previous.snapshot_id,
+        snapshot_id: current.snapshot_id,
+        added,
+        changed,
+        removed,
+        unchanged,
+        omitted: current.omitted,
+    }
+}
+
+/// Render a diff as terse markdown.
+pub fn diff_to_markdown(d: &CompactDiff) -> String {
+    let mut out = String::new();
+    if !d.title.is_empty() {
+        out.push_str(&format!("# {}\n", d.title));
+    }
+    out.push_str(&format!(
+        "{}\n(diff since snapshot {}: {} added, {} changed, {} removed, {} unchanged)\n",
+        d.url,
+        d.since,
+        d.added.len(),
+        d.changed.len(),
+        d.removed.len(),
+        d.unchanged
+    ));
+    for (mark, els) in [("+", &d.added), ("~", &d.changed)] {
+        for el in els {
+            let action = el.actions.first().map_or("none", String::as_str);
+            out.push_str(&format!(
+                "{mark} [ref={}] {} \"{}\" -> {action}\n",
+                el.r#ref, el.r#type, el.label
+            ));
+        }
+    }
+    for r in &d.removed {
+        out.push_str(&format!("- [ref={r}]\n"));
+    }
+    out
 }
 
 /// One actionable element in a [`CompactPage`].
@@ -78,6 +174,7 @@ pub fn compress(snapshot: &ElementSnapshot, opts: &CompressOptions) -> CompactPa
         title: snapshot.title.clone(),
         elements,
         omitted,
+        snapshot_id: 0,
     }
 }
 
@@ -348,6 +445,38 @@ mod tests {
         assert_eq!(p.elements[0].r#ref, "e1");
         assert_eq!(p.elements[1].r#ref, "e2");
         assert_eq!(p.omitted, 3);
+    }
+
+    #[test]
+    fn diff_reports_added_changed_removed() {
+        let prev = compress(
+            &snap(vec![
+                elem("e1", ElementType::Button, Some("Save")),
+                elem("e2", ElementType::Button, Some("Cancel")),
+                elem("e3", ElementType::Link, Some("Home")),
+            ]),
+            &CompressOptions::default(),
+        );
+        let mut cur = compress(
+            &snap(vec![
+                elem("e1", ElementType::Button, Some("Saved")),
+                elem("e3", ElementType::Link, Some("Home")),
+                elem("e4", ElementType::Button, Some("New")),
+            ]),
+            &CompressOptions::default(),
+        );
+        cur.snapshot_id = 7;
+        let d = diff(&prev, &cur);
+        assert_eq!(d.snapshot_id, 7);
+        assert_eq!(d.added.len(), 1);
+        assert_eq!(d.added[0].r#ref, "e4");
+        assert_eq!(d.changed.len(), 1);
+        assert_eq!(d.changed[0].label, "Saved");
+        assert_eq!(d.removed, ["e2"]);
+        assert_eq!(d.unchanged, 1);
+        let md = diff_to_markdown(&d);
+        assert!(md.contains("+ [ref=e4]"), "md: {md}");
+        assert!(md.contains("- [ref=e2]"), "md: {md}");
     }
 
     #[test]
