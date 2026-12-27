@@ -82,14 +82,18 @@ with a pinned Chrome for Testing (full + headless shell) on Debian
 slim, running as a non-root user with `tini` as init so Chromium's
 children are reaped. Linux amd64 only.
 
+Published on each release as `ghcr.io/jacxishipping/jx-browser`
+(`latest` + version tag), or build it yourself:
+
 ```bash
-docker build -t jx-browser .
+docker pull ghcr.io/jacxishipping/jx-browser:latest
+# or: docker build -t jx-browser .
 docker run --rm -p 8080:8080 \
   -e JX_API_TOKEN=<long-random-value> \
   --cap-add=SYS_ADMIN \
   --cap-drop=ALL \
   -v jx-browser-data:/data \
-  jx-browser
+  ghcr.io/jacxishipping/jx-browser:latest
 ```
 
 - The image serves on `0.0.0.0:8080`; a non-loopback bind refuses to

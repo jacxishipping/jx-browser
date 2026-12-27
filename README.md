@@ -44,7 +44,7 @@ real Chromium on Linux (see `CHANGELOG.md`):
 | Named auth-state profiles (cookies + localStorage) | Implemented, integration-tested |
 | Scoped per-agent API tokens (ceiling, quota, domains, TTL) | Implemented, integration-tested |
 | HAR export, trace bundle, Prometheus `/metrics` | Implemented |
-| Release workflow, Docker image, `install --download` | Implemented; release workflow runs on the next `v*` tag, Docker image not yet built in CI |
+| Release workflow, Docker image (GHCR), `install --download` | Implemented; v0.3.0 release published by the workflow |
 | Desktop UI, installers | Not built yet (see `ROADMAP.md`) |
 
 Windows and macOS support is written behind the platform abstraction but has
@@ -101,9 +101,16 @@ tar -xzf jx-browser-v<version>-x86_64-unknown-linux-musl.tar.gz
 `install --download` fetches the pinned Chrome for Testing build
 (full + headless shell) into `JX_BROWSER_HOME`; it is explicit
 opt-in only and discovery never downloads implicitly. Or point
-`JX_BROWSER_EXECUTABLE` at an existing Chromium. A `Dockerfile`
-(binary + pinned Chrome for Testing, non-root, `serve` on 8080) is
-in the repo root; see `docs/deployment/linux.md`.
+`JX_BROWSER_EXECUTABLE` at an existing Chromium. Or run the
+Browserless-style Docker image published on each release:
+
+```bash
+docker run --rm -p 8080:8080 -e JX_API_TOKEN=<redacted> \
+  --cap-add=SYS_ADMIN -v jx-browser-data:/data \
+  ghcr.io/jacxishipping/jx-browser:latest
+```
+
+See `docs/deployment/linux.md`.
 
 ## Build and test
 
