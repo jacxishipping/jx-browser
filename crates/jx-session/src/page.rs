@@ -30,6 +30,8 @@ pub struct Page {
     /// only the most recent snapshot is retained.
     last_compact: Option<jx_compress::CompactPage>,
     next_snapshot_id: u64,
+    /// Bounded action trace for debugging agent runs (see `trace_bundle`).
+    trace: Vec<Value>,
 }
 
 /// One frame from a live screencast.
@@ -104,6 +106,7 @@ impl Page {
             next_dialog_handler: false,
             last_compact: None,
             next_snapshot_id: 1,
+            trace: Vec::new(),
         }
     }
 
@@ -142,6 +145,53 @@ impl Page {
         Ok(())
     }
 
+    /// Append to the bounded action trace (oldest entries drop past 1000).
+    fn record(&mut self, action: &str, detail: Value) {
+        if self.trace.len() >= 1000 {
+            self.trace.remove(0);
+        }
+        self.trace.push(json!({
+            "at_ms": self.created_at.elapsed().as_millis() as u64,
+            "action": action,
+            "detail": detail,
+        }));
+    }
+
+    /// Action trace entries, oldest first.
+    pub fn trace(&self) -> &[Value] {
+        &self.trace
+    }
+
+    /// HAR 1.2 export of recorded network activity (redacted).
+    pub fn har(&mut self) -> Value {
+        self.recorder.drain_connection(&mut self.conn);
+        self.recorder.to_har()
+    }
+
+    /// One debugging bundle: action trace, current compact page,
+    /// network HAR, console logs and a viewport screenshot (base64).
+    /// Everything an operator needs to see what an agent did and what
+    /// the page looked like, in one JSON document.
+    pub fn trace_bundle(&mut self) -> JxResult<Value> {
+        let compact = self.get_compact_page(&jx_compress::CompressOptions::default())?;
+        let (shot, mime) = self.screenshot_base64(&ScreenshotOptions {
+            format: ScreenshotFormat::Jpeg,
+            quality: 70,
+            ..Default::default()
+        })?;
+        let har = self.har();
+        Ok(json!({
+            "url": compact.url,
+            "title": compact.title,
+            "snapshot_id": compact.snapshot_id,
+            "trace": self.trace,
+            "compact": serde_json::to_value(&compact).unwrap_or(Value::Null),
+            "har": har,
+            "console": self.console_logs(),
+            "screenshot": { "mime": mime, "base64": shot },
+        }))
+    }
+
     // ----- Navigation -----
 
     /// Navigate and wait for the load event. Rejects URLs the policy blocks.
@@ -163,6 +213,10 @@ impl Page {
                 format!("navigation to {url} failed: {err}"),
             ));
         }
+        self.record(
+            "goto",
+            json!({ "url": jx_network::redact::redact_url(url) }),
+        );
         self.wait_loaded()
     }
 
@@ -569,6 +623,10 @@ impl Page {
     }
 
     fn click_count(&mut self, locator: &Locator, count: u32) -> JxResult<LocatorOutcome> {
+        self.record(
+            "click",
+            json!({ "locator": locator.describe(), "count": count }),
+        );
         // resolve() already scrolled the element into view, so its bounding
         // box centre is the click point; no second scroll evaluate needed.
         let out = self.resolve_for_action(locator)?;
@@ -596,6 +654,7 @@ impl Page {
     }
 
     pub fn hover(&mut self, locator: &Locator) -> JxResult<LocatorOutcome> {
+        self.record("hover", json!({ "locator": locator.describe() }));
         let out = self.resolve_for_action(locator)?;
         match out.element.bounding_box {
             Some(b) => {
@@ -619,6 +678,11 @@ impl Page {
 
     /// Fill an input: clears and types. Returns the resolved element.
     pub fn fill(&mut self, locator: &Locator, text: &str) -> JxResult<LocatorOutcome> {
+        // Never record typed text: it may be a password or token.
+        self.record(
+            "fill",
+            json!({ "locator": locator.describe(), "chars": text.chars().count() }),
+        );
         let out = self.resolve_for_action(locator)?;
         let sel = out.element.selector.clone().ok_or_else(|| {
             JxError::new(
@@ -632,6 +696,10 @@ impl Page {
 
     /// Type text without clearing.
     pub fn type_text(&mut self, locator: &Locator, text: &str) -> JxResult<LocatorOutcome> {
+        self.record(
+            "type",
+            json!({ "locator": locator.describe(), "chars": text.chars().count() }),
+        );
         let out = self.resolve_for_action(locator)?;
         let sel = out.element.selector.clone().ok_or_else(|| {
             JxError::new(
@@ -652,6 +720,7 @@ impl Page {
     }
 
     pub fn select_option(&mut self, locator: &Locator, value: &str) -> JxResult<LocatorOutcome> {
+        self.record("select", json!({ "locator": locator.describe() }));
         let out = self.resolve_for_action(locator)?;
         let sel = out.element.selector.clone().ok_or_else(|| {
             JxError::new(
@@ -664,6 +733,7 @@ impl Page {
     }
 
     pub fn check(&mut self, locator: &Locator) -> JxResult<LocatorOutcome> {
+        self.record("check", json!({ "locator": locator.describe() }));
         let out = self.resolve_for_action(locator)?;
         let sel = out.element.selector.clone().ok_or_else(|| {
             JxError::new(
@@ -676,6 +746,7 @@ impl Page {
     }
 
     pub fn uncheck(&mut self, locator: &Locator) -> JxResult<LocatorOutcome> {
+        self.record("uncheck", json!({ "locator": locator.describe() }));
         let out = self.resolve_for_action(locator)?;
         let sel = out.element.selector.clone().ok_or_else(|| {
             JxError::new(
@@ -719,11 +790,14 @@ impl Page {
                 cs.get("width").and_then(Value::as_f64).unwrap_or(800.0),
                 cs.get("height").and_then(Value::as_f64).unwrap_or(600.0),
             );
+            // Payload bound: an effectively infinite page (virtualized
+            // feed) must not produce an unbounded capture.
+            const MAX_FULL_PAGE_PX: f64 = 16384.0;
             let clip = BoundingBox {
                 x: 0.0,
                 y: 0.0,
-                width: w,
-                height: h,
+                width: w.min(MAX_FULL_PAGE_PX),
+                height: h.min(MAX_FULL_PAGE_PX),
             };
             params["clip"] = json!({ "x": clip.x, "y": clip.y, "width": clip.width, "height": clip.height, "scale": 1 });
             params["captureBeyondViewport"] = json!(true);
@@ -747,6 +821,16 @@ impl Page {
             .get("data")
             .and_then(Value::as_str)
             .ok_or_else(|| JxError::new(ErrorKind::Protocol, "screenshot returned no data"))?;
+        const MAX_SCREENSHOT_B64: usize = 48 * 1024 * 1024;
+        if data.len() > MAX_SCREENSHOT_B64 {
+            return Err(JxError::new(
+                ErrorKind::ResourceExhausted,
+                format!(
+                    "screenshot payload {} bytes exceeds cap {MAX_SCREENSHOT_B64}; use jpeg, a clip, or element capture",
+                    data.len()
+                ),
+            ));
+        }
         Ok((data.to_string(), opts.format.mime()))
     }
 

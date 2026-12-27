@@ -40,6 +40,15 @@ pub struct Api {
     token: Option<String>,
     events: EventBus,
     started: Instant,
+    /// Request counters by status class for /metrics.
+    metrics: Metrics,
+}
+
+#[derive(Default)]
+struct Metrics {
+    requests: std::sync::atomic::AtomicU64,
+    errors: std::sync::atomic::AtomicU64,
+    sessions_created: std::sync::atomic::AtomicU64,
 }
 
 impl Api {
@@ -51,6 +60,7 @@ impl Api {
             token,
             events: EventBus::new(),
             started: Instant::now(),
+            metrics: Metrics::default(),
         }
     }
 
@@ -84,6 +94,11 @@ impl Api {
             }
         };
         if req.path.starts_with("/v1/") {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.metrics.requests.fetch_add(1, Relaxed);
+            if resp.status >= 400 {
+                self.metrics.errors.fetch_add(1, Relaxed);
+            }
             jx_core::log::info(
                 "jx-api",
                 &format!(
@@ -172,6 +187,46 @@ impl Api {
             ));
         }
 
+        if segs.as_slice() == ["metrics"] {
+            if req.method != "GET" {
+                return Ok(method_not_allowed("GET"));
+            }
+            self.check_host_origin(req)?;
+            self.authorize(req)?;
+            use std::sync::atomic::Ordering::Relaxed;
+            let body = format!(
+                "# HELP jx_requests_total API requests served\n\
+                 # TYPE jx_requests_total counter\n\
+                 jx_requests_total {}\n\
+                 # HELP jx_request_errors_total API requests with status >= 400\n\
+                 # TYPE jx_request_errors_total counter\n\
+                 jx_request_errors_total {}\n\
+                 # HELP jx_sessions_created_total Sessions created via the API\n\
+                 # TYPE jx_sessions_created_total counter\n\
+                 jx_sessions_created_total {}\n\
+                 # HELP jx_sessions Live sessions\n\
+                 # TYPE jx_sessions gauge\n\
+                 jx_sessions {}\n\
+                 # HELP jx_warm_sessions Pre-spawned warm sessions\n\
+                 # TYPE jx_warm_sessions gauge\n\
+                 jx_warm_sessions {}\n\
+                 # HELP jx_uptime_seconds Seconds since the API started\n\
+                 # TYPE jx_uptime_seconds gauge\n\
+                 jx_uptime_seconds {}\n",
+                self.metrics.requests.load(Relaxed),
+                self.metrics.errors.load(Relaxed),
+                self.metrics.sessions_created.load(Relaxed),
+                self.browser.session_count(),
+                self.browser.warm_count(),
+                self.started.elapsed().as_secs(),
+            );
+            return Ok(Response::new(
+                200,
+                "text/plain; version=0.0.4; charset=utf-8",
+                body.into_bytes(),
+            ));
+        }
+
         if segs.first() != Some(&"v1") {
             return Ok(Response::error(404, "not_found", "no such route"));
         }
@@ -219,6 +274,9 @@ impl Api {
                         None => Permission::Interact,
                     };
                     let handle = self.browser.new_session_with(&owner, mode, permission)?;
+                    self.metrics
+                        .sessions_created
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let info = handle.lock().unwrap_or_else(|e| e.into_inner()).info();
                     self.events
                         .publish(json!({"event": "session.created", "session_id": info.id}));
@@ -517,6 +575,20 @@ impl Api {
                 let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let events = s.active()?.network_events();
                 Ok(Response::json(200, &json!(events)))
+            }
+
+            ["v1", "sessions", id, "har"] => {
+                let handle = self.session(id, Operation::GetNetworkLogs, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let har = s.active()?.har();
+                Ok(Response::json(200, &har))
+            }
+
+            ["v1", "sessions", id, "trace"] => {
+                let handle = self.session(id, Operation::GetNetworkLogs, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let bundle = s.active()?.trace_bundle()?;
+                Ok(Response::json(200, &bundle))
             }
 
             ["v1", "sessions", id, "console"] => {

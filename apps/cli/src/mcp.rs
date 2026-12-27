@@ -180,6 +180,16 @@ pub fn tools() -> Vec<ToolDef> {
             input_schema: obj(json!({ "session_id": session_id_prop(), "clear": { "type": "boolean" } }), &["session_id"]),
         },
         ToolDef {
+            name: "browser_get_har",
+            description: "Network activity as HAR 1.2 JSON (redacted headers/URLs, no bodies).",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_get_trace",
+            description: "Debugging bundle: action trace (typed text never recorded), compact page, network HAR, console logs and a viewport screenshot.",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
             name: "browser_get_console_logs",
             description: "Console messages and page exceptions captured so far.",
             input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
@@ -550,6 +560,16 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
                 s.active()?.clear_network_log();
             }
             Ok(json_text(&serde_json::to_value(events)?))
+        }
+        "browser_get_har" => {
+            let handle = browser.get(&session_id, &agent, Operation::GetNetworkLogs)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.active()?.har()))
+        }
+        "browser_get_trace" => {
+            let handle = browser.get(&session_id, &agent, Operation::GetNetworkLogs)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.active()?.trace_bundle()?))
         }
         "browser_get_console_logs" => {
             let handle = browser.get(&session_id, &agent, Operation::GetDom)?;

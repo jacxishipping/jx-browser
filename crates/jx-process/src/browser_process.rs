@@ -53,6 +53,41 @@ pub struct BrowserProcess {
     started: Instant,
 }
 
+/// Drain Chromium stderr into a bounded rotating log file. Lines are
+/// flushed as they arrive so startup-failure tails are current; at
+/// `MAX_LOG_BYTES` the file rotates to `chrome.log.1` (one generation).
+fn spawn_log_drain(stderr: std::process::ChildStderr, log_path: PathBuf) {
+    const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader, Write};
+        let mut reader = BufReader::new(stderr);
+        let mut file = std::fs::File::create(&log_path).ok();
+        let mut written: u64 = 0;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if written + n as u64 > MAX_LOG_BYTES {
+                        if let Some(f) = file.take() {
+                            drop(f);
+                            let _ = std::fs::rename(&log_path, log_path.with_extension("log.1"));
+                        }
+                        file = std::fs::File::create(&log_path).ok();
+                        written = 0;
+                    }
+                    if let Some(f) = file.as_mut() {
+                        let _ = f.write_all(&line);
+                        let _ = f.flush();
+                        written += n as u64;
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Last `max` bytes of a log file, lossily decoded.
 fn read_log_tail(path: &Path, max: usize) -> String {
     use std::io::{Read, Seek, SeekFrom};
@@ -244,15 +279,17 @@ impl BrowserProcess {
         }
         // Keep a blank page alive as an initial target.
         cmd.arg("about:blank");
-        // Chromium is chatty on stderr. A pipe that nobody drains would fill
-        // and deadlock the browser, so stderr goes to a log file in the
-        // profile directory; startup failures read its tail.
+        // Chromium is chatty on stderr. It goes through a pipe drained by
+        // a thread into a bounded, rotating log file in the profile
+        // directory (chrome.log, one .1 generation, 8 MiB each): a direct
+        // file would grow without bound for a long-lived session, and an
+        // undrained pipe would deadlock the browser. Startup failures
+        // read the log tail.
         let log_path = opts.user_data_dir.join("chrome.log");
-        let log = std::fs::File::create(&log_path)?;
-        let log_err = log.try_clone()?;
+        let _ = std::fs::File::create(&log_path);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::from(log_err));
+            .stderr(Stdio::piped());
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -267,6 +304,9 @@ impl BrowserProcess {
             )
         })?;
         let pid = child.id();
+        if let Some(stderr) = child.stderr.take() {
+            spawn_log_drain(stderr, log_path.clone());
+        }
 
         let deadline = Instant::now() + opts.startup_timeout;
         let port = match requested_port {

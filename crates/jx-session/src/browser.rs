@@ -127,6 +127,19 @@ impl Browser {
     /// Create the manager and its data directories (no process yet).
     pub fn new(mut handle: BrowserHandle) -> JxResult<Self> {
         handle.paths.ensure()?;
+        // Proxy wiring, both directions: a configured proxy_url becomes
+        // Chromium's --proxy-server, and an operator-supplied
+        // --proxy-server extra_arg makes the SSRF policy proxy-aware
+        // (local DNS behind a proxy is not authoritative).
+        let has_proxy_arg = handle
+            .extra_args
+            .iter()
+            .any(|a| a == "--proxy-server" || a.starts_with("--proxy-server="));
+        if has_proxy_arg {
+            handle.policy.set_via_proxy(true);
+        } else if let Some(proxy) = handle.policy.proxy_url().map(str::to_string) {
+            handle.extra_args.push(format!("--proxy-server={proxy}"));
+        }
         // Resolve the headless shell once here rather than stat-ing the
         // filesystem (env, JX_BROWSER_HOME, Playwright cache, PATH) on
         // every session spawn.

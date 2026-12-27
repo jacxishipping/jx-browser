@@ -182,6 +182,71 @@ impl NetworkRecorder {
         }
     }
 
+    /// Export recorded request/response pairs as HAR 1.2 JSON.
+    /// Headers and URLs are the already-redacted forms; bodies are not
+    /// recorded, so entries carry sizes/timings only where known.
+    pub fn to_har(&self) -> Value {
+        use std::collections::HashMap;
+        let mut responses: HashMap<&str, &NetworkEvent> = HashMap::new();
+        for ev in &self.events {
+            if ev.event == "response" || ev.event == "failed" {
+                responses.insert(ev.request_id.as_str(), ev);
+            }
+        }
+        let entries: Vec<Value> = self
+            .events
+            .iter()
+            .filter(|e| e.event == "request" || e.event == "websocket")
+            .map(|req| {
+                let resp = responses.get(req.request_id.as_str());
+                let headers = |h: &BTreeMap<String, String>| -> Vec<Value> {
+                    h.iter()
+                        .map(|(k, v)| serde_json::json!({ "name": k, "value": v }))
+                        .collect()
+                };
+                serde_json::json!({
+                    "startedDateTime": "1970-01-01T00:00:00.000Z",
+                    "time": resp.and_then(|r| r.duration_ms).unwrap_or(0.0),
+                    "request": {
+                        "method": req.method.clone().unwrap_or_else(|| "GET".into()),
+                        "url": req.url,
+                        "httpVersion": "HTTP/1.1",
+                        "headers": headers(&req.headers),
+                        "queryString": [],
+                        "cookies": [],
+                        "headersSize": -1,
+                        "bodySize": -1
+                    },
+                    "response": {
+                        "status": resp.and_then(|r| r.status).unwrap_or(0),
+                        "statusText": if resp.map(|r| r.failed).unwrap_or(false) { "failed" } else { "" },
+                        "httpVersion": "HTTP/1.1",
+                        "headers": resp.map(|r| headers(&r.headers)).unwrap_or_default(),
+                        "cookies": [],
+                        "content": {
+                            "size": 0,
+                            "mimeType": resp.and_then(|r| r.content_type.clone()).unwrap_or_default()
+                        },
+                        "redirectURL": "",
+                        "headersSize": -1,
+                        "bodySize": -1
+                    },
+                    "cache": {},
+                    "timings": { "send": 0, "wait": resp.and_then(|r| r.duration_ms).unwrap_or(0.0), "receive": 0 },
+                    "_resourceType": req.resource_type,
+                    "_requestId": req.request_id
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "log": {
+                "version": "1.2",
+                "creator": { "name": "jx-browser", "version": env!("CARGO_PKG_VERSION") },
+                "entries": entries
+            }
+        })
+    }
+
     /// Drain every buffered CDP event through the recorder and return the
     /// resulting events.
     pub fn drain_connection(&mut self, conn: &mut CdpConnection) -> Vec<NetworkEvent> {

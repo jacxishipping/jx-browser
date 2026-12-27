@@ -41,6 +41,11 @@ type DnsCache = HashMap<String, (Instant, Vec<IpAddr>)>;
 pub struct NavigationPolicy {
     config: PolicyConfig,
     dns_cache: Arc<Mutex<DnsCache>>,
+    /// A forward proxy resolves hostnames for Chromium, so local DNS
+    /// answers must not decide the private-address check (behind many
+    /// proxies they are synthetic/fake IPs). Literal-IP, metadata,
+    /// internal-name, blocklist and allowlist checks still apply.
+    via_proxy: bool,
 }
 
 const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -50,10 +55,27 @@ const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl NavigationPolicy {
     pub fn new(config: PolicyConfig) -> Self {
+        let via_proxy = config.proxy_url.is_some();
         Self {
             config,
             dns_cache: Arc::new(Mutex::new(HashMap::new())),
+            via_proxy,
         }
+    }
+
+    /// Mark that Chromium reaches the network through a forward proxy
+    /// (e.g. `--proxy-server` in extra_args). See `via_proxy`.
+    pub fn set_via_proxy(&mut self, via_proxy: bool) {
+        self.via_proxy = via_proxy;
+    }
+
+    pub fn via_proxy(&self) -> bool {
+        self.via_proxy
+    }
+
+    /// Configured forward-proxy URL, if any.
+    pub fn proxy_url(&self) -> Option<&str> {
+        self.config.proxy_url.as_deref()
     }
 
     /// Check a URL including DNS resolution (cached, deadline-bounded,
@@ -160,6 +182,24 @@ impl NavigationPolicy {
                 .parse::<IpAddr>()
                 .map(|ip| !is_blocked_ip(&ip))
                 .unwrap_or(false);
+            if self.via_proxy {
+                // The proxy resolves the name; local DNS is meaningless
+                // (and often synthetic). What must never reach the proxy
+                // is a name that means "inside" to the proxy itself.
+                if host == "localhost"
+                    || host.ends_with(".localhost")
+                    || host.ends_with(".local")
+                    || host.ends_with(".internal")
+                    || host.ends_with(".intranet")
+                    || host.ends_with(".home.arpa")
+                {
+                    return CheckOutcome::Block(format!(
+                        "internal hostname blocked behind proxy: {host}"
+                    ));
+                }
+                // Literal IPs were already checked above; skip resolution.
+                return self.check_allowlist(&host);
+            }
             let resolved = resolve(&host, port);
             for ip in &resolved {
                 if is_blocked_ip(ip) {
@@ -172,12 +212,16 @@ impl NavigationPolicy {
                 return CheckOutcome::Block(format!("{host} did not resolve to any address"));
             }
         }
+        self.check_allowlist(&host)
+    }
+
+    fn check_allowlist(&self, host: &str) -> CheckOutcome {
         if !self.config.allowed_domains.is_empty()
             && !self
                 .config
                 .allowed_domains
                 .iter()
-                .any(|allowed| domain_matches(&host, allowed))
+                .any(|allowed| domain_matches(host, allowed))
         {
             return CheckOutcome::Block(format!("host {host} not in allowed_domains"));
         }
@@ -527,6 +571,44 @@ mod tests {
                 Ipv4Addr::new(93, 184, 216, 34)
             )])
             .is_allowed());
+    }
+
+    #[test]
+    fn proxy_mode_skips_local_dns_but_blocks_internal_names() {
+        let cfg = PolicyConfig {
+            proxy_url: Some("http://127.0.0.1:18082".into()),
+            ..Default::default()
+        };
+        let p = NavigationPolicy::new(cfg);
+        assert!(p.via_proxy());
+        // Synthetic/fake-IP local DNS (198.18/15) must not block a public
+        // site when the proxy does the real resolution.
+        assert!(p
+            .check_parts("https://example.com/", |_, _| vec![IpAddr::V4(
+                Ipv4Addr::new(198, 18, 0, 5)
+            )])
+            .is_allowed());
+        // Unresolvable locally is fine too.
+        assert!(p.check_parts("https://example.com/", no_dns).is_allowed());
+        // Names that mean "inside" to the proxy stay blocked.
+        for url in [
+            "http://localhost:8080/",
+            "http://printer.local/",
+            "http://db.internal/",
+            "http://10.0.0.5/",
+            "http://169.254.169.254/",
+            "http://metadata.google.internal/",
+        ] {
+            assert!(!p.check_parts(url, no_dns).is_allowed(), "{url}");
+        }
+        // Allowlist still applies behind a proxy.
+        let p = NavigationPolicy::new(PolicyConfig {
+            proxy_url: Some("http://127.0.0.1:18082".into()),
+            allowed_domains: vec!["example.com".into()],
+            ..Default::default()
+        });
+        assert!(!p.check_parts("https://other.com/", no_dns).is_allowed());
+        assert!(p.check_parts("https://example.com/", no_dns).is_allowed());
     }
 
     #[test]

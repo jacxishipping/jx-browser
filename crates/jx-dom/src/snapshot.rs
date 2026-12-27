@@ -25,7 +25,14 @@ pub struct ElementSnapshot {
     pub url: String,
     pub title: String,
     pub elements: Vec<ElementInfo>,
+    /// Interactive elements beyond the snapshot cap that were not
+    /// returned (payload bound; see `MAX_SNAPSHOT_ELEMENTS`).
+    pub truncated: usize,
 }
+
+/// Hard cap on snapshot elements: a pathological page must not produce
+/// an unbounded payload for the agent (or memory for us).
+pub const MAX_SNAPSHOT_ELEMENTS: usize = 2000;
 
 /// How a locator was satisfied.
 #[derive(Debug, Clone, PartialEq)]
@@ -123,6 +130,7 @@ const SNAPSHOT_JS: &str = r#"
     return 'other';
   };
   const results = [];
+  let truncated = 0;
   // Stable refs: elements already tagged keep their ref; numbering for
   // new elements continues past the highest existing ref, so a snapshot
   // after an action does not renumber everything the agent already saw.
@@ -153,6 +161,7 @@ const SNAPSHOT_JS: &str = r#"
     const labelText = el.id ? labelsByFor.get(el.id) : undefined;
     // innerText forces layout; read it once and share between fields.
     const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+    if (results.length >= 2000) { truncated += 1; continue; }
     results.push({
       ref,
       element_type: classify(el, tag, role),
@@ -171,7 +180,7 @@ const SNAPSHOT_JS: &str = r#"
       bounding_box: { x: r.x, y: r.y, width: r.width, height: r.height }
     });
   }
-  return { url: location.href, title: document.title, elements: results };
+  return { url: location.href, title: document.title, elements: results, truncated };
 })()
 "#;
 
@@ -197,6 +206,7 @@ pub fn build_snapshot(conn: &mut CdpConnection) -> JxResult<ElementSnapshot> {
         url,
         title,
         elements,
+        truncated: v.get("truncated").and_then(Value::as_u64).unwrap_or(0) as usize,
     })
 }
 
@@ -540,6 +550,7 @@ mod tests {
         let snap = ElementSnapshot {
             url: "https://example.com/".into(),
             title: "Example".into(),
+            truncated: 0,
             elements: vec![
                 el(ElementType::Button, "e1", "Sign in"),
                 el(ElementType::Link, "e2", "Sign up"),

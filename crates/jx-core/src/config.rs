@@ -113,6 +113,15 @@ pub struct NetworkPolicy {
     /// Extra URLs that may reach private addresses (explicit opt-in).
     #[serde(default)]
     pub allow_private_urls: Vec<String>,
+    /// Forward-proxy URL Chromium should use (`--proxy-server`). When set,
+    /// the SSRF policy becomes proxy-aware: the proxy resolves hostnames,
+    /// so local DNS answers (often synthetic behind a proxy) are not
+    /// trusted for the private-address check. Literal private IPs,
+    /// metadata hosts, localhost/internal names, the blocklist and the
+    /// allowlist are still enforced. Also auto-detected from a
+    /// `--proxy-server` extra_arg.
+    #[serde(default)]
+    pub proxy_url: Option<String>,
 }
 
 impl Default for NetworkPolicy {
@@ -122,6 +131,7 @@ impl Default for NetworkPolicy {
             allowed_domains: Vec::new(),
             blocked_domains: Vec::new(),
             allow_private_urls: Vec::new(),
+            proxy_url: None,
         }
     }
 }

@@ -304,6 +304,7 @@ mod tests {
             url: "https://example.com/".into(),
             title: "Example".into(),
             elements,
+            truncated: 0,
         }
     }
 
