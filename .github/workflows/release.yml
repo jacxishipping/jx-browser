@@ -13,6 +13,9 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Manual re-run for an existing tag (e.g. hosted-runner capacity
+  # cancelled a matrix job): dispatch from the tag ref.
+  workflow_dispatch:
 
 permissions:
   contents: write
