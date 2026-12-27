@@ -187,6 +187,8 @@ class JXBrowser:
         owner: Optional[str] = None,
         permission: Optional[str] = None,
         mode: Optional[str] = None,
+        profile: Optional[str] = None,
+        isolation: Optional[str] = None,
         command: str = "jx-browser",
         args: Optional[list[str]] = None,
         env: Optional[dict[str, str]] = None,
@@ -196,7 +198,17 @@ class JXBrowser:
         client.initialize()
         browser = cls(
             client,
-            {k: v for k, v in {"owner": owner, "permission": permission, "mode": mode}.items() if v},
+            {
+                k: v
+                for k, v in {
+                    "owner": owner,
+                    "permission": permission,
+                    "mode": mode,
+                    "profile": profile,
+                    "isolation": isolation,
+                }.items()
+                if v
+            },
         )
         browser.new_session()
         return browser
@@ -341,6 +353,25 @@ class Session:
 
     def console_logs(self) -> list[Any]:
         return _json_of(self._call("browser_get_console_logs"))
+
+    def compact_page(self, **options: Any) -> Any:
+        """Compact page; pass since=<snapshot_id> for a diff."""
+        blocks = self._call("browser_get_compact_page", options)
+        if options.get("format") == "markdown":
+            return _text_of(blocks)
+        return _json_of(blocks)
+
+    def save_profile(self, name: str) -> str:
+        """Save auth state under a named profile for the owner."""
+        return _text_of(self._call("browser_save_profile", {"name": name}))
+
+    def har(self) -> Any:
+        """Network activity as HAR 1.2 JSON (redacted)."""
+        return _json_of(self._call("browser_get_har"))
+
+    def trace(self) -> Any:
+        """Debugging bundle: trace, compact page, HAR, console, screenshot."""
+        return _json_of(self._call("browser_get_trace"))
 
     # ----- Status -----
 

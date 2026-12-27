@@ -78,10 +78,11 @@ test("launch, navigate, inspect, screenshot, close", { skip: !CHROMIUM && "set J
     const logs = await networkLogsWith(session);
     assert.ok(logs.some((e) => e.event === "request" && e.url.includes("127.0.0.1")));
 
-    // Clicking a link locator that does not exist must fail with ElementNotFound.
+    // Clicking a locator that never appears auto-waits, then times out
+    // naming the blocker.
     await assert.rejects(
       () => session.click({ text: "definitely not on the page" }),
-      (err: unknown) => err instanceof JXError && (err.kind === "element_not_found" || /no visible element/.test(err.message)),
+      (err: unknown) => err instanceof JXError && (err.kind === "timeout" || /auto-wait timed out/.test(err.message)),
     );
   } finally {
     await browser.close();

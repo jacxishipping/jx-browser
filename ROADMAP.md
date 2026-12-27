@@ -1,6 +1,13 @@
 # JX Browser Roadmap
 
-Where the project stands: v0.2.1 is a production-hardened core —
+Status: items 1-7 and the macOS half of 8 were implemented in the
+Unreleased pass after v0.2.1 (see `CHANGELOG.md`). Still open: SDK
+registry publishing (needs operator npm/PyPI accounts), the Windows
+session-info hang (needs a Windows host), `--remote-debugging-pipe`,
+and service-worker request interception. The release workflow and
+Docker image are implemented but unproven until the next tag/build.
+
+Where the project stood at v0.2.1: a production-hardened core —
 per-request SSRF interception, session isolation, MCP server (26
 tools), REST/WebSocket service, Browserless-compatible CDP endpoint,
 TypeScript and Python SDKs, and green CI across Linux (real-Chromium

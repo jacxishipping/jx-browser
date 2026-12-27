@@ -7,6 +7,34 @@ workspace and both SDKs; bump them together (workspace `Cargo.toml`,
 
 ## [Unreleased]
 
+Roadmap implementation pass (see `ROADMAP.md`):
+
+- Distribution: tag-triggered release workflow (Linux musl, macOS
+  arm64/x64, Windows binaries + SDK artifacts + `SHA256SUMS`, notes
+  from this changelog), `Dockerfile` (pinned Chrome for Testing,
+  non-root, token required off-loopback), `jx-browser install
+  --download [--version]` for explicit Chrome-for-Testing provisioning.
+  macOS CI installs Chrome and requires real-browser tests.
+- Context-mode sessions (`isolation: "context"`): isolated browser
+  contexts in a shared Chromium process. Measured 10 sessions:
+  1.05 s / 1242 MB vs 2.33 s / 3889 MB process mode (dev host).
+  Process-per-session remains the default.
+- Agent actionability: auto-wait (visible + enabled + stable box,
+  blocker named on timeout), stable element refs across snapshots,
+  compact-page snapshot diffs (`snapshot_id` + `since`).
+- Named auth-state profiles: save/restore cookies + localStorage per
+  owner (`browser_save_profile`, `POST /v1/sessions/{id}/profile`).
+- Scoped per-agent API tokens (`api_tokens`, SHA-256 digests):
+  forced owner identity, permission ceiling, session quota, domain
+  allowlist, TTL cap; raw CDP requires ADMIN ceiling.
+- Observability: HAR 1.2 export, trace bundle (action log never
+  records typed text), Prometheus `/metrics`.
+- Security: proxy-aware SSRF policy (`network.proxy_url`), WebSocket
+  constructor guard (Fetch does not pause ws handshakes), bounded
+  rotating `chrome.log`, snapshot/screenshot payload caps.
+- MCP tools: 26 -> 29 (`browser_get_har`, `browser_get_trace`,
+  `browser_save_profile`).
+
 ## [0.2.1] - 2026-12-25
 
 - Browserless-compatible raw CDP endpoint (opt-in

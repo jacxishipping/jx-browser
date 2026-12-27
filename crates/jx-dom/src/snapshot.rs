@@ -427,7 +427,7 @@ pub fn resolve_locator_wait(
     require_enabled: bool,
 ) -> JxResult<LocatorOutcome> {
     let deadline = std::time::Instant::now() + timeout;
-    let mut blocker = "element not found".to_string();
+    let mut blocker: String;
     let mut last_box: Option<(i64, i64, i64, i64)> = None;
     loop {
         match resolve_locator(conn, locator) {

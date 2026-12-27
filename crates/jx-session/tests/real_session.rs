@@ -173,7 +173,7 @@ fn browser_with_warm(name: &str, warm_pool_size: usize) -> Option<Browser> {
         paths,
         no_sandbox: true,
         optimization: OptimizationConfig {
-            max_concurrent_sessions: 16,
+            max_concurrent_sessions: 4,
             warm_pool_size,
             ..Default::default()
         },
@@ -964,7 +964,20 @@ fn context_mode_shares_process_but_isolates_cookies() {
 }
 #[test]
 fn density_benchmark() {
-    let Some(b) = browser("density") else { return };
+    let policy = NavigationPolicy::new(NetworkPolicy {
+        block_private_addresses: false,
+        ..Default::default()
+    });
+    let Some(b) = browser_custom(
+        "density",
+        policy,
+        OptimizationConfig {
+            max_concurrent_sessions: 16,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
     let base = serve(&[("/", "<!doctype html><title>x</title><button>Go</button>")]);
     for context in [false, true] {
         let start = std::time::Instant::now();

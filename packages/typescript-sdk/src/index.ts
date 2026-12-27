@@ -81,6 +81,10 @@ export interface LaunchOptions {
   owner?: string;
   /** Permission level granted to the owner. */
   permission?: Permission;
+  /** Saved auth profile to restore (cookies + localStorage). */
+  profile?: string;
+  /** "process" (default, dedicated Chromium) or "context" (shared process, denser, weaker isolation). */
+  isolation?: "process" | "context";
   /** Override the command that starts the MCP server. */
   command?: string;
   args?: string[];
@@ -249,6 +253,8 @@ export class JXBrowser {
       ...(options.mode ? { mode: options.mode } : {}),
       ...(options.owner ? { owner: options.owner } : {}),
       ...(options.permission ? { permission: options.permission } : {}),
+      ...(options.profile ? { profile: options.profile } : {}),
+      ...(options.isolation ? { isolation: options.isolation } : {}),
     });
     await browser.newSession();
     return browser;
@@ -262,6 +268,8 @@ export class JXBrowser {
       ...(overrides.mode ? { mode: overrides.mode } : {}),
       ...(overrides.owner ? { owner: overrides.owner } : {}),
       ...(overrides.permission ? { permission: overrides.permission } : {}),
+      ...(overrides.profile ? { profile: overrides.profile } : {}),
+      ...(overrides.isolation ? { isolation: overrides.isolation } : {}),
     };
     const result = jsonOf<{ session_id: string; mode: BrowserMode }>(
       await this.client.callTool("browser_launch", args),
@@ -439,6 +447,27 @@ export class Session {
 
   async consoleLogs(): Promise<unknown[]> {
     return jsonOf(await this.call("browser_get_console_logs"));
+  }
+
+  /** Compact page; pass `since` (a previous snapshot_id) for a diff. */
+  async compactPage(options: { since?: number; max_elements?: number; format?: "json" | "markdown" } = {}): Promise<unknown> {
+    const blocks = await this.call("browser_get_compact_page", options);
+    return options.format === "markdown" ? textOf(blocks) : jsonOf(blocks);
+  }
+
+  /** Save auth state under a named profile for this session's owner. */
+  async saveProfile(name: string): Promise<string> {
+    return textOf(await this.call("browser_save_profile", { name }));
+  }
+
+  /** Network activity as HAR 1.2 JSON (redacted). */
+  async har(): Promise<unknown> {
+    return jsonOf(await this.call("browser_get_har"));
+  }
+
+  /** Debugging bundle: trace, compact page, HAR, console, screenshot. */
+  async trace(): Promise<unknown> {
+    return jsonOf(await this.call("browser_get_trace"));
   }
 
   // ----- Status -----

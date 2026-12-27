@@ -74,12 +74,23 @@ Reaching a private address requires the explicit `allow_private_urls`
 opt-in (exact scheme/host, port when given); metadata hosts stay
 blocked even then.
 
+WebSocket handshakes are not paused by Fetch interception or
+`Network.setBlockedURLs` (verified against Chrome 159), so the
+page-context `WebSocket` constructor is wrapped by an init script:
+destinations the policy blocks get a socket that errors and closes
+without connecting. Behind a forward proxy (`network.proxy_url` or a
+`--proxy-server` extra arg) the policy is proxy-aware: local DNS is
+not trusted for the private-address check, while literal private IPs,
+metadata hosts, localhost/internal names, the blocklist and the
+allowlist still apply.
+
 Residuals, honestly: Chromium resolves DNS independently of the
 policy check, so a narrow rebinding TOCTOU window remains between
-check and connect; page WebSocket handshakes are not Fetch-intercepted
-(their URLs still pass the navigation policy only when the agent
-navigates). For hostile multi-tenant hosting, put the browser behind
-an egress proxy/firewall that blocks private ranges at connect time.
+check and connect; WebSockets created inside workers/service workers
+and public hostnames rebinding to private IPs over ws/wss are not
+caught by the constructor guard. For hostile multi-tenant hosting,
+put the browser behind an egress proxy/firewall that blocks private
+ranges at connect time.
 
 ## Credential hygiene
 

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 /// process boundary — explicit opt-in for trusted same-tenant agents).
 #[derive(Debug)]
 pub enum SessionProcess {
-    Own(BrowserProcess),
+    Own(Box<BrowserProcess>),
     Shared {
         process: Arc<Mutex<BrowserProcess>>,
         context_id: String,
@@ -57,6 +57,16 @@ impl SessionProcess {
             SessionProcess::Shared { process, .. } => {
                 process.lock().unwrap_or_else(|e| e.into_inner()).metrics()
             }
+        }
+    }
+    pub fn browser_version(&self) -> String {
+        match self {
+            SessionProcess::Own(p) => p.browser_version().to_string(),
+            SessionProcess::Shared { process, .. } => process
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .browser_version()
+                .to_string(),
         }
     }
     pub fn is_shared(&self) -> bool {
@@ -196,7 +206,7 @@ impl Session {
             grant: AgentGrant::new(owner, opts.permission),
             guard: Guard::new(),
             mode: opts.mode,
-            process: SessionProcess::Own(process),
+            process: SessionProcess::Own(Box::new(process)),
             pages: Vec::new(),
             active_page: 0,
             created_at: Instant::now(),

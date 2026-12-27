@@ -114,6 +114,8 @@ export interface SessionInfo {
   id: string;
   owner: string;
   mode: BrowserMode;
+  /** "process" (dedicated Chromium) or "context" (shared process). */
+  isolation?: string;
   created_at_ms: number;
   tabs: TabInfo[];
   suspended: boolean;
