@@ -48,7 +48,8 @@ pub fn tools() -> Vec<ToolDef> {
                 "mode": { "type": "string", "enum": ["lightweight", "full", "headed"], "description": "Execution profile" },
                 "owner": { "type": "string", "description": "Agent id that owns the session" },
                 "permission": { "type": "string", "enum": ["READ","INTERACT","DOWNLOAD","NETWORK","ADMIN"], "description": "Permission level granted to the owner" },
-                "profile": { "type": "string", "description": "Saved auth profile to restore (cookies + localStorage); created by browser_save_profile. Missing profile starts logged out." }
+                "profile": { "type": "string", "description": "Saved auth profile to restore (cookies + localStorage); created by browser_save_profile. Missing profile starts logged out." },
+                "isolation": { "type": "string", "enum": ["process", "context"], "description": "process (default): dedicated Chromium. context: isolated browser context in a shared process — much denser, weaker isolation, trusted same-tenant only." }
             }), &[]),
         },
         ToolDef {
@@ -305,7 +306,11 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             .unwrap_or(Permission::Interact);
         jx_api::router::validate_owner(owner)?;
         let profile = args.get("profile").and_then(Value::as_str);
-        let handle = browser.new_session_profile(owner, mode, permission, profile)?;
+        let handle = if args.get("isolation").and_then(Value::as_str) == Some("context") {
+            browser.new_session_context(owner, mode, permission, profile, &[], 0)?
+        } else {
+            browser.new_session_profile(owner, mode, permission, profile)?
+        };
         let session = handle.lock().unwrap_or_else(|e| e.into_inner());
         return Ok(json_text(
             &json!({ "session_id": session.id.to_string(), "mode": session.mode }),

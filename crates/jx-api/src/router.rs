@@ -293,40 +293,67 @@ impl Api {
                         None => Permission::Interact,
                     };
                     let profile = body.get("profile").and_then(Value::as_str);
-                    let handle = match &principal {
-                        Principal::Operator => self
-                            .browser
-                            .new_session_profile(&owner, mode, permission, profile)?,
-                        Principal::Scoped(t) => {
-                            if owner != t.name {
-                                return Err(JxError::permission_denied(
-                                    "scoped token may only create sessions for itself",
-                                ));
-                            }
-                            if permission > principal.ceiling() {
-                                return Err(JxError::permission_denied(format!(
-                                    "permission {permission:?} exceeds token ceiling {:?}",
-                                    principal.ceiling()
-                                )));
-                            }
-                            if let Some(max) = t.max_sessions {
-                                if self.browser.session_count_for(&t.name) >= max {
-                                    return Err(JxError::new(
-                                        jx_core::ErrorKind::ResourceExhausted,
-                                        format!("token {} session quota ({max}) reached", t.name),
-                                    ));
-                                }
-                            }
-                            self.browser.new_session_scoped(
-                                &owner,
-                                mode,
-                                permission,
-                                profile,
-                                &t.allowed_domains,
-                                t.session_ttl_seconds.unwrap_or(0),
-                            )?
+                    let context_mode = match body.get("isolation").and_then(Value::as_str) {
+                        None | Some("process") => false,
+                        Some("context") => true,
+                        Some(other) => {
+                            return Err(JxError::invalid_argument(format!(
+                                "unknown isolation {other}: use process or context"
+                            )))
                         }
                     };
+                    let handle =
+                        match &principal {
+                            Principal::Operator if context_mode => self
+                                .browser
+                                .new_session_context(&owner, mode, permission, profile, &[], 0)?,
+                            Principal::Operator => self
+                                .browser
+                                .new_session_profile(&owner, mode, permission, profile)?,
+                            Principal::Scoped(t) => {
+                                if owner != t.name {
+                                    return Err(JxError::permission_denied(
+                                        "scoped token may only create sessions for itself",
+                                    ));
+                                }
+                                if permission > principal.ceiling() {
+                                    return Err(JxError::permission_denied(format!(
+                                        "permission {permission:?} exceeds token ceiling {:?}",
+                                        principal.ceiling()
+                                    )));
+                                }
+                                if let Some(max) = t.max_sessions {
+                                    if self.browser.session_count_for(&t.name) >= max {
+                                        return Err(JxError::new(
+                                            jx_core::ErrorKind::ResourceExhausted,
+                                            format!(
+                                                "token {} session quota ({max}) reached",
+                                                t.name
+                                            ),
+                                        ));
+                                    }
+                                }
+                                if context_mode {
+                                    self.browser.new_session_context(
+                                        &owner,
+                                        mode,
+                                        permission,
+                                        profile,
+                                        &t.allowed_domains,
+                                        t.session_ttl_seconds.unwrap_or(0),
+                                    )?
+                                } else {
+                                    self.browser.new_session_scoped(
+                                        &owner,
+                                        mode,
+                                        permission,
+                                        profile,
+                                        &t.allowed_domains,
+                                        t.session_ttl_seconds.unwrap_or(0),
+                                    )?
+                                }
+                            }
+                        };
                     self.metrics
                         .sessions_created
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

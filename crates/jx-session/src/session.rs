@@ -10,7 +10,65 @@ use jx_permission::guard::{AgentGrant, Guard};
 use jx_process::{BrowserProcess, BrowserProcessOptions};
 use jx_resource::controller::{AdaptiveController, SessionUsage};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// How a session owns its Chromium: a dedicated process (default,
+/// strongest isolation) or a browser context inside a shared process
+/// (context mode: separate cookies/storage/cache, shared crash and
+/// process boundary — explicit opt-in for trusted same-tenant agents).
+#[derive(Debug)]
+pub enum SessionProcess {
+    Own(BrowserProcess),
+    Shared {
+        process: Arc<Mutex<BrowserProcess>>,
+        context_id: String,
+    },
+}
+
+impl SessionProcess {
+    pub fn addr(&self) -> std::net::SocketAddr {
+        match self {
+            SessionProcess::Own(p) => p.addr(),
+            SessionProcess::Shared { process, .. } => {
+                process.lock().unwrap_or_else(|e| e.into_inner()).addr()
+            }
+        }
+    }
+    pub fn pid(&self) -> u32 {
+        match self {
+            SessionProcess::Own(p) => p.pid(),
+            SessionProcess::Shared { process, .. } => {
+                process.lock().unwrap_or_else(|e| e.into_inner()).pid()
+            }
+        }
+    }
+    pub fn is_alive(&mut self) -> bool {
+        match self {
+            SessionProcess::Own(p) => p.is_alive(),
+            SessionProcess::Shared { process, .. } => {
+                process.lock().unwrap_or_else(|e| e.into_inner()).is_alive()
+            }
+        }
+    }
+    pub fn metrics(&self) -> Option<jx_process::ProcessSnapshot> {
+        match self {
+            SessionProcess::Own(p) => p.metrics(),
+            SessionProcess::Shared { process, .. } => {
+                process.lock().unwrap_or_else(|e| e.into_inner()).metrics()
+            }
+        }
+    }
+    pub fn is_shared(&self) -> bool {
+        matches!(self, SessionProcess::Shared { .. })
+    }
+    pub fn context_id(&self) -> Option<&str> {
+        match self {
+            SessionProcess::Shared { context_id, .. } => Some(context_id),
+            SessionProcess::Own(_) => None,
+        }
+    }
+}
 
 use crate::page::Page;
 
@@ -77,7 +135,7 @@ pub struct Session {
     pub grant: AgentGrant,
     pub guard: Guard,
     pub mode: BrowserMode,
-    pub process: BrowserProcess,
+    pub process: SessionProcess,
     pub pages: Vec<Page>,
     pub active_page: usize,
     pub created_at: Instant,
@@ -138,7 +196,7 @@ impl Session {
             grant: AgentGrant::new(owner, opts.permission),
             guard: Guard::new(),
             mode: opts.mode,
-            process,
+            process: SessionProcess::Own(process),
             pages: Vec::new(),
             active_page: 0,
             created_at: Instant::now(),
@@ -158,6 +216,103 @@ impl Session {
         // DOWNLOAD permission explicitly enables one download.
         let _ = session.set_download_behavior(false);
         Ok(session)
+    }
+
+    /// Open a session as a browser context inside a shared Chromium
+    /// process (context mode). The caller (manager) owns the shared
+    /// process lifecycle; this session only disposes its context on
+    /// close. Isolation is cookies/storage/cache per context, not a
+    /// process boundary.
+    pub fn open_context(
+        opts: SessionOptions,
+        shared: Arc<Mutex<BrowserProcess>>,
+    ) -> JxResult<Self> {
+        if let Some(dir) = &opts.download_dir {
+            std::fs::create_dir_all(dir)?;
+            jx_platform::restrict_permissions(dir);
+        }
+        let addr = shared.lock().unwrap_or_else(|e| e.into_inner()).addr();
+        // Create the context and its first target over the browser-level
+        // connection, then connect to the target like a normal page.
+        let (context_id, target_id) = {
+            let version = jx_cdp::http::version(addr, Duration::from_secs(5))?;
+            let ws = version.web_socket_debugger_url.ok_or_else(|| {
+                JxError::new(ErrorKind::Protocol, "browser has no webSocketDebuggerUrl")
+            })?;
+            let path = ws
+                .strip_prefix("ws://")
+                .and_then(|rest| rest.find('/').map(|i| &rest[i..]))
+                .ok_or_else(|| JxError::new(ErrorKind::Protocol, "unsupported browser ws url"))?
+                .to_string();
+            let mut conn = CdpConnection::connect(addr, &path, Duration::from_secs(5))?;
+            let ctx = conn.call("Target.createBrowserContext", serde_json::json!({}))?;
+            let context_id = ctx
+                .get("browserContextId")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    JxError::new(ErrorKind::Protocol, "createBrowserContext returned no id")
+                })?
+                .to_string();
+            let target = conn.call(
+                "Target.createTarget",
+                serde_json::json!({ "url": "about:blank", "browserContextId": context_id }),
+            )?;
+            let target_id = target
+                .get("targetId")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| JxError::new(ErrorKind::Protocol, "createTarget returned no id"))?
+                .to_string();
+            (context_id, target_id)
+        };
+        let owner = opts.owner.clone();
+        let mut session = Self {
+            id: opts.id.clone(),
+            owner: owner.clone(),
+            grant: AgentGrant::new(owner, opts.permission),
+            guard: Guard::new(),
+            mode: opts.mode,
+            process: SessionProcess::Shared {
+                process: shared,
+                context_id,
+            },
+            pages: Vec::new(),
+            active_page: 0,
+            created_at: Instant::now(),
+            last_activity: Instant::now(),
+            suspended: false,
+            download_dir: opts.download_dir.clone(),
+            ttl_seconds: opts.ttl_seconds,
+        };
+        session.attach_target(&opts, &target_id)?;
+        if let Some(state) = &opts.auth_profile {
+            if state.is_file() {
+                session.restore_storage_state(state)?;
+            }
+        }
+        let _ = session.set_download_behavior(false);
+        Ok(session)
+    }
+
+    /// Connect to an existing target by id and make it the active page.
+    fn attach_target(&mut self, opts: &SessionOptions, target_id: &str) -> JxResult<()> {
+        // Context targets have no direct DevTools socket (/json/list
+        // only lists the default context, and the per-page WS URL is
+        // rejected for them). Use a browser-level connection with a
+        // flat-mode attach; each page gets its own connection, so
+        // sessions never share a socket.
+        let mut conn = self.browser_conn()?;
+        conn.attach_flat(target_id)?;
+        let mut page = Page::new(
+            target_id.to_string(),
+            conn,
+            opts.policy.clone(),
+            opts.navigation_timeout,
+            opts.action_timeout,
+        );
+        page.enable_domains()?;
+        self.pages.push(page);
+        self.active_page = self.pages.len() - 1;
+        Ok(())
     }
 
     fn new_page_with(&mut self, opts: &SessionOptions) -> JxResult<&Page> {
@@ -199,6 +354,14 @@ impl Session {
     /// session's Chromium. Used by the raw CDP proxy; the address is
     /// loopback and must never be handed to clients directly.
     pub fn cdp_browser_endpoint(&self) -> JxResult<(std::net::SocketAddr, String)> {
+        if self.process.is_shared() {
+            // The browser-level endpoint controls every context in the
+            // shared process; handing it to one tenant would break the
+            // isolation context mode does provide.
+            return Err(JxError::permission_denied(
+                "raw CDP endpoint is not available for context-mode sessions",
+            ));
+        }
         let addr = self.process.addr();
         let browser_ws = jx_cdp::http::version(addr, Duration::from_secs(5))?
             .web_socket_debugger_url
@@ -229,8 +392,20 @@ impl Session {
     }
 
     /// Connect to the browser-level CDP endpoint (Target/Browser domains).
+    /// Internal use only; external raw-CDP access goes through
+    /// `cdp_browser_endpoint`, which refuses context-mode sessions.
     fn browser_conn(&self) -> JxResult<CdpConnection> {
-        let (addr, path) = self.cdp_browser_endpoint()?;
+        let addr = self.process.addr();
+        let ws = jx_cdp::http::version(addr, Duration::from_secs(5))?
+            .web_socket_debugger_url
+            .ok_or_else(|| {
+                JxError::new(ErrorKind::Protocol, "browser has no webSocketDebuggerUrl")
+            })?;
+        let path = ws
+            .strip_prefix("ws://")
+            .and_then(|rest| rest.find('/').map(|i| &rest[i..]))
+            .ok_or_else(|| JxError::new(ErrorKind::Protocol, "unsupported browser ws url"))?
+            .to_string();
         CdpConnection::connect(addr, &path, Duration::from_secs(5))
     }
 
@@ -247,6 +422,9 @@ impl Session {
                 params["downloadPath"] = serde_json::json!(dir.display().to_string());
             }
         }
+        if let Some(ctx) = self.process.context_id() {
+            params["browserContextId"] = serde_json::json!(ctx);
+        }
         conn.call("Browser.setDownloadBehavior", params)?;
         Ok(())
     }
@@ -259,14 +437,25 @@ impl Session {
                 format!("tab limit reached ({MAX_TABS} per session)"),
             ));
         }
-        // Create the target first so CDP lists it.
+        // Create the target first so CDP lists it. Context sessions must
+        // create it inside their context, never the default one.
         let mut browser_conn = self.browser_conn()?;
-        browser_conn.call(
-            "Target.createTarget",
-            serde_json::json!({ "url": "about:blank" }),
-        )?;
+        let mut params = serde_json::json!({ "url": "about:blank" });
+        if let Some(ctx) = self.process.context_id() {
+            params["browserContextId"] = serde_json::json!(ctx);
+        }
+        let created = browser_conn.call("Target.createTarget", params)?;
         drop(browser_conn);
-        self.new_page_with(opts)?;
+        if self.process.is_shared() {
+            let target_id = created
+                .get("targetId")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| JxError::new(ErrorKind::Protocol, "createTarget returned no id"))?
+                .to_string();
+            self.attach_target(opts, &target_id)?;
+        } else {
+            self.new_page_with(opts)?;
+        }
         Ok(())
     }
 
@@ -323,7 +512,8 @@ impl Session {
     /// On platforms without process suspension this is a no-op that does
     /// not claim the session is suspended.
     pub fn suspend(&mut self) -> JxResult<()> {
-        if self.suspended {
+        if self.suspended || self.process.is_shared() {
+            // SIGSTOP would freeze every context in the shared process.
             return Ok(());
         }
         match jx_platform::process_control::signal_group(self.process.pid(), true) {
@@ -398,6 +588,11 @@ impl Session {
             id: self.id.to_string(),
             owner: self.owner.clone(),
             mode: self.mode,
+            isolation: if self.process.is_shared() {
+                "context".into()
+            } else {
+                "process".into()
+            },
             created_at_ms: self
                 .created_at
                 .elapsed()
@@ -512,7 +707,19 @@ impl Session {
             p.conn.close();
         }
         self.pages.clear();
-        self.process.shutdown(grace)
+        match &mut self.process {
+            SessionProcess::Own(p) => p.shutdown(grace),
+            SessionProcess::Shared { context_id, .. } => {
+                let context_id = context_id.clone();
+                if let Ok(mut conn) = self.browser_conn() {
+                    let _ = conn.call(
+                        "Target.disposeBrowserContext",
+                        serde_json::json!({ "browserContextId": context_id }),
+                    );
+                }
+                Ok(())
+            }
+        }
     }
 }
 

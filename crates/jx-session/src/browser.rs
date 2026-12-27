@@ -98,6 +98,17 @@ struct WarmPool {
     closed: bool,
 }
 
+/// One shared Chromium process hosting context-mode sessions.
+struct SharedBrowser {
+    process: Arc<Mutex<jx_process::BrowserProcess>>,
+    mode: BrowserMode,
+    contexts: usize,
+    profile_dir: PathBuf,
+}
+
+/// Max contexts per shared process before another is spawned.
+const MAX_CONTEXTS_PER_PROCESS: usize = 20;
+
 #[derive(Default)]
 struct Registry {
     sessions: BTreeMap<SessionId, SessionHandle>,
@@ -111,6 +122,7 @@ pub struct Browser {
     pub handle: BrowserHandle,
     registry: Arc<Mutex<Registry>>,
     warm: Arc<Mutex<WarmPool>>,
+    shared: Arc<Mutex<Vec<SharedBrowser>>>,
     pub controller: AdaptiveController,
     closed: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -152,6 +164,7 @@ impl Browser {
             handle,
             registry: Arc::new(Mutex::new(Registry::default())),
             warm: Arc::new(Mutex::new(WarmPool::default())),
+            shared: Arc::new(Mutex::new(Vec::new())),
             controller,
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
@@ -519,6 +532,178 @@ impl Browser {
         Ok(handle)
     }
 
+    /// Open a context-mode session: an isolated browser context inside
+    /// a shared Chromium process (spawned on demand, up to
+    /// `MAX_CONTEXTS_PER_PROCESS` contexts each). Weaker isolation than
+    /// process-per-session — shared crash/process boundary — so this is
+    /// explicit opt-in for trusted same-tenant agents. Density is the
+    /// point: contexts cost a renderer, not a whole browser.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_session_context(
+        &self,
+        owner: &str,
+        mode: BrowserMode,
+        permission: Permission,
+        profile: Option<&str>,
+        allowed_domains: &[String],
+        ttl_seconds: u64,
+    ) -> JxResult<SessionHandle> {
+        let auth_profile = match profile {
+            Some(name) => Some(self.auth_profile_path(owner, name)?),
+            None => None,
+        };
+        {
+            let registry = lock(&self.registry);
+            let live = registry.sessions.len() + registry.pending;
+            if !self.controller.can_open_session(live) {
+                return Err(jx_core::JxError::new(
+                    jx_core::ErrorKind::ResourceExhausted,
+                    format!(
+                        "max_concurrent_sessions ({}) reached; close or suspend a session first",
+                        self.handle.optimization.max_concurrent_sessions
+                    ),
+                ));
+            }
+        }
+        let shared = self.acquire_shared(mode)?;
+        let id = SessionId::new();
+        {
+            let mut registry = lock(&self.registry);
+            registry.pending += 1;
+        }
+        let mut opts = SessionOptions::new(
+            owner,
+            self.handle.binary.path.clone(),
+            self.handle.paths.profiles.join(id.as_str()),
+        );
+        opts.id = id.clone();
+        opts.mode = mode;
+        opts.permission = permission;
+        opts.no_sandbox = self.handle.no_sandbox;
+        opts.navigation_timeout = self.handle.navigation_timeout;
+        opts.action_timeout = self.handle.action_timeout;
+        opts.policy = self.handle.policy.with_allowed_domains(allowed_domains);
+        opts.headless_shell = self.handle.headless_shell.clone();
+        opts.extra_args = spawn_args(&self.handle);
+        opts.download_dir = Some(self.handle.paths.downloads.join(id.as_str()));
+        opts.auth_profile = auth_profile;
+        opts.ttl_seconds = ttl_seconds;
+        let spawned = Session::open_context(opts, shared);
+        let mut registry = lock(&self.registry);
+        registry.pending -= 1;
+        match spawned {
+            Ok(session) => {
+                let handle: SessionHandle = Arc::new(Mutex::new(session));
+                registry.sessions.insert(id, Arc::clone(&handle));
+                Ok(handle)
+            }
+            Err(e) => {
+                drop(registry);
+                self.release_shared(mode);
+                Err(e)
+            }
+        }
+    }
+
+    /// Get a shared process for `mode` with a free context slot,
+    /// spawning one if needed. Increments its context count.
+    fn acquire_shared(
+        &self,
+        mode: BrowserMode,
+    ) -> JxResult<Arc<Mutex<jx_process::BrowserProcess>>> {
+        {
+            let mut shared = lock(&self.shared);
+            // Drop dead shared processes (their sessions are evicted by
+            // the reaper; the slot must not be handed out again).
+            shared.retain(|sb| {
+                sb.contexts > 0
+                    || sb
+                        .process
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_alive()
+            });
+            for sb in shared.iter_mut() {
+                if sb.mode == mode && sb.contexts < MAX_CONTEXTS_PER_PROCESS {
+                    let alive = sb
+                        .process
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_alive();
+                    if alive {
+                        sb.contexts += 1;
+                        return Ok(Arc::clone(&sb.process));
+                    }
+                }
+            }
+        }
+        // Spawn outside the lock.
+        let profile_dir = self
+            .handle
+            .paths
+            .profiles
+            .join(format!("shared-{}", SessionId::new().as_str()));
+        std::fs::create_dir_all(&profile_dir)?;
+        jx_platform::restrict_permissions(&profile_dir);
+        let _ = std::fs::write(
+            profile_dir.join(".jx-owner-pid"),
+            std::process::id().to_string(),
+        );
+        let executable = match mode {
+            BrowserMode::Lightweight => self
+                .handle
+                .headless_shell
+                .clone()
+                .unwrap_or_else(|| self.handle.binary.path.clone()),
+            _ => self.handle.binary.path.clone(),
+        };
+        let is_shell = executable != self.handle.binary.path;
+        let mut proc_opts = jx_process::BrowserProcessOptions::new(executable, &profile_dir);
+        proc_opts.headless = mode.headless() && !is_shell;
+        proc_opts.no_sandbox = self.handle.no_sandbox;
+        proc_opts.extra_args = spawn_args(&self.handle);
+        let process = jx_process::BrowserProcess::spawn(&proc_opts)?;
+        let process = Arc::new(Mutex::new(process));
+        lock(&self.shared).push(SharedBrowser {
+            process: Arc::clone(&process),
+            mode,
+            contexts: 1,
+            profile_dir,
+        });
+        Ok(process)
+    }
+
+    /// Release one context slot for `mode`; shut the shared process
+    /// down when its last context goes away.
+    fn release_shared(&self, mode: BrowserMode) {
+        let mut to_stop = Vec::new();
+        {
+            let mut shared = lock(&self.shared);
+            for sb in shared.iter_mut() {
+                if sb.mode == mode && sb.contexts > 0 {
+                    sb.contexts -= 1;
+                    break;
+                }
+            }
+            let mut i = 0;
+            while i < shared.len() {
+                if shared[i].contexts == 0 {
+                    to_stop.push(shared.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        for sb in to_stop {
+            let _ = sb
+                .process
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .shutdown(Duration::from_secs(5));
+            let _ = std::fs::remove_dir_all(&sb.profile_dir);
+        }
+    }
+
     /// Fetch a session, authorizing `agent` for `op`.
     pub fn get(&self, id: &SessionId, agent: &str, op: Operation) -> JxResult<SessionHandle> {
         let handle = self
@@ -581,10 +766,36 @@ impl Browser {
     /// controller. Busy sessions are skipped rather than queueing the
     /// caller behind a long navigation.
     pub fn usages(&self) -> Vec<jx_resource::SessionUsage> {
-        lock(&self.registry)
+        // Context sessions share one process: split its RSS across the
+        // contexts on it instead of counting the whole browser per
+        // session (which would make density look 10x worse and trip
+        // memory-pressure eviction spuriously).
+        let entries: Vec<(u32, bool, jx_resource::SessionUsage)> = lock(&self.registry)
             .sessions
             .values()
-            .filter_map(|h| h.try_lock().ok().map(|s| s.usage()))
+            .filter_map(|h| {
+                h.try_lock()
+                    .ok()
+                    .map(|s| (s.process.pid(), s.process.is_shared(), s.usage()))
+            })
+            .collect();
+        let mut shared_counts: std::collections::HashMap<u32, usize> =
+            std::collections::HashMap::new();
+        for (pid, shared, _) in &entries {
+            if *shared {
+                *shared_counts.entry(*pid).or_default() += 1;
+            }
+        }
+        entries
+            .into_iter()
+            .map(|(pid, shared, mut usage)| {
+                if shared {
+                    if let Some(n) = shared_counts.get(&pid) {
+                        usage.rss_mb /= *n as f64;
+                    }
+                }
+                usage
+            })
             .collect()
     }
 
@@ -597,13 +808,23 @@ impl Browser {
             .sessions
             .remove(id)
             .ok_or_else(|| jx_core::JxError::not_found(format!("no session {id}")))?;
-        let result = match lock_with_timeout(&handle, grace + Duration::from_secs(5)) {
-            Some(mut session) => session.close(grace),
-            None => Err(jx_core::JxError::new(
-                jx_core::ErrorKind::Timeout,
-                format!("session {id} is busy; close timed out waiting for its lock"),
-            )),
+        let (result, shared_mode) = match lock_with_timeout(&handle, grace + Duration::from_secs(5))
+        {
+            Some(mut session) => {
+                let shared_mode = session.process.is_shared().then_some(session.mode);
+                (session.close(grace), shared_mode)
+            }
+            None => (
+                Err(jx_core::JxError::new(
+                    jx_core::ErrorKind::Timeout,
+                    format!("session {id} is busy; close timed out waiting for its lock"),
+                )),
+                None,
+            ),
         };
+        if let Some(mode) = shared_mode {
+            self.release_shared(mode);
+        }
         if result.is_ok() {
             let _ = std::fs::remove_dir_all(self.handle.paths.profiles.join(id.as_str()));
         }
@@ -702,6 +923,7 @@ impl Browser {
     /// Exits when the manager shuts down.
     fn start_reaper(&self) {
         let registry = Arc::clone(&self.registry);
+        let shared = Arc::clone(&self.shared);
         let closed = Arc::clone(&self.closed);
         let handle = self.handle.clone();
         let controller = self.controller.clone();
@@ -715,6 +937,7 @@ impl Browser {
                     refilling: false,
                     closed: true,
                 })),
+                shared,
                 controller,
                 closed: Arc::clone(&closed),
             };
@@ -762,6 +985,15 @@ impl Browser {
             entries.push((id, handle));
         }
         if entries.is_empty() {
+            let shared: Vec<SharedBrowser> = std::mem::take(&mut *lock(&self.shared));
+            for sb in shared {
+                let _ = sb
+                    .process
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .shutdown(Duration::from_secs(5));
+                let _ = std::fs::remove_dir_all(&sb.profile_dir);
+            }
             return;
         }
         std::thread::scope(|scope| {
@@ -779,6 +1011,17 @@ impl Browser {
                 });
             }
         });
+        // Context sessions disposed their contexts above; now stop the
+        // shared processes themselves.
+        let shared: Vec<SharedBrowser> = std::mem::take(&mut *lock(&self.shared));
+        for sb in shared {
+            let _ = sb
+                .process
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .shutdown(Duration::from_secs(5));
+            let _ = std::fs::remove_dir_all(&sb.profile_dir);
+        }
     }
 }
 

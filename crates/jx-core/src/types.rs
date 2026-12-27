@@ -373,9 +373,16 @@ pub struct SessionInfo {
     pub id: String,
     pub owner: String,
     pub mode: BrowserMode,
+    /// `process` (dedicated Chromium) or `context` (shared process).
+    #[serde(default = "default_isolation")]
+    pub isolation: String,
     pub created_at_ms: u64,
     pub tabs: Vec<TabInfo>,
     pub suspended: bool,
+}
+
+fn default_isolation() -> String {
+    "process".into()
 }
 
 /// One network event captured by the network engine.

@@ -54,6 +54,11 @@ pub struct CdpConnection {
     events: VecDeque<CdpEvent>,
     interceptor: Option<EventInterceptor>,
     dropped_events: u64,
+    /// Flat-mode session id (Target.attachToTarget with flatten) for
+    /// targets that have no direct DevTools socket, e.g. pages inside
+    /// a browser context. Outgoing commands carry it; incoming events
+    /// for other sessions are dropped.
+    session_id: Option<String>,
 }
 
 impl std::fmt::Debug for CdpConnection {
@@ -74,6 +79,7 @@ impl CdpConnection {
             events: VecDeque::new(),
             interceptor: None,
             dropped_events: 0,
+            session_id: None,
         })
     }
 
@@ -91,6 +97,30 @@ impl CdpConnection {
             .and_then(|rest| rest.find('/').map(|i| &rest[i..]))
             .ok_or_else(|| JxError::protocol(format!("unsupported DevTools URL: {ws_url}")))?;
         Self::connect(addr, path, timeout)
+    }
+
+    /// Attach this (browser-level) connection to a target in flat mode
+    /// and route all further commands/events through that session.
+    pub fn attach_flat(&mut self, target_id: &str) -> JxResult<String> {
+        let result = self.call(
+            "Target.attachToTarget",
+            json!({ "targetId": target_id, "flatten": true }),
+        )?;
+        let session_id = result
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| JxError::protocol("attachToTarget returned no sessionId"))?
+            .to_string();
+        self.session_id = Some(session_id.clone());
+        Ok(session_id)
+    }
+
+    fn envelope(&self, id: u64, method: &str, params: &Value) -> String {
+        let mut msg = json!({ "id": id, "method": method, "params": params });
+        if let Some(sid) = &self.session_id {
+            msg["sessionId"] = json!(sid);
+        }
+        msg.to_string()
     }
 
     /// Send a CDP command and wait for its response.
@@ -114,8 +144,8 @@ impl CdpConnection {
         for (idx, (method, params)) in commands.iter().enumerate() {
             let id = self.next_id;
             self.next_id += 1;
-            let msg = json!({ "id": id, "method": method, "params": params });
-            self.ws.send_text(&msg.to_string())?;
+            let msg = self.envelope(id, method, params);
+            self.ws.send_text(&msg)?;
             pending.insert(id, (idx, method));
         }
         let mut results: Vec<Value> = vec![Value::Null; commands.len()];
@@ -175,8 +205,8 @@ impl CdpConnection {
     pub fn send_raw(&mut self, method: &str, params: Value) -> JxResult<()> {
         let id = self.next_id;
         self.next_id += 1;
-        let msg = json!({ "id": id, "method": method, "params": params });
-        self.ws.send_text(&msg.to_string())
+        let msg = self.envelope(id, method, &params);
+        self.ws.send_text(&msg)
     }
 
     /// Install the event interceptor (see [`EventInterceptor`]). Events it
@@ -202,14 +232,20 @@ impl CdpConnection {
                 .and_then(Value::as_str)
                 .map(str::to_string),
         };
+        // Flat mode: browser-level events for other sessions are not ours.
+        if let Some(sid) = &self.session_id {
+            if event.session_id.as_deref() != Some(sid.as_str()) {
+                return;
+            }
+        }
         if let Some(interceptor) = self.interceptor.as_mut() {
             if let Some((method, params)) = interceptor(&event) {
                 // Fire-and-forget: the response (if any) is ignored by the
                 // call loop as an unknown id.
                 let id = self.next_id;
                 self.next_id += 1;
-                let msg = json!({ "id": id, "method": method, "params": params });
-                let _ = self.ws.send_text(&msg.to_string());
+                let msg = self.envelope(id, &method, &params);
+                let _ = self.ws.send_text(&msg);
             }
         }
         if self.events.len() >= MAX_BUFFERED_EVENTS {

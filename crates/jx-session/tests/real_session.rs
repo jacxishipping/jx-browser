@@ -173,7 +173,7 @@ fn browser_with_warm(name: &str, warm_pool_size: usize) -> Option<Browser> {
         paths,
         no_sandbox: true,
         optimization: OptimizationConfig {
-            max_concurrent_sessions: 4,
+            max_concurrent_sessions: 16,
             warm_pool_size,
             ..Default::default()
         },
@@ -904,6 +904,103 @@ fn auth_profile_roundtrip() {
             .evaluate("document.getElementById('out').innerText")
             .unwrap();
         assert_eq!(out.as_str(), Some("cookie storage"));
+    }
+    b.shutdown();
+}
+
+#[test]
+fn context_mode_shares_process_but_isolates_cookies() {
+    let Some(b) = browser("context") else {
+        return;
+    };
+    let base = serve(&[(
+        "/app",
+        r#"<!doctype html><title>App</title><body><div id="out"></div>
+        <script>document.getElementById('out').innerText = document.cookie || 'none';</script>
+        </body>"#,
+    )]);
+    let mut pids = Vec::new();
+    let mut ids = Vec::new();
+    for owner in ["agent-a", "agent-b"] {
+        let handle = b
+            .new_session_context(
+                owner,
+                jx_core::BrowserMode::Lightweight,
+                Permission::Interact,
+                None,
+                &[],
+                0,
+            )
+            .expect("context session");
+        let mut s = handle.lock().unwrap();
+        assert!(s.process.is_shared());
+        assert_eq!(s.info().isolation, "context");
+        pids.push(s.process.pid());
+        ids.push(s.id.clone());
+        let page = s.active().expect("page");
+        page.goto(&format!("{base}/app")).expect("goto");
+        if owner == "agent-a" {
+            page.evaluate("document.cookie = 'who=a; path=/'; 'ok'")
+                .unwrap();
+        } else {
+            let out = page
+                .evaluate("document.getElementById('out').innerText")
+                .unwrap();
+            assert_eq!(
+                out.as_str(),
+                Some("none"),
+                "cookies must not leak across contexts"
+            );
+        }
+    }
+    assert_eq!(
+        pids[0], pids[1],
+        "context sessions share one Chromium process"
+    );
+    for id in &ids {
+        b.close_session(id, Duration::from_secs(5)).unwrap();
+    }
+    b.shutdown();
+}
+#[test]
+fn density_benchmark() {
+    let Some(b) = browser("density") else { return };
+    let base = serve(&[("/", "<!doctype html><title>x</title><button>Go</button>")]);
+    for context in [false, true] {
+        let start = std::time::Instant::now();
+        let mut ids = Vec::new();
+        for i in 0..10 {
+            let owner = format!("agent-{i}");
+            let handle = if context {
+                b.new_session_context(
+                    &owner,
+                    jx_core::BrowserMode::Lightweight,
+                    Permission::Interact,
+                    None,
+                    &[],
+                    0,
+                )
+            } else {
+                b.new_session_profile(
+                    &owner,
+                    jx_core::BrowserMode::Lightweight,
+                    Permission::Interact,
+                    None,
+                )
+            }
+            .expect("session");
+            let mut s = handle.lock().unwrap();
+            ids.push(s.id.clone());
+            s.active().unwrap().goto(&format!("{base}/")).unwrap();
+        }
+        let rss: f64 = b.usages().iter().map(|u| u.rss_mb).sum();
+        println!(
+            "DENSITY context={context} create+navigate10={:?} sum_rss_mb={rss:.0}",
+            start.elapsed()
+        );
+        for id in &ids {
+            b.close_session(id, Duration::from_secs(5)).unwrap();
+        }
     }
     b.shutdown();
 }
