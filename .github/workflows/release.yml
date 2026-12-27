@@ -37,11 +37,12 @@ jobs:
           - os: runcloud-standard-4
             target: x86_64-unknown-linux-musl
             archive: tar.gz
+          # Both macOS targets in one job: hosted macOS runner
+          # capacity starved the second parallel job twice (cancelled
+          # unacquired); the arm64 runner cross-builds x86_64 fine.
           - os: macos-latest
             target: aarch64-apple-darwin
-            archive: tar.gz
-          - os: macos-latest
-            target: x86_64-apple-darwin
+            extra_target: x86_64-apple-darwin
             archive: tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -52,7 +53,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.target }}${{ matrix.extra_target && format(',{0}', matrix.extra_target) || '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
@@ -64,29 +65,34 @@ jobs:
           sudo apt-get install -y -qq musl-tools
       - name: Build
         shell: bash
-        run: cargo build --release --locked -p jx-browser --target ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          for target in ${{ matrix.target }} ${{ matrix.extra_target }}; do
+            cargo build --release --locked -p jx-browser --target "$target"
+          done
       - name: Package
         shell: bash
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          name="jx-browser-${tag}-${{ matrix.target }}"
-          mkdir -p "dist/${name}"
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            cp "target/${{ matrix.target }}/release/jx-browser.exe" "dist/${name}/"
-          else
-            cp "target/${{ matrix.target }}/release/jx-browser" "dist/${name}/"
-          fi
-          cp README.md CHANGELOG.md LICENSE jx-browser.example.json "dist/${name}/"
-          cd dist
-          if [ "${{ matrix.archive }}" = "zip" ]; then
-            # bsdtar on Windows runners writes zip with -a.
-            tar -a -cf "${name}.zip" "${name}"
-          else
-            tar -czf "${name}.tar.gz" "${name}"
-          fi
-          rm -rf "${name}"
-          ls -la
+          for target in ${{ matrix.target }} ${{ matrix.extra_target }}; do
+            name="jx-browser-${tag}-${target}"
+            mkdir -p "dist/${name}"
+            if [ "${{ runner.os }}" = "Windows" ]; then
+              cp "target/${target}/release/jx-browser.exe" "dist/${name}/"
+            else
+              cp "target/${target}/release/jx-browser" "dist/${name}/"
+            fi
+            cp README.md CHANGELOG.md LICENSE jx-browser.example.json "dist/${name}/"
+            if [ "${{ matrix.archive }}" = "zip" ]; then
+              # bsdtar on Windows runners writes zip with -a.
+              tar -a -cf "dist/${name}.zip" -C dist "${name}"
+            else
+              tar -czf "dist/${name}.tar.gz" -C dist "${name}"
+            fi
+            rm -rf "dist/${name}"
+          done
+          ls -la dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: binary-${{ matrix.target }}
