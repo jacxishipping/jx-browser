@@ -39,7 +39,7 @@ real Chromium on Linux (see `CHANGELOG.md`):
 | TypeScript SDK `@jx-browser/sdk` | Implemented, e2e-tested against real Chromium |
 | Python SDK `jx-browser` | Implemented, e2e-tested against real Chromium |
 | Benchmark harness with JSON output | Implemented, measured on Linux x64 |
-| Desktop UI, installers | Not built yet (roadmap) |
+| Desktop UI, installers | Not built yet (see `ROADMAP.md`) |
 
 Windows and macOS support is written behind the platform abstraction but has
 not been executed on those hosts yet; only Linux x64 has been tested.
