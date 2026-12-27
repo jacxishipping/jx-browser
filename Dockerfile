@@ -19,11 +19,19 @@
 FROM rust:bookworm AS build
 RUN apt-get update \
  && apt-get install -y --no-install-recommends musl-tools gcc \
- && rm -rf /var/lib/apt/lists/* \
- && rustup target add x86_64-unknown-linux-musl
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
+# rust-toolchain.toml selects the `stable` channel, which rustup
+# treats as a different toolchain from the image's versioned
+# default. Copy it in before `rustup target add` so the musl
+# target lands on the toolchain cargo actually uses; adding it to
+# the image default left `stable` without musl std and the build
+# failed with "can't find crate for `core`" (exit 101).
+COPY rust-toolchain.toml ./
+RUN rustup target add x86_64-unknown-linux-musl
 COPY . .
 RUN rustc --version && cargo --version && musl-gcc --version | head -1 \
+ && rustup target list --installed \
  && cargo build --release --locked -p jx-browser \
       --target x86_64-unknown-linux-musl \
  && cp target/x86_64-unknown-linux-musl/release/jx-browser /jx-browser
