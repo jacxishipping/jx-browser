@@ -1004,3 +1004,64 @@ fn density_benchmark() {
     }
     b.shutdown();
 }
+
+#[test]
+fn websocket_handshake_to_private_address_is_blocked() {
+    // A TCP listener standing in for a private service: if the page's
+    // WebSocket handshake reaches it, Fetch interception is not covering
+    // WebSocket handshakes.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let page_html: &'static str = Box::leak(
+        format!(
+            r#"<!doctype html><title>ws</title><body><script>
+              const ws = new WebSocket('ws://{ws_addr}/socket');
+              ws.onopen = () => {{ document.title = 'ws-open'; }};
+              ws.onerror = () => {{ document.title = 'ws-blocked'; }};
+            </script></body>"#
+        )
+        .into_boxed_str(),
+    );
+    let routes: &'static [(&'static str, &'static str)] =
+        Box::leak(vec![("/ws", page_html)].into_boxed_slice());
+    let base = serve(routes);
+    let policy = NavigationPolicy::new(NetworkPolicy {
+        allow_private_urls: vec![base.clone()],
+        ..Default::default()
+    });
+    let Some(b) = browser_custom(
+        "ws-ssrf",
+        policy,
+        OptimizationConfig {
+            max_concurrent_sessions: 2,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let handle = b.new_session("agent-a").unwrap();
+    let mut s = handle.lock().unwrap();
+    let page = s.active().unwrap();
+    page.goto(&format!("{base}/ws")).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        // Pump CDP events so Fetch interception can act.
+        let title = page.title().unwrap_or_default();
+        if title == "ws-blocked" {
+            break;
+        }
+        assert_ne!(title, "ws-open", "websocket reached a private address");
+        assert!(
+            listener.accept().is_err(),
+            "websocket handshake reached the private listener"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "websocket was neither blocked nor opened (title={title})"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(s);
+    b.shutdown();
+}

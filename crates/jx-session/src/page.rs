@@ -122,6 +122,14 @@ impl Page {
                 json!({ "patterns": [{ "urlPattern": "*" }] }),
             ),
         ])?;
+        // Fetch does not pause WebSocket handshakes (verified Chrome
+        // 159); guard the constructor via an init script instead.
+        if let Some(script) = self.policy.websocket_guard_script() {
+            self.conn.call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": script }),
+            )?;
+        }
         Ok(())
     }
 

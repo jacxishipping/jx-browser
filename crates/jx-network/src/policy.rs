@@ -101,6 +101,90 @@ impl NavigationPolicy {
         }
     }
 
+    /// Init script guarding the page-context `WebSocket` constructor.
+    ///
+    /// Neither Fetch interception nor `Network.setBlockedURLs` pauses
+    /// WebSocket handshakes in Chromium (verified against Chrome 159),
+    /// so the constructor is wrapped before any page script runs and
+    /// destinations the policy would block get a socket that errors
+    /// and closes without connecting. Residuals, documented honestly:
+    /// WebSockets created inside workers/service workers and public
+    /// hostnames rebinding to private IPs are not caught by this
+    /// guard; http/https for those paths remains Fetch-checked.
+    pub fn websocket_guard_script(&self) -> Option<String> {
+        if !self.config.block_private_addresses && self.config.allowed_domains.is_empty() {
+            return None;
+        }
+        let allowed = serde_json::to_string(&self.config.allowed_domains).ok()?;
+        let allow_private: Vec<String> = self
+            .config
+            .allow_private_urls
+            .iter()
+            .filter_map(|e| {
+                ParsedUrl::parse(e).ok().map(|p| match p.port {
+                    Some(port) => format!("{}:{}", p.host.to_ascii_lowercase(), port),
+                    None => p.host.to_ascii_lowercase(),
+                })
+            })
+            .collect();
+        let allow_private = serde_json::to_string(&allow_private).ok()?;
+        let block_private = self.config.block_private_addresses;
+        Some(format!(
+            r#"(() => {{
+  const ALLOWED = {allowed};
+  const ALLOW_PRIVATE = {allow_private};
+  const BLOCK_PRIVATE = {block_private};
+  const NativeWS = window.WebSocket;
+  const isPrivateHost = (host) => {{
+    host = host.toLowerCase().replace(/^\[|\]$/g, '');
+    if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') ||
+        host.endsWith('.internal') || host === 'metadata.google.internal' || host === 'metadata') return true;
+    if (host === '::1' || host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')) return true;
+    const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(host);
+    if (!m) return false;
+    const [a, b] = [parseInt(m[1], 10), parseInt(m[2], 10)];
+    return a === 127 || a === 10 || a === 0 || (a === 192 && b === 168) ||
+      (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254) ||
+      (a === 100 && b >= 64 && b <= 127) || (a === 198 && (b === 18 || b === 19));
+  }};
+  const allowedDomain = (host) =>
+    ALLOWED.length === 0 || ALLOWED.some(d => host === d || host.endsWith('.' + d));
+  function GuardedWebSocket(url, protocols) {{
+    let parsed;
+    try {{ parsed = new URL(url, location.href); }} catch (e) {{ return new NativeWS(url, protocols); }}
+    const host = parsed.hostname.toLowerCase();
+    const hostPort = parsed.port ? host + ':' + parsed.port : host;
+    const privateAllowed = ALLOW_PRIVATE.includes(host) || ALLOW_PRIVATE.includes(hostPort);
+    const blocked = (BLOCK_PRIVATE && isPrivateHost(host) && !privateAllowed) || !allowedDomain(host);
+    if (!blocked) return new NativeWS(url, protocols);
+    const fake = new EventTarget();
+    fake.url = parsed.href;
+    fake.readyState = 3;
+    fake.bufferedAmount = 0;
+    fake.extensions = '';
+    fake.protocol = '';
+    fake.binaryType = 'blob';
+    fake.send = () => {{}};
+    fake.close = () => {{}};
+    fake.CONNECTING = 0; fake.OPEN = 1; fake.CLOSING = 2; fake.CLOSED = 3;
+    setTimeout(() => {{
+      const err = new Event('error');
+      fake.dispatchEvent(err);
+      if (typeof fake.onerror === 'function') fake.onerror(err);
+      const close = new CloseEvent('close', {{ code: 1006, wasClean: false }});
+      fake.dispatchEvent(close);
+      if (typeof fake.onclose === 'function') fake.onclose(close);
+    }}, 0);
+    return fake;
+  }}
+  GuardedWebSocket.prototype = NativeWS.prototype;
+  GuardedWebSocket.CONNECTING = 0; GuardedWebSocket.OPEN = 1;
+  GuardedWebSocket.CLOSING = 2; GuardedWebSocket.CLOSED = 3;
+  Object.defineProperty(window, 'WebSocket', {{ value: GuardedWebSocket, writable: true, configurable: true }});
+}})()"#
+        ))
+    }
+
     /// Configured forward-proxy URL, if any.
     pub fn proxy_url(&self) -> Option<&str> {
         self.config.proxy_url.as_deref()
