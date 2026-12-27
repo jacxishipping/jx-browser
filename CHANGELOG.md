@@ -5,7 +5,7 @@ workspace and both SDKs; bump them together (workspace `Cargo.toml`,
 `packages/typescript-sdk/package.json`, `packages/shared-types/package.json`,
 `packages/python-sdk/pyproject.toml`, and the SDK `clientInfo` strings).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-27
 
 Roadmap implementation pass (see `ROADMAP.md`):
 

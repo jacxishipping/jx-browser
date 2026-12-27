@@ -166,7 +166,7 @@ export class McpClient {
     await this.request("initialize", {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: {},
-      clientInfo: { name: "@jx-browser/sdk", version: "0.2.1" },
+      clientInfo: { name: "@jx-browser/sdk", version: "0.3.0" },
     });
     this.notify("notifications/initialized");
   }

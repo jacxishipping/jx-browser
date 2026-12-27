@@ -1,7 +1,7 @@
 # JX Browser Roadmap
 
-Status: items 1-7 and the macOS half of 8 were implemented in the
-Unreleased pass after v0.2.1 (see `CHANGELOG.md`). Still open: SDK
+Status: items 1-7 and the macOS half of 8 were implemented in
+v0.3.0 (see `CHANGELOG.md`). Still open: SDK
 registry publishing (needs operator npm/PyPI accounts), the Windows
 session-info hang (needs a Windows host), `--remote-debugging-pipe`,
 and service-worker request interception. The release workflow and
