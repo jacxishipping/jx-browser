@@ -14,6 +14,8 @@ pub struct PlatformPaths {
     pub downloads: PathBuf,
     /// Logs.
     pub logs: PathBuf,
+    /// Saved auth-state profiles, per owner: `auth-profiles/<owner>/<name>.json`.
+    pub auth_profiles: PathBuf,
 }
 
 impl PlatformPaths {
@@ -22,6 +24,7 @@ impl PlatformPaths {
             profiles: root.join("profiles"),
             downloads: root.join("downloads"),
             logs: root.join("logs"),
+            auth_profiles: root.join("auth-profiles"),
             data: root,
         }
     }
@@ -33,7 +36,13 @@ impl PlatformPaths {
     /// so other local users must not be able to read them regardless of
     /// the process umask.
     pub fn ensure(&self) -> std::io::Result<()> {
-        for d in [&self.data, &self.profiles, &self.downloads, &self.logs] {
+        for d in [
+            &self.data,
+            &self.profiles,
+            &self.downloads,
+            &self.logs,
+            &self.auth_profiles,
+        ] {
             std::fs::create_dir_all(d)?;
             restrict_permissions(d);
         }
@@ -68,6 +77,19 @@ pub fn executable_name(base: &str) -> String {
         format!("{base}.exe")
     } else {
         base.to_string()
+    }
+}
+
+/// Force `0600` on a file holding credentials (Unix); no-op elsewhere.
+pub fn restrict_file_permissions(file: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
     }
 }
 

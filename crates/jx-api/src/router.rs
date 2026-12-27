@@ -273,7 +273,10 @@ impl Api {
                         })?,
                         None => Permission::Interact,
                     };
-                    let handle = self.browser.new_session_with(&owner, mode, permission)?;
+                    let profile = body.get("profile").and_then(Value::as_str);
+                    let handle = self
+                        .browser
+                        .new_session_profile(&owner, mode, permission, profile)?;
                     self.metrics
                         .sessions_created
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -575,6 +578,31 @@ impl Api {
                 let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let events = s.active()?.network_events();
                 Ok(Response::json(200, &json!(events)))
+            }
+
+            ["v1", "profiles"] => match req.method.as_str() {
+                "GET" => {
+                    let owner = req.query("owner").unwrap_or_else(|| agent.clone());
+                    Ok(Response::json(
+                        200,
+                        &json!({ "owner": owner, "profiles": self.browser.list_auth_profiles(&owner) }),
+                    ))
+                }
+                _ => Ok(method_not_allowed("GET")),
+            },
+
+            ["v1", "sessions", id, "profile"] => {
+                if req.method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let name = required_str(&body, "name")?;
+                let sid = parse_session_id(id)?;
+                self.session(id, Operation::ManageSession, &agent)?;
+                self.browser.save_auth_profile(&sid, &agent, &name)?;
+                Ok(Response::json(
+                    200,
+                    &json!({ "saved": name, "owner": agent }),
+                ))
             }
 
             ["v1", "sessions", id, "har"] => {

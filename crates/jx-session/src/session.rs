@@ -39,6 +39,9 @@ pub struct SessionOptions {
     /// browser level until explicitly enabled for one download call;
     /// when enabled they land here, never in a shared directory.
     pub download_dir: Option<PathBuf>,
+    /// Saved auth-state file to restore (cookies + localStorage) after
+    /// the initial page opens, if it exists. See `save_storage_state`.
+    pub auth_profile: Option<PathBuf>,
 }
 
 impl SessionOptions {
@@ -57,6 +60,7 @@ impl SessionOptions {
             extra_args: Vec::new(),
             policy: NavigationPolicy::new(jx_core::NetworkPolicy::default()),
             download_dir: None,
+            auth_profile: None,
         }
     }
 }
@@ -137,6 +141,11 @@ impl Session {
             download_dir: opts.download_dir.clone(),
         };
         session.new_page_with(&opts)?;
+        if let Some(state) = &opts.auth_profile {
+            if state.is_file() {
+                session.restore_storage_state(state)?;
+            }
+        }
         // Downloads denied by default at the browser level: a page (or a
         // prompt-injected click) must not write files unless a caller with
         // DOWNLOAD permission explicitly enables one download.
@@ -393,6 +402,98 @@ impl Session {
             tabs,
             suspended: self.suspended,
         }
+    }
+
+    /// Save cookies + current-origin localStorage to `path` (0600).
+    /// The file is a credential: it restores a logged-in session.
+    /// localStorage is captured for the active page's origin only;
+    /// cookies are captured for all domains.
+    pub fn save_storage_state(&mut self, path: &std::path::Path) -> JxResult<()> {
+        let page = self.active()?;
+        let cookies = page
+            .conn
+            .call("Network.getAllCookies", serde_json::json!({}))?
+            .get("cookies")
+            .cloned()
+            .unwrap_or(serde_json::json!([]));
+        let origin_state = jx_dom::dom::evaluate(
+            &mut page.conn,
+            "(() => { const items = {}; try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); items[k] = localStorage.getItem(k); } } catch (e) {} return { origin: location.origin, items }; })()",
+        )
+        .unwrap_or(serde_json::json!({ "origin": null, "items": {} }));
+        let mut origins = Vec::new();
+        if origin_state
+            .get("origin")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|o| o.starts_with("http"))
+        {
+            origins.push(origin_state);
+        }
+        let state = serde_json::json!({
+            "version": 1,
+            "cookies": cookies,
+            "origins": origins,
+        });
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+            jx_platform::restrict_permissions(parent);
+        }
+        std::fs::write(path, serde_json::to_string(&state)?)?;
+        jx_platform::restrict_file_permissions(path);
+        Ok(())
+    }
+
+    /// Restore a state file written by [`Session::save_storage_state`]:
+    /// cookies immediately, localStorage via an init script that applies
+    /// on navigation to each saved origin.
+    pub fn restore_storage_state(&mut self, path: &std::path::Path) -> JxResult<()> {
+        let raw = std::fs::read_to_string(path)?;
+        let state: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| JxError::invalid_argument(format!("invalid auth profile: {e}")))?;
+        let page = self.active()?;
+        if let Some(cookies) = state.get("cookies").and_then(serde_json::Value::as_array) {
+            // Network.setCookies wants url or domain per cookie; getAllCookies
+            // output already carries domain/path. Drop fields it rejects.
+            let cleaned: Vec<serde_json::Value> = cookies
+                .iter()
+                .map(|c| {
+                    let mut out = serde_json::Map::new();
+                    for k in [
+                        "name", "value", "domain", "path", "secure", "httpOnly", "sameSite",
+                        "expires",
+                    ] {
+                        if let Some(v) = c.get(k) {
+                            out.insert(k.to_string(), v.clone());
+                        }
+                    }
+                    serde_json::Value::Object(out)
+                })
+                .collect();
+            if !cleaned.is_empty() {
+                page.conn.call(
+                    "Network.setCookies",
+                    serde_json::json!({ "cookies": cleaned }),
+                )?;
+            }
+        }
+        if let Some(origins) = state.get("origins").and_then(serde_json::Value::as_array) {
+            for entry in origins {
+                let Some(origin) = entry.get("origin").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let items = entry.get("items").cloned().unwrap_or(serde_json::json!({}));
+                let script = format!(
+                    "(() => {{ if (location.origin !== {}) return; try {{ const items = {}; for (const [k, v] of Object.entries(items)) localStorage.setItem(k, v); }} catch (e) {{}} }})()",
+                    serde_json::to_string(origin)?,
+                    serde_json::to_string(&items)?,
+                );
+                page.conn.call(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    serde_json::json!({ "source": script }),
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Shut the browser down and release resources.

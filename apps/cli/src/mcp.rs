@@ -47,8 +47,14 @@ pub fn tools() -> Vec<ToolDef> {
             input_schema: obj(json!({
                 "mode": { "type": "string", "enum": ["lightweight", "full", "headed"], "description": "Execution profile" },
                 "owner": { "type": "string", "description": "Agent id that owns the session" },
-                "permission": { "type": "string", "enum": ["READ","INTERACT","DOWNLOAD","NETWORK","ADMIN"], "description": "Permission level granted to the owner" }
+                "permission": { "type": "string", "enum": ["READ","INTERACT","DOWNLOAD","NETWORK","ADMIN"], "description": "Permission level granted to the owner" },
+                "profile": { "type": "string", "description": "Saved auth profile to restore (cookies + localStorage); created by browser_save_profile. Missing profile starts logged out." }
             }), &[]),
+        },
+        ToolDef {
+            name: "browser_save_profile",
+            description: "Save this session's auth state (cookies + current-origin localStorage) under a named profile for its owner, to restore on a later browser_launch with profile. The saved file is a credential.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "name": { "type": "string" } }), &["session_id", "name"]),
         },
         ToolDef {
             name: "browser_close",
@@ -298,7 +304,8 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             .and_then(Permission::parse)
             .unwrap_or(Permission::Interact);
         jx_api::router::validate_owner(owner)?;
-        let handle = browser.new_session_with(owner, mode, permission)?;
+        let profile = args.get("profile").and_then(Value::as_str);
+        let handle = browser.new_session_profile(owner, mode, permission, profile)?;
         let session = handle.lock().unwrap_or_else(|e| e.into_inner());
         return Ok(json_text(
             &json!({ "session_id": session.id.to_string(), "mode": session.mode }),
@@ -320,6 +327,12 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
         .unwrap_or_else(|| browser.owner_of(&session_id).unwrap_or_default());
 
     match name {
+        "browser_save_profile" => {
+            let name = require_str(args, "name")?.to_string();
+            browser.get(&session_id, &agent, Operation::ManageSession)?;
+            browser.save_auth_profile(&session_id, &agent, &name)?;
+            Ok(text(format!("profile {name} saved for {agent}")))
+        }
         "browser_close" => {
             browser.get(&session_id, &agent, Operation::ManageSession)?;
             browser.close_session(&session_id, Duration::from_secs(5))?;

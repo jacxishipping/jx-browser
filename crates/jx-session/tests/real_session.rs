@@ -845,3 +845,65 @@ fn auto_wait_stable_refs_and_snapshot_diff() {
     }
     b.shutdown();
 }
+
+#[test]
+fn auth_profile_roundtrip() {
+    let Some(b) = browser("profile") else {
+        return;
+    };
+    let base = serve(&[(
+        "/app",
+        r#"<!doctype html><title>App</title><body><div id="out"></div>
+        <script>
+          document.getElementById('out').innerText =
+            (document.cookie.includes('session=abc123') ? 'cookie ' : '') +
+            (localStorage.getItem('token') === 'xyz' ? 'storage' : '');
+        </script></body>"#,
+    )]);
+    let session_id;
+    {
+        let handle = b
+            .new_session_profile(
+                "agent-a",
+                jx_core::BrowserMode::Lightweight,
+                Permission::Interact,
+                Some("acme"),
+            )
+            .expect("session");
+        let mut s = handle.lock().unwrap();
+        session_id = s.id.clone();
+        let page = s.active().expect("page");
+        page.goto(&format!("{base}/app")).expect("goto");
+        page.evaluate(
+            "document.cookie = 'session=abc123; path=/'; localStorage.setItem('token', 'xyz'); 'ok'",
+        )
+        .unwrap();
+    }
+    b.save_auth_profile(&session_id, "agent-a", "acme")
+        .expect("save profile");
+    // Another owner cannot save over or read this profile namespace.
+    assert!(b.save_auth_profile(&session_id, "agent-b", "acme").is_err());
+    assert_eq!(b.list_auth_profiles("agent-a"), ["acme"]);
+    b.close_session(&session_id, Duration::from_secs(5))
+        .unwrap();
+
+    // Fresh session with the profile: cookie + localStorage restored.
+    {
+        let handle = b
+            .new_session_profile(
+                "agent-a",
+                jx_core::BrowserMode::Lightweight,
+                Permission::Interact,
+                Some("acme"),
+            )
+            .expect("session2");
+        let mut s = handle.lock().unwrap();
+        let page = s.active().expect("page");
+        page.goto(&format!("{base}/app")).expect("goto2");
+        let out = page
+            .evaluate("document.getElementById('out').innerText")
+            .unwrap();
+        assert_eq!(out.as_str(), Some("cookie storage"));
+    }
+    b.shutdown();
+}

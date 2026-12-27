@@ -318,6 +318,92 @@ impl Browser {
         mode: BrowserMode,
         permission: Permission,
     ) -> JxResult<SessionHandle> {
+        self.new_session_profile(owner, mode, permission, None)
+    }
+
+    /// Path of a saved auth-state profile. Owner and name are validated
+    /// to a safe charset: they become path components, and a profile is
+    /// a credential that must never be reachable by another owner.
+    pub fn auth_profile_path(&self, owner: &str, name: &str) -> JxResult<PathBuf> {
+        for (what, v) in [("owner", owner), ("profile name", name)] {
+            if v.is_empty()
+                || v.len() > 64
+                || !v
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+                || v.contains("..")
+            {
+                return Err(jx_core::JxError::invalid_argument(format!(
+                    "{what} must be 1-64 chars of [A-Za-z0-9._@-]"
+                )));
+            }
+        }
+        Ok(self
+            .handle
+            .paths
+            .auth_profiles
+            .join(owner)
+            .join(format!("{name}.json")))
+    }
+
+    /// Save a session's auth state under `name` for its owner.
+    pub fn save_auth_profile(&self, id: &SessionId, owner: &str, name: &str) -> JxResult<PathBuf> {
+        let path = self.auth_profile_path(owner, name)?;
+        let handle = self
+            .handle_of(id)
+            .ok_or_else(|| jx_core::JxError::not_found(format!("no session {id}")))?;
+        let mut session = lock(&handle);
+        if session.owner != owner {
+            return Err(jx_core::JxError::permission_denied(format!(
+                "session {id} belongs to {}, not {owner}",
+                session.owner
+            )));
+        }
+        session.save_storage_state(&path)?;
+        Ok(path)
+    }
+
+    /// List saved auth profile names for an owner.
+    pub fn list_auth_profiles(&self, owner: &str) -> Vec<String> {
+        let Ok(dir) = self
+            .auth_profile_path(owner, "x")
+            .map(|p| p.parent().map(|d| d.to_path_buf()).unwrap_or_default())
+        else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|e| {
+                        e.file_name()
+                            .to_str()
+                            .and_then(|n| n.strip_suffix(".json"))
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// Open a session, optionally restoring a saved auth profile.
+    /// A named profile that does not exist yet is not an error: the
+    /// session starts logged out and `save_auth_profile` creates it.
+    /// Profile sessions never come from the warm pool (restoration
+    /// happens at spawn).
+    pub fn new_session_profile(
+        &self,
+        owner: &str,
+        mode: BrowserMode,
+        permission: Permission,
+        profile: Option<&str>,
+    ) -> JxResult<SessionHandle> {
+        let auth_profile = match profile {
+            Some(name) => Some(self.auth_profile_path(owner, name)?),
+            None => None,
+        };
         self.ensure_warm_pool();
         {
             let registry = lock(&self.registry);
@@ -335,37 +421,39 @@ impl Browser {
         // Warm checkout: reassign ownership on the never-navigated session
         // and register it. Its profile is fresh, so isolation is identical
         // to a cold spawn; only the startup wait is gone.
-        if let Some(handle) = self.checkout_warm(mode) {
-            let id = {
-                let mut session = lock(&handle);
-                session.owner = owner.to_string();
-                session.grant = jx_permission::AgentGrant::new(owner, permission);
-                session.created_at = std::time::Instant::now();
-                session.touch();
-                session.id.clone()
-            };
-            let mut registry = lock(&self.registry);
-            // Another thread may have taken the last slot while we checked
-            // out; if so, put the session back and fall through to the cap
-            // error a cold spawn would have produced.
-            if self
-                .controller
-                .can_open_session(registry.sessions.len() + registry.pending)
-            {
-                registry.sessions.insert(id, Arc::clone(&handle));
+        if auth_profile.is_none() {
+            if let Some(handle) = self.checkout_warm(mode) {
+                let id = {
+                    let mut session = lock(&handle);
+                    session.owner = owner.to_string();
+                    session.grant = jx_permission::AgentGrant::new(owner, permission);
+                    session.created_at = std::time::Instant::now();
+                    session.touch();
+                    session.id.clone()
+                };
+                let mut registry = lock(&self.registry);
+                // Another thread may have taken the last slot while we checked
+                // out; if so, put the session back and fall through to the cap
+                // error a cold spawn would have produced.
+                if self
+                    .controller
+                    .can_open_session(registry.sessions.len() + registry.pending)
+                {
+                    registry.sessions.insert(id, Arc::clone(&handle));
+                    drop(registry);
+                    self.ensure_warm_pool();
+                    return Ok(handle);
+                }
                 drop(registry);
-                self.ensure_warm_pool();
-                return Ok(handle);
+                lock(&self.warm).ready.push(handle);
+                return Err(jx_core::JxError::new(
+                    jx_core::ErrorKind::ResourceExhausted,
+                    format!(
+                        "max_concurrent_sessions ({}) reached; close or suspend a session first",
+                        self.handle.optimization.max_concurrent_sessions
+                    ),
+                ));
             }
-            drop(registry);
-            lock(&self.warm).ready.push(handle);
-            return Err(jx_core::JxError::new(
-                jx_core::ErrorKind::ResourceExhausted,
-                format!(
-                    "max_concurrent_sessions ({}) reached; close or suspend a session first",
-                    self.handle.optimization.max_concurrent_sessions
-                ),
-            ));
         }
         let id = SessionId::new();
         {
@@ -394,6 +482,7 @@ impl Browser {
         opts.headless_shell = self.handle.headless_shell.clone();
         opts.extra_args = spawn_args(&self.handle);
         opts.download_dir = Some(self.handle.paths.downloads.join(id.as_str()));
+        opts.auth_profile = auth_profile;
 
         let spawned = Session::open(opts);
         let mut registry = lock(&self.registry);

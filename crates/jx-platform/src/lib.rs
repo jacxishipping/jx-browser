@@ -8,7 +8,9 @@ pub mod paths;
 pub mod process_control;
 
 pub use chromium::{discover_chromium, discover_headless_shell, ChromiumBinary, DiscoverySource};
-pub use paths::{data_dir, executable_name, restrict_permissions, PlatformPaths};
+pub use paths::{
+    data_dir, executable_name, restrict_file_permissions, restrict_permissions, PlatformPaths,
+};
 pub use process_control::{kill_tree, ProcessPlatform};
 
 /// The platform JX Browser is running on.
