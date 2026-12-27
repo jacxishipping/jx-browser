@@ -17,6 +17,9 @@ COMMANDS:
   doctor                    Check host dependencies and Chromium discovery
   status                    Show platform, paths and configuration
   install [--from <dir>]    Provision Chromium from a local directory into JX_BROWSER_HOME
+  install --download [--version <v>]
+                            Download pinned Chrome for Testing (full + headless
+                            shell) into JX_BROWSER_HOME; explicit opt-in only
   launch [--mode <m>]       Launch a browser and keep it running until Ctrl-C
   screenshot <url> [--out <file>] [--full-page]
                             Navigate to a URL and save a PNG screenshot
@@ -350,13 +353,48 @@ fn config_cmd(args: &[String]) -> JxResult<ExitCode> {
     }
 }
 
-/// Provision Chromium into `JX_BROWSER_HOME` from a local directory.
-/// No downloads are attempted without explicit approval.
+/// Default Chrome for Testing pin for `install --download`. Keep in
+/// sync with `CFT_VERSION` in `.github/workflows/ci.yml` and the
+/// Dockerfile; bump deliberately, not implicitly.
+const DEFAULT_CFT_VERSION: &str = "159.0.8154.112";
+
+const INSTALL_USAGE: &str = "\
+usage:
+  jx-browser install --from <dir>            copy a local Chromium/Chrome-for-Testing dir
+  jx-browser install --download [--version <v>]
+                                             download Chrome for Testing (full + headless
+                                             shell) into JX_BROWSER_HOME
+Downloads happen only with the explicit --download flag; discovery
+never downloads. Default version is pinned; --version overrides it.
+";
+
+/// Provision Chromium into `JX_BROWSER_HOME`, from a local directory
+/// (`--from`) or, only on explicit request, by downloading a pinned
+/// Chrome for Testing build (`--download`).
 fn install(args: &[String]) -> JxResult<ExitCode> {
-    validate_flags(args, &["--from"], &[])?;
+    validate_flags(args, &["--from", "--version"], &["--download", "--help"])?;
+    if flag(args, "--help") {
+        print!("{INSTALL_USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if flag(args, "--download") && option(args, "--from").is_some() {
+        return Err(jx_core::JxError::invalid_argument(
+            "--from and --download are mutually exclusive",
+        ));
+    }
+    if flag(args, "--download") {
+        return install_download(option(args, "--version").as_deref());
+    }
+    if option(args, "--version").is_some() {
+        return Err(jx_core::JxError::invalid_argument(
+            "--version only applies to install --download",
+        ));
+    }
     let Some(from) = option(args, "--from") else {
         println!("Nothing to install automatically: JX Browser does not download browsers without explicit approval.");
-        println!("Provide an existing Chromium/Chrome-For-Testing directory:");
+        println!("Download the pinned Chrome for Testing build:");
+        println!("  jx-browser install --download");
+        println!("or provide an existing Chromium/Chrome-For-Testing directory:");
         println!("  jx-browser install --from /path/to/chrome-linux64");
         println!(
             "or point directly at an executable with --executable <path> or JX_BROWSER_EXECUTABLE."
@@ -402,6 +440,247 @@ fn install(args: &[String]) -> JxResult<ExitCode> {
         home.display()
     );
     Ok(ExitCode::SUCCESS)
+}
+
+/// Chrome for Testing platform slug for this host, or a clear refusal.
+/// CfT publishes linux64 / mac-arm64 / mac-x64 / win64 (and win32,
+/// which we do not support).
+fn cft_platform() -> JxResult<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Ok("linux64"),
+        ("macos", "aarch64") => Ok("mac-arm64"),
+        ("macos", "x86_64") => Ok("mac-x64"),
+        ("windows", "x86_64") => Ok("win64"),
+        (os, arch) => Err(jx_core::JxError::new(
+            jx_core::ErrorKind::BrowserUnavailable,
+            format!(
+                "install --download has no Chrome for Testing build for {os}/{arch}; \
+                 provision Chromium manually with `jx-browser install --from <dir>` \
+                 or set JX_BROWSER_EXECUTABLE"
+            ),
+        )),
+    }
+}
+
+fn install_home() -> PathBuf {
+    match std::env::var_os("JX_BROWSER_HOME") {
+        Some(home) if !home.is_empty() => PathBuf::from(home),
+        _ => jx_platform::data_dir().join("browser"),
+    }
+}
+
+/// Download pinned Chrome for Testing (full + headless shell) into the
+/// browser home, in the layout discovery already understands:
+/// `chrome-<platform>/...` and `chrome-headless-shell-<platform>/...`
+/// (macOS full Chrome ships as an .app bundle; a `Chromium.app`
+/// symlink tree is added so the existing discovery paths find it).
+///
+/// No new dependencies: the download shells out to `curl` (or `wget`)
+/// and extraction to `unzip` (or `python3 -m zipfile`, or `tar` on
+/// Windows), each with a clear error when missing. Archives are
+/// size-capped and checked for zip magic + a minimum size before
+/// extraction; this is integrity against truncation, not a signature
+/// check — the source is Google's public CfT bucket over HTTPS.
+fn install_download(version: Option<&str>) -> JxResult<ExitCode> {
+    let version = version.unwrap_or(DEFAULT_CFT_VERSION);
+    // The version goes into a URL path and a directory name; accept
+    // only the dotted-numeric shape CfT actually publishes.
+    if version.is_empty()
+        || !version.chars().all(|c| c.is_ascii_digit() || c == '.')
+        || version.starts_with('.')
+        || version.ends_with('.')
+        || version.contains("..")
+    {
+        return Err(jx_core::JxError::invalid_argument(format!(
+            "invalid Chrome for Testing version {version:?}; expected e.g. {DEFAULT_CFT_VERSION}"
+        )));
+    }
+    let platform = cft_platform()?;
+    let home = install_home();
+    std::fs::create_dir_all(&home)?;
+    println!(
+        "downloading Chrome for Testing {version} ({platform}) into {}",
+        home.display()
+    );
+    for kind in ["chrome", "chrome-headless-shell"] {
+        let dir_name = format!("{kind}-{platform}");
+        let zip_name = format!("{dir_name}.zip");
+        let url = format!(
+            "https://storage.googleapis.com/chrome-for-testing-public/{version}/{platform}/{zip_name}"
+        );
+        let zip_path = home.join(&zip_name);
+        download_file(&url, &zip_path)?;
+        check_zip(&zip_path)?;
+        // Replace any previous copy of this build directory; the zip
+        // contains exactly one top-level directory named `dir_name`.
+        let dest = home.join(&dir_name);
+        if dest.exists() {
+            std::fs::remove_dir_all(&dest)?;
+        }
+        extract_zip(&zip_path, &home)?;
+        let _ = std::fs::remove_file(&zip_path);
+        if !dest.is_dir() {
+            return Err(jx_core::JxError::new(
+                jx_core::ErrorKind::BrowserUnavailable,
+                format!("downloaded archive did not contain {dir_name}/"),
+            ));
+        }
+        println!("  installed {dir_name}");
+    }
+    if platform.starts_with("mac-") {
+        link_macos_app(&home, platform)?;
+    }
+    println!(
+        "set JX_BROWSER_HOME={} (or rely on discovery)",
+        home.display()
+    );
+    println!("verify with: jx-browser doctor");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// macOS CfT full Chrome is `chrome-mac-<arch>/Google Chrome for
+/// Testing.app`; discovery looks for `Chromium.app/Contents/MacOS/
+/// Chromium` under the browser home. Add that as a symlink tree
+/// pointing into the bundle (relative, so the home stays movable).
+#[cfg(unix)]
+fn link_macos_app(home: &std::path::Path, platform: &str) -> JxResult<()> {
+    let macos_dir = home.join("Chromium.app/Contents/MacOS");
+    std::fs::create_dir_all(&macos_dir)?;
+    let link = macos_dir.join("Chromium");
+    let _ = std::fs::remove_file(&link);
+    let target = format!(
+        "../../../../chrome-{platform}/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+    );
+    std::os::unix::fs::symlink(&target, &link)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn link_macos_app(_home: &std::path::Path, _platform: &str) -> JxResult<()> {
+    Ok(())
+}
+
+fn run_tool(program: &str, args: &[&std::ffi::OsStr]) -> Option<JxResult<()>> {
+    // stdin closed: an extractor that prompts (disk full, overwrite)
+    // must fail, never hang waiting on a terminal that may not exist.
+    match std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => Some(Ok(())),
+        Ok(status) => Some(Err(jx_core::JxError::new(
+            jx_core::ErrorKind::BrowserUnavailable,
+            format!("{program} exited with {status}"),
+        ))),
+        // Not installed: let the caller try the next tool.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(Err(jx_core::JxError::new(
+            jx_core::ErrorKind::BrowserUnavailable,
+            format!("cannot run {program}: {e}"),
+        ))),
+    }
+}
+
+fn download_file(url: &str, dest: &std::path::Path) -> JxResult<()> {
+    println!("  {url}");
+    // Cap the archive size: CfT full Chrome is ~200 MB; 1 GiB is a
+    // generous bound against a runaway or hostile response.
+    let curl = run_tool(
+        "curl",
+        &[
+            "-fL".as_ref(),
+            "--retry".as_ref(),
+            "3".as_ref(),
+            "--max-filesize".as_ref(),
+            "1073741824".as_ref(),
+            "-o".as_ref(),
+            dest.as_os_str(),
+            url.as_ref(),
+        ],
+    );
+    if let Some(result) = curl {
+        return result;
+    }
+    let wget = run_tool("wget", &["-O".as_ref(), dest.as_os_str(), url.as_ref()]);
+    if let Some(result) = wget {
+        return result;
+    }
+    Err(jx_core::JxError::new(
+        jx_core::ErrorKind::BrowserUnavailable,
+        "install --download needs curl or wget on PATH; install one, or \
+         provision Chromium manually with `jx-browser install --from <dir>`",
+    ))
+}
+
+fn check_zip(path: &std::path::Path) -> JxResult<()> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).map_err(|e| {
+        jx_core::JxError::new(
+            jx_core::ErrorKind::BrowserUnavailable,
+            format!("downloaded {} is truncated: {e}", path.display()),
+        )
+    })?;
+    let size = file.metadata()?.len();
+    // Real CfT archives are tens of MB; anything tiny is an error page
+    // or a truncated transfer, whatever the HTTP status said.
+    if &magic[..2] != b"PK" || size < 1_000_000 {
+        return Err(jx_core::JxError::new(
+            jx_core::ErrorKind::BrowserUnavailable,
+            format!(
+                "downloaded {} does not look like a Chrome for Testing archive \
+                 ({size} bytes); refusing to extract",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn extract_zip(zip: &std::path::Path, dest_dir: &std::path::Path) -> JxResult<()> {
+    if let Some(result) = run_tool(
+        "unzip",
+        &[
+            "-q".as_ref(),
+            "-o".as_ref(),
+            zip.as_os_str(),
+            "-d".as_ref(),
+            dest_dir.as_os_str(),
+        ],
+    ) {
+        return result;
+    }
+    if let Some(result) = run_tool(
+        "python3",
+        &[
+            "-m".as_ref(),
+            "zipfile".as_ref(),
+            "-e".as_ref(),
+            zip.as_os_str(),
+            dest_dir.as_os_str(),
+        ],
+    ) {
+        return result;
+    }
+    // Windows ships bsdtar, which reads zip archives.
+    if let Some(result) = run_tool(
+        "tar",
+        &[
+            "-xf".as_ref(),
+            zip.as_os_str(),
+            "-C".as_ref(),
+            dest_dir.as_os_str(),
+        ],
+    ) {
+        return result;
+    }
+    Err(jx_core::JxError::new(
+        jx_core::ErrorKind::BrowserUnavailable,
+        "install --download needs unzip, python3 or tar on PATH to extract \
+         the archive; install one and retry",
+    ))
 }
 
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> JxResult<()> {
@@ -543,6 +822,7 @@ fn serve(args: &[String]) -> JxResult<ExitCode> {
     }
     install_shutdown_handlers();
     let cdp_endpoint_enabled = cfg.cdp_endpoint_enabled;
+    let api_tokens = cfg.api_tokens.clone();
     let browser = make_browser(&cfg)?;
     jx_api::serve(
         browser,
@@ -551,6 +831,7 @@ fn serve(args: &[String]) -> JxResult<ExitCode> {
             token,
             shutdown: None,
             cdp_endpoint_enabled,
+            api_tokens,
         },
     )
     .map(|_| ExitCode::SUCCESS)

@@ -78,6 +78,27 @@ Configuration is read only from an explicit `JX_BROWSER_CONFIG` path
 directory is not auto-loaded. `JX_LOG=error|warn|info|debug` controls
 stderr logging. `jx-browser doctor` checks the host end to end.
 
+## Install
+
+Release binaries for Linux x86_64 (musl), macOS arm64/x86_64 and
+Windows x86_64 are attached to each
+[GitHub release](https://github.com/jacxishipping/jx-browser/releases)
+with `SHA256SUMS`, alongside the TypeScript SDK tarball and Python
+wheel/sdist. JX Browser drives your Chromium — it bundles none:
+
+```bash
+tar -xzf jx-browser-v<version>-x86_64-unknown-linux-musl.tar.gz
+./jx-browser-v<version>-x86_64-unknown-linux-musl/jx-browser install --download
+./jx-browser-v<version>-x86_64-unknown-linux-musl/jx-browser doctor
+```
+
+`install --download` fetches the pinned Chrome for Testing build
+(full + headless shell) into `JX_BROWSER_HOME`; it is explicit
+opt-in only and discovery never downloads implicitly. Or point
+`JX_BROWSER_EXECUTABLE` at an existing Chromium. A `Dockerfile`
+(binary + pinned Chrome for Testing, non-root, `serve` on 8080) is
+in the repo root; see `docs/deployment/linux.md`.
+
 ## Build and test
 
 ```bash

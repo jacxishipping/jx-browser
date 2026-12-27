@@ -69,6 +69,23 @@ jobs:
           echo "JX_HEADLESS_SHELL=/tmp/chrome-headless-shell-linux64/chrome-headless-shell" >> "$GITHUB_ENV"
           echo "JX_BROWSER_NO_SANDBOX=1" >> "$GITHUB_ENV"
           echo "JX_REQUIRE_BROWSER=1" >> "$GITHUB_ENV"
+      - name: Install Chrome for Testing (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cd /tmp
+          curl -fsSLO "https://storage.googleapis.com/chrome-for-testing-public/${CFT_VERSION}/mac-arm64/chrome-mac-arm64.zip"
+          curl -fsSLO "https://storage.googleapis.com/chrome-for-testing-public/${CFT_VERSION}/mac-arm64/chrome-headless-shell-mac-arm64.zip"
+          unzip -q chrome-mac-arm64.zip
+          unzip -q chrome-headless-shell-mac-arm64.zip
+          echo "JX_BROWSER_EXECUTABLE=/tmp/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing" >> "$GITHUB_ENV"
+          echo "JX_HEADLESS_SHELL=/tmp/chrome-headless-shell-mac-arm64/chrome-headless-shell" >> "$GITHUB_ENV"
+          echo "JX_REQUIRE_BROWSER=1" >> "$GITHUB_ENV"
+      - name: Chromium launch check (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          "$JX_BROWSER_EXECUTABLE" --version || echo "::error::chrome --version failed"
+          "$JX_HEADLESS_SHELL" --version || echo "::error::headless-shell --version failed"
       - name: Chromium launch check (Linux)
         if: runner.os == 'Linux'
         shell: bash
@@ -83,10 +100,10 @@ jobs:
       - name: Build (MCP e2e drives the debug binary)
         run: cargo build --workspace
       - name: Test
-        # Linux: real-Chromium tests must run (JX_REQUIRE_BROWSER=1).
-        # Windows: discovery finds the runner's Chrome and hits the known
-        # session-info hang, so browser tests opt out explicitly; unit
-        # tests still gate. macOS: browser tests skip if none installed.
+        # Linux/macOS: real-Chromium tests must run (JX_REQUIRE_BROWSER=1,
+        # Chrome for Testing installed above). Windows: discovery finds
+        # the runner's Chrome and hits the known session-info hang, so
+        # browser tests opt out explicitly; unit tests still gate.
         env:
           JX_SKIP_BROWSER_TESTS: ${{ runner.os == 'Windows' && '1' || '0' }}
         shell: bash

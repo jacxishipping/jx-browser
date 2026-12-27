@@ -11,7 +11,11 @@ libraries are present.
     work in containers; use Chrome for Testing there,
   - a Chrome-for-Testing / Playwright download (full Chrome plus
     `chrome-headless-shell` for lightweight mode),
-  - a provisioned copy under `JX_BROWSER_HOME` (`jx-browser install --from <dir>`).
+  - a provisioned copy under `JX_BROWSER_HOME` (`jx-browser install --from <dir>`),
+  - or `jx-browser install --download`, which fetches the pinned
+    Chrome for Testing build (full + headless shell) into
+    `JX_BROWSER_HOME` — explicit opt-in only; discovery itself never
+    downloads. Needs `curl` or `wget`, plus `unzip`/`python3`/`tar`.
 - Standard C libraries for Chromium (NSS/fontconfig as required by your
   Chromium build). `jx-browser doctor` reports what it can find,
   whether the data dir is writable, and where config came from.
@@ -73,44 +77,35 @@ to `/var/lib/jx-browser` (owned by the service user, mode `0700`).
 
 ## Docker
 
-Use Chrome for Testing, a non-root user, and an init process so
-Chromium's children are reaped:
+The repo `Dockerfile` builds a static musl binary and packages it
+with a pinned Chrome for Testing (full + headless shell) on Debian
+slim, running as a non-root user with `tini` as init so Chromium's
+children are reaped. Linux amd64 only.
 
-```dockerfile
-FROM debian:bookworm-slim
-# Chrome for Testing + headless shell (pin a version; see
-# https://googlechromelabs.github.io/chrome-for-testing/)
-ARG CFT_VERSION=131.0.6778.204
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl unzip tini \
-      libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
-      libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
-      libgbm1 libasound2 libpango-1.0-0 libcairo2 fonts-liberation \
-    && cd /opt \
-    && curl -fsSLO https://storage.googleapis.com/chrome-for-testing-public/${CFT_VERSION}/linux64/chrome-linux64.zip \
-    && curl -fsSLO https://storage.googleapis.com/chrome-for-testing-public/${CFT_VERSION}/linux64/chrome-headless-shell-linux64.zip \
-    && unzip -q chrome-linux64.zip && unzip -q chrome-headless-shell-linux64.zip \
-    && rm *.zip && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --uid 10001 jx
-COPY jx-browser /usr/local/bin/jx-browser
-USER jx
-ENV JX_BROWSER_EXECUTABLE=/opt/chrome-linux64/chrome \
-    JX_HEADLESS_SHELL=/opt/chrome-headless-shell-linux64/chrome-headless-shell \
-    JX_BROWSER_NO_SANDBOX=1 \
-    XDG_DATA_HOME=/home/jx/.local/share
-EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=5s \
-  CMD curl -fsS http://127.0.0.1:8080/ready || exit 1
-ENTRYPOINT ["/usr/bin/tini", "--", "jx-browser", "serve", "--addr", "0.0.0.0:8080"]
+```bash
+docker build -t jx-browser .
+docker run --rm -p 8080:8080 \
+  -e JX_API_TOKEN=<long-random-value> \
+  --cap-add=SYS_ADMIN \
+  --cap-drop=ALL \
+  -v jx-browser-data:/data \
+  jx-browser
 ```
 
-A non-loopback bind requires `JX_API_TOKEN` at runtime
-(`docker run -e JX_API_TOKEN=...`). Mount a volume at
-`/home/jx/.local/share/jx-browser` only if profiles/downloads must
-survive restarts; otherwise let them die with the container.
-`JX_BROWSER_NO_SANDBOX=1` is typical in containers without user
-namespaces — the container boundary is then your sandbox, so keep the
-non-root user and drop capabilities (`--cap-drop=ALL`).
+- The image serves on `0.0.0.0:8080`; a non-loopback bind refuses to
+  start without `JX_API_TOKEN`, so the operator must set it. The API
+  is plaintext HTTP — terminate TLS in front for anything off-host.
+- Chromium's sandbox needs user namespaces: `--cap-add=SYS_ADMIN`
+  lets it work under Docker's default profile. Without it, pass
+  `-e JX_BROWSER_NO_SANDBOX=1` instead and treat the container
+  boundary (non-root user, dropped capabilities) as the sandbox; a
+  compromised renderer then has the container user's full access.
+- Session profiles and downloads land in `/data/jx-browser`; mount a
+  volume at `/data` only if they must survive restarts, otherwise let
+  them die with the container.
+- `GET /ready` is the healthcheck. For MCP instead of REST, override
+  the command: `docker run -i --rm jx-browser mcp start` (stdio; the
+  token/sandbox notes above still apply to spawned sessions).
 
 ## Data directories
 

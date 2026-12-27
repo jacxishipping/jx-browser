@@ -1,0 +1,9 @@
+.git
+target
+node_modules
+packages/typescript-sdk/node_modules
+packages/typescript-sdk/dist
+packages/python-sdk/dist
+packages/python-sdk/build
+*.egg-info
+__pycache__

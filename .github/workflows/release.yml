@@ -1,0 +1,171 @@
+# .github/workflows/release.yml for jacxishipping/jx-browser.
+# A v* tag builds every platform binary plus the SDK artifacts and
+# attaches them, with SHA256SUMS, to the GitHub release for that tag.
+# Linux runs on run.cloud (runcloud-standard-4, per PR #1) like CI;
+# macOS/Windows stay GitHub-hosted. Actions are SHA-pinned (same pins
+# as ci.yml); dependabot (github-actions) proposes updates.
+#
+# This is the only workflow with contents: write — it needs it to
+# create/update the release. CI stays read-only.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: runcloud-standard-4
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install musl tools (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked -p jx-browser --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          name="jx-browser-${tag}-${{ matrix.target }}"
+          mkdir -p "dist/${name}"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp "target/${{ matrix.target }}/release/jx-browser.exe" "dist/${name}/"
+          else
+            cp "target/${{ matrix.target }}/release/jx-browser" "dist/${name}/"
+          fi
+          cp README.md CHANGELOG.md LICENSE jx-browser.example.json "dist/${name}/"
+          cd dist
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            # bsdtar on Windows runners writes zip with -a.
+            tar -a -cf "${name}.zip" "${name}"
+          else
+            tar -czf "${name}.tar.gz" "${name}"
+          fi
+          rm -rf "${name}"
+          ls -la
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  sdk:
+    timeout-minutes: 25
+    runs-on: runcloud-standard-4
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: packages/typescript-sdk/package-lock.json
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Build SDK artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cd packages/typescript-sdk
+          npm ci
+          npm run build
+          npm pack --pack-destination "$GITHUB_WORKSPACE/dist"
+          cd "$GITHUB_WORKSPACE"
+          pip install build
+          python -m build --outdir dist packages/python-sdk
+          ls -la dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sdk
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    timeout-minutes: 15
+    needs: [build, sdk]
+    runs-on: runcloud-standard-4
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Checksums and release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd artifacts
+          ls -la
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+          cd "$GITHUB_WORKSPACE"
+          # Notes from the CHANGELOG section for this version when it
+          # exists (## [0.2.1] - date), else let gh generate them.
+          version="${GITHUB_REF_NAME#v}"
+          awk -v ver="$version" '
+            $0 ~ "^## \\[" ver "\\]" { in_section = 1; next }
+            in_section && /^## \[/ { exit }
+            in_section { print }
+          ' CHANGELOG.md > /tmp/release-notes.md
+          if [ -s /tmp/release-notes.md ]; then
+            echo "NOTES_FILE=/tmp/release-notes.md" >> "$GITHUB_ENV"
+          fi
+      - name: Create or update the GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" artifacts/* --clobber
+          elif [ -n "${NOTES_FILE:-}" ]; then
+            gh release create "$tag" artifacts/* \
+              --title "JX Browser ${tag}" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$tag" artifacts/* \
+              --title "JX Browser ${tag}" --generate-notes
+          fi
