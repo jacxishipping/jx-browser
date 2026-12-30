@@ -154,7 +154,7 @@ impl Page {
     }
 
     /// Append to the bounded action trace (oldest entries drop past 1000).
-    fn record(&mut self, action: &str, detail: Value) {
+    pub(crate) fn record(&mut self, action: &str, detail: Value) {
         if self.trace.len() >= 1000 {
             self.trace.remove(0);
         }

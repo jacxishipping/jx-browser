@@ -24,11 +24,13 @@ pub enum Operation {
     Hover,
     Scroll,
     SelectOption,
+    Emulate,
     // DOWNLOAD
     Download,
     // NETWORK
     GetNetworkLogs,
     InterceptNetwork,
+    ManageCookies,
     // ADMIN
     ManageSession,
     ConfigureRuntime,
@@ -46,11 +48,11 @@ impl Operation {
             | Screenshot
             | GetText
             | GetStatus => Permission::Read,
-            Navigate | Click | Type | Fill | Press | Hover | Scroll | SelectOption => {
+            Navigate | Click | Type | Fill | Press | Hover | Scroll | SelectOption | Emulate => {
                 Permission::Interact
             }
             Download => Permission::Download,
-            GetNetworkLogs | InterceptNetwork => Permission::Network,
+            GetNetworkLogs | InterceptNetwork | ManageCookies => Permission::Network,
             ManageSession | ConfigureRuntime | ManagePermissions => Permission::Admin,
         }
     }
@@ -73,9 +75,11 @@ impl Operation {
             Hover => "hover",
             Scroll => "scroll",
             SelectOption => "select_option",
+            Emulate => "emulate",
             Download => "download",
             GetNetworkLogs => "get_network_logs",
             InterceptNetwork => "intercept_network",
+            ManageCookies => "manage_cookies",
             ManageSession => "manage_session",
             ConfigureRuntime => "configure_runtime",
             ManagePermissions => "manage_permissions",

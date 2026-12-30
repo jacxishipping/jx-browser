@@ -1078,3 +1078,187 @@ fn websocket_handshake_to_private_address_is_blocked() {
     drop(s);
     b.shutdown();
 }
+
+#[test]
+fn emulation_and_cookies_roundtrip() {
+    let Some(b) = browser("emulation") else {
+        return;
+    };
+    let base = serve(&[(
+        "/app",
+        "<!doctype html><meta name=viewport content=\"width=device-width, initial-scale=1\"><title>App</title><body>app</body>",
+    )]);
+    let handle = b
+        .new_session_with(
+            "agent-a",
+            jx_core::BrowserMode::Lightweight,
+            Permission::Network,
+        )
+        .expect("session");
+    let mut s = handle.lock().unwrap();
+    s.active().unwrap().goto(&format!("{base}/app")).unwrap();
+
+    // Viewport/device + locale/timezone/geolocation/UA overrides.
+    let update = jx_session::emulation::EmulationOptions::from_json(&serde_json::json!({
+        "viewport": {"width": 390, "height": 844, "device_scale_factor": 2, "mobile": true, "touch": true},
+        "locale": "de-DE",
+        "timezone": "Europe/Berlin",
+        "geolocation": {"latitude": 52.52, "longitude": 13.405, "accuracy": 10},
+        "user_agent": "JxTestAgent/1.0"
+    }))
+    .unwrap();
+    s.set_emulation(&update).expect("set emulation");
+    let page = s.active().unwrap();
+    let dims = page
+        .evaluate("[window.innerWidth, window.innerHeight, window.devicePixelRatio, navigator.maxTouchPoints]")
+        .unwrap();
+    assert_eq!(
+        dims,
+        serde_json::json!([390, 844, 2, 5]),
+        "viewport override"
+    );
+    page.reload().unwrap();
+    let env = page
+        .evaluate("[navigator.language, Intl.DateTimeFormat().resolvedOptions().timeZone, navigator.userAgent]")
+        .unwrap();
+    assert_eq!(env[0].as_str(), Some("de-DE"), "locale override");
+    assert_eq!(env[1].as_str(), Some("Europe/Berlin"), "timezone override");
+    assert_eq!(env[2].as_str(), Some("JxTestAgent/1.0"), "UA override");
+    page.evaluate("navigator.permissions.query({name:'geolocation'}).then(p => window.__perm = p.state); 'asked'")
+        .unwrap();
+    page.wait_for_function("window.__perm !== undefined")
+        .unwrap();
+    assert_eq!(
+        page.evaluate("window.__perm").unwrap().as_str(),
+        Some("granted"),
+        "geolocation permission granted for the session"
+    );
+    page.evaluate(
+        "navigator.geolocation.getCurrentPosition(p => { window.__geo = [p.coords.latitude, p.coords.longitude]; }, e => { window.__geo = 'err:' + e.code; }); 'asked'",
+    )
+    .unwrap();
+    page.wait_for_function("window.__geo !== undefined")
+        .unwrap();
+    let geo = page.evaluate("window.__geo").unwrap();
+    assert_eq!(
+        geo,
+        serde_json::json!([52.52, 13.405]),
+        "geolocation override"
+    );
+
+    // Cookies: set via API, visible to the page and the API, deletable.
+    let spec = jx_session::emulation::CookieSpec::from_json(
+        &serde_json::json!({"name": "session", "value": "abc123", "path": "/"}),
+    )
+    .unwrap();
+    page.set_cookie(&spec).expect("set cookie");
+    let seen = page.evaluate("document.cookie").unwrap();
+    assert!(
+        seen.as_str().unwrap_or("").contains("session=abc123"),
+        "page sees API-set cookie: {seen}"
+    );
+    let listed = page.get_cookies(None).unwrap();
+    assert!(listed["cookies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == "session" && c["value"] == "abc123"));
+    page.evaluate("localStorage.setItem('token', 'xyz'); 'ok'")
+        .unwrap();
+    page.delete_cookies("session", None, None, None).unwrap();
+    let after_delete = page.evaluate("document.cookie").unwrap();
+    assert!(
+        !after_delete.as_str().unwrap_or("").contains("session="),
+        "cookie deleted: {after_delete}"
+    );
+
+    // Clear storage: cookies + localStorage for this origin go away.
+    page.set_cookie(&spec).unwrap();
+    let cleared = page.clear_storage().unwrap();
+    assert_eq!(cleared["cleared_origin"].as_str(), Some(base.as_str()));
+    let state = page
+        .evaluate("[document.cookie, localStorage.getItem('token')]")
+        .unwrap();
+    assert_eq!(state, serde_json::json!(["", null]), "storage cleared");
+
+    // Trace must never contain the cookie value.
+    let trace = serde_json::to_string(page.trace()).unwrap();
+    assert!(!trace.contains("abc123"), "cookie value leaked into trace");
+
+    // Clearing emulation restores the default viewport.
+    s.set_emulation(
+        &jx_session::emulation::EmulationOptions::from_json(&serde_json::json!({"clear": true}))
+            .unwrap(),
+    )
+    .unwrap();
+    let width = s.active().unwrap().evaluate("window.innerWidth").unwrap();
+    assert_ne!(width.as_i64(), Some(390), "viewport override cleared");
+    drop(s);
+    b.shutdown();
+}
+
+#[test]
+fn context_mode_emulation_and_cookies_stay_isolated() {
+    let Some(b) = browser("emulation-context") else {
+        return;
+    };
+    let base = serve(&[("/app", "<!doctype html><meta name=viewport content=\"width=device-width, initial-scale=1\"><title>App</title><body>app</body>")]);
+    let mut handles = Vec::new();
+    for owner in ["agent-a", "agent-b"] {
+        let handle = b
+            .new_session_context(
+                owner,
+                jx_core::BrowserMode::Lightweight,
+                Permission::Network,
+                None,
+                &[],
+                0,
+            )
+            .expect("context session");
+        {
+            let mut s = handle.lock().unwrap();
+            s.active().unwrap().goto(&format!("{base}/app")).unwrap();
+        }
+        handles.push(handle);
+    }
+    {
+        let mut a = handles[0].lock().unwrap();
+        a.set_emulation(
+            &jx_session::emulation::EmulationOptions::from_json(&serde_json::json!({
+                "viewport": {"width": 390, "height": 844, "mobile": true, "touch": true},
+                "geolocation": {"latitude": 52.52, "longitude": 13.405}
+            }))
+            .unwrap(),
+        )
+        .expect("emulation on context A");
+        let spec = jx_session::emulation::CookieSpec::from_json(
+            &serde_json::json!({"name": "who", "value": "a", "path": "/"}),
+        )
+        .unwrap();
+        a.active().unwrap().set_cookie(&spec).unwrap();
+        assert_eq!(
+            a.active().unwrap().evaluate("window.innerWidth").unwrap(),
+            serde_json::json!(390)
+        );
+    }
+    {
+        let mut other = handles[1].lock().unwrap();
+        let page = other.active().unwrap();
+        assert_ne!(
+            page.evaluate("window.innerWidth").unwrap().as_i64(),
+            Some(390),
+            "viewport override must not leak across contexts"
+        );
+        assert_eq!(
+            page.evaluate("document.cookie").unwrap().as_str(),
+            Some(""),
+            "cookies must not leak across contexts"
+        );
+        let listed = page.get_cookies(None).unwrap();
+        assert!(
+            listed["cookies"].as_array().unwrap().is_empty(),
+            "cookie list isolated: {listed}"
+        );
+    }
+    b.shutdown();
+}

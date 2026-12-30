@@ -17,7 +17,7 @@ for screenshots. Tool failures set `isError: true` and the text starts with
 
 | Tool | Permission | Arguments |
 |---|---|---|
-| `browser_launch` | – | `mode?` (`lightweight`/`full`/`headed`), `owner?`, `permission?` |
+| `browser_launch` | – | `mode?` (`lightweight`/`full`/`headed`), `owner?`, `permission?`, `profile?`, `isolation?`, `emulation?` |
 | `browser_close` | ADMIN | `session_id` |
 | `browser_get_status` | READ | `session_id?` (omit for all sessions) |
 | `browser_new_tab` | INTERACT | `session_id` |
@@ -57,6 +57,46 @@ for screenshots. Tool failures set `isError: true` and the text starts with
 | `browser_screenshot` | READ | `session_id`, `format?`, `quality?`, `full_page?`, `element?` |
 | `browser_get_network_logs` | NETWORK | `session_id`, `clear?` |
 | `browser_download` | DOWNLOAD | `session_id`, `locator` |
+| `browser_get_har` | NETWORK | `session_id` |
+| `browser_get_trace` | NETWORK | `session_id` |
+| `browser_save_profile` | ADMIN | `session_id`, `name` |
+
+### Test emulation and cookies
+
+Emulation is for testing your own sites as they render at other
+viewports, locales and timezones (the DevTools device-mode
+mechanism). It is not anti-detection/stealth tooling.
+
+| Tool | Permission | Arguments |
+|---|---|---|
+| `browser_set_emulation` | INTERACT | `session_id`, `emulation` (below) |
+| `browser_get_cookies` | NETWORK | `session_id`, `urls?` (omit for all cookies) |
+| `browser_set_cookie` | NETWORK | `session_id`, `cookie` (`name`, `value`, `url?`/`domain?`, `path?`, `secure?`, `http_only?`, `same_site?`, `expires?`) |
+| `browser_delete_cookies` | NETWORK | `session_id`, `name`, `url?`, `domain?`, `path?` |
+| `browser_clear_storage` | NETWORK | `session_id` (cookies + local/session storage for the active origin) |
+
+The `emulation` object (also accepted by `browser_launch`) is a
+partial update — present fields merge into the session state, new
+tabs inherit it, and `{"clear": true}` resets every override:
+
+```json
+{
+  "viewport": {"width": 390, "height": 844, "device_scale_factor": 3, "mobile": true, "touch": true},
+  "locale": "de-DE",
+  "timezone": "Europe/Berlin",
+  "geolocation": {"latitude": 52.52, "longitude": 13.405, "accuracy": 10},
+  "user_agent": "MyTestAgent/1.0"
+}
+```
+
+Bounds: viewport 100–8192 px per side, scale factor 0.1–5, locale a
+BCP 47 tag, timezone an IANA name, latitude/longitude in range,
+user agent ≤512 chars. Setting geolocation also grants the
+`geolocation` permission scoped to the session (its browser context
+in context mode). Locale/timezone/user-agent overrides apply to
+pages loaded after the change — reload the current page to see them
+there. Cookie values are credentials: they are returned to the
+caller but never written to logs or the action trace.
 
 ## Locator object
 
