@@ -733,6 +733,8 @@ fn scoped_token_is_confined() {
         max_sessions: Some(1),
         allowed_domains: vec!["example.com".into()],
         session_ttl_seconds: Some(600),
+        max_actions_per_session: None,
+        max_snapshot_bytes_per_session: None,
     };
     let server = start_server_tokens(b, Some(TOKEN), vec![scoped]);
     let addr = server.addr;
@@ -892,4 +894,188 @@ fn rest_form_action_routes() {
         None,
     );
     assert_eq!(status, 200);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "session info CDP round trip hangs on Windows"
+)]
+fn usage_accounting_quotas_and_owner_metrics() {
+    let Some(b) = browser("usage") else { return };
+
+    // Local fixture: page that POSTs synchronously so network
+    // counters (requests, bytes in/out) are deterministic.
+    let fixture = TcpListener::bind(("127.0.0.1", 0)).expect("fixture bind");
+    let fixture_addr = fixture.local_addr().expect("fixture addr");
+    std::thread::spawn(move || {
+        for stream in fixture.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = if req.starts_with("POST") {
+                "ok".to_string()
+            } else {
+                "<title>Usage</title><h1>Usage fixture</h1><button>Go</button>\
+                 <script>var x=new XMLHttpRequest();x.open('POST','/submit',false);\
+                 x.send('hello-usage');document.title='done';</script>"
+                    .to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    let url = format!("http://{fixture_addr}/");
+
+    let token_a = jx_core::ApiTokenConfig {
+        name: "agent-a".into(),
+        token_sha256: jx_api::auth::sha256_hex(b"usage-a"),
+        permission: "INTERACT".into(),
+        max_sessions: Some(1),
+        allowed_domains: vec![],
+        session_ttl_seconds: None,
+        max_actions_per_session: Some(10),
+        max_snapshot_bytes_per_session: Some(10),
+    };
+    let token_b = jx_core::ApiTokenConfig {
+        name: "agent-b".into(),
+        token_sha256: jx_api::auth::sha256_hex(b"usage-b"),
+        permission: "INTERACT".into(),
+        max_sessions: Some(1),
+        allowed_domains: vec![],
+        session_ttl_seconds: None,
+        max_actions_per_session: Some(3),
+        max_snapshot_bytes_per_session: None,
+    };
+    let server = start_server_tokens(b, Some(TOKEN), vec![token_a, token_b]);
+    let addr = server.addr;
+
+    let create = |secret: &str| -> String {
+        let (status, body) = request(
+            addr,
+            "POST",
+            "/v1/sessions",
+            Some(secret),
+            Some(r#"{"permission":"INTERACT"}"#),
+        );
+        assert_eq!(status, 201, "{body}");
+        assert!(body.contains("\"usage\""), "{body}");
+        body.split("\"id\":\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .expect("session id")
+            .to_string()
+    };
+    let nav = |secret: &str, id: &str| {
+        request(
+            addr,
+            "POST",
+            &format!("/v1/sessions/{id}/navigate"),
+            Some(secret),
+            Some(&serde_json::json!({ "url": url }).to_string()),
+        )
+    };
+    let usage = |secret: &str, id: &str| -> serde_json::Value {
+        let (status, body) = request(
+            addr,
+            "GET",
+            &format!("/v1/sessions/{id}/usage"),
+            Some(secret),
+            None,
+        );
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str(&body).expect("usage json")
+    };
+
+    // Agent A: snapshot-byte quota (10) — first compact crosses it,
+    // the next snapshot read is refused; usage stays readable.
+    let a = create("usage-a");
+    let (status, body) = nav("usage-a", &a);
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = request(
+        addr,
+        "GET",
+        &format!("/v1/sessions/{a}/compact"),
+        Some("usage-a"),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = request(
+        addr,
+        "GET",
+        &format!("/v1/sessions/{a}/compact"),
+        Some("usage-a"),
+        None,
+    );
+    assert_eq!(status, 429, "{body}");
+    assert!(body.contains("snapshot-byte quota"), "{body}");
+    let ua = usage("usage-a", &a);
+    assert_eq!(ua["actions_total"], 2, "{ua}");
+    assert_eq!(ua["actions_by_type"]["navigate"], 1, "{ua}");
+    assert_eq!(ua["actions_by_type"]["get_compact_page"], 1, "{ua}");
+    assert!(ua["compact_bytes"].as_u64().unwrap() > 10, "{ua}");
+    assert_eq!(ua["errors_total"], 1, "{ua}");
+    assert!(ua["network_requests"].as_u64().unwrap() >= 2, "{ua}");
+    assert!(ua["network_bytes_in"].as_u64().unwrap() > 0, "{ua}");
+    assert!(ua["network_bytes_out"].as_u64().unwrap() >= 11, "{ua}");
+    assert_eq!(ua["quota"]["max_snapshot_bytes"], 10, "{ua}");
+    assert_eq!(ua["tabs_current"], 1, "{ua}");
+    assert!(ua["tabs_peak"].as_u64().unwrap() >= 1, "{ua}");
+
+    // Agent B: action quota (3) — navigate+compact+screenshot, then
+    // the fourth countable action is refused.
+    let b_id = create("usage-b");
+    assert_eq!(nav("usage-b", &b_id).0, 200);
+    let (status, _) = request(
+        addr,
+        "GET",
+        &format!("/v1/sessions/{b_id}/compact"),
+        Some("usage-b"),
+        None,
+    );
+    assert_eq!(status, 200);
+    let (status, body) = request(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{b_id}/screenshot"),
+        Some("usage-b"),
+        Some("{}"),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = nav("usage-b", &b_id);
+    assert_eq!(status, 429, "{body}");
+    assert!(body.contains("action quota"), "{body}");
+    let ub = usage("usage-b", &b_id);
+    assert_eq!(ub["actions_total"], 3, "{ub}");
+    assert!(ub["screenshot_bytes"].as_u64().unwrap() > 0, "{ub}");
+    assert_eq!(ub["errors_total"], 1, "{ub}");
+
+    // Owner aggregates in /metrics are isolated per owner.
+    let (status, body) = request(addr, "GET", "/metrics", Some(TOKEN), None);
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains("jx_owner_sessions{owner=\"agent-a\"} 1"),
+        "{body}"
+    );
+    assert!(
+        body.contains("jx_owner_sessions{owner=\"agent-b\"} 1"),
+        "{body}"
+    );
+    assert!(
+        body.contains("jx_owner_actions{owner=\"agent-a\"} 2"),
+        "{body}"
+    );
+    assert!(
+        body.contains("jx_owner_actions{owner=\"agent-b\"} 3"),
+        "{body}"
+    );
+    assert!(
+        body.contains("jx_owner_network_bytes_in{owner=\"agent-a\"}"),
+        "{body}"
+    );
+    assert!(body.contains("# TYPE jx_owner_actions gauge"), "{body}");
 }

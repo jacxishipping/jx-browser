@@ -230,6 +230,39 @@ export interface ResetPermissionsResult {
   emulation_geolocation_regranted: boolean;
 }
 
+/** Per-session usage quota; absent field = unlimited. */
+export interface UsageQuota {
+  max_actions?: number;
+  max_snapshot_bytes?: number;
+}
+
+/**
+ * Cumulative per-session usage counters. Counts and byte sizes
+ * only, never content. snapshot_bytes covers DOM/accessibility/
+ * aria/elements/text payloads returned; compact_bytes the compact
+ * page; screenshot/pdf decoded binary size. network_bytes_in is
+ * wire bytes (encodedDataLength); network_bytes_out is
+ * request-body bytes only.
+ */
+export interface SessionUsage {
+  actions_total: number;
+  actions_by_type?: Record<string, number>;
+  errors_total: number;
+  snapshot_bytes: number;
+  compact_bytes: number;
+  screenshot_bytes: number;
+  pdf_bytes: number;
+  network_requests: number;
+  network_responses: number;
+  network_failed: number;
+  network_bytes_in: number;
+  network_bytes_out: number;
+  duration_ms: number;
+  tabs_current: number;
+  tabs_peak: number;
+  quota: UsageQuota;
+}
+
 export interface SessionInfo {
   id: string;
   owner: string;
@@ -241,6 +274,8 @@ export interface SessionInfo {
   created_at_ms: number;
   tabs: TabInfo[];
   suspended: boolean;
+  /** Cumulative usage counters (counts/bytes only). */
+  usage: SessionUsage;
 }
 
 export interface NetworkEvent {

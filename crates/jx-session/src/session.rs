@@ -4,13 +4,13 @@
 use jx_cdp::{CdpConnection, CdpTarget};
 use jx_core::{
     BrowserMode, CdpTransport, ErrorKind, JxError, JxResult, Permission, SessionId, SessionInfo,
-    TabInfo,
+    SessionUsage, TabInfo, UsageQuota,
 };
 use jx_network::policy::NavigationPolicy;
 use jx_network::routing::RouteRuleSet;
 use jx_permission::guard::{AgentGrant, Guard};
 use jx_process::{BrowserProcess, BrowserProcessOptions};
-use jx_resource::controller::{AdaptiveController, SessionUsage};
+use jx_resource::controller::{AdaptiveController, SessionUsage as ResourceUsage};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -138,6 +138,8 @@ pub struct SessionOptions {
     /// CDP transport for the spawned Chromium (`tcp` default, or
     /// `pipe` for `--remote-debugging-pipe` with no TCP listener).
     pub transport: CdpTransport,
+    /// Per-session usage quota (actions / snapshot bytes).
+    pub quota: UsageQuota,
 }
 
 impl SessionOptions {
@@ -160,6 +162,7 @@ impl SessionOptions {
             ttl_seconds: 0,
             emulation: None,
             transport: CdpTransport::Tcp,
+            quota: UsageQuota::default(),
         }
     }
 }
@@ -221,6 +224,12 @@ pub struct Session {
     pub tab_events_dropped: u64,
     /// DevTools-set browser permissions (see `crate::tabs`).
     pub permissions: crate::tabs::PermissionRecord,
+    /// Usage counters (actions/errors/returned bytes). Network,
+    /// duration and tab fields are merged in at read time.
+    pub counters: SessionUsage,
+    /// Network totals of tabs already closed, so accounting covers
+    /// the session's whole life, not just live tabs.
+    pub retired_network: jx_network::recorder::NetworkTotals,
 }
 
 /// Maximum tabs per session. Each tab is a renderer; uncapped tab
@@ -320,6 +329,12 @@ impl Session {
             tab_events: Vec::new(),
             tab_events_dropped: 0,
             permissions: Default::default(),
+            counters: SessionUsage {
+                quota: opts.quota,
+                tabs_peak: 1,
+                ..SessionUsage::default()
+            },
+            retired_network: Default::default(),
         };
         session.new_page_with(&opts)?;
         session.start_tab_watcher();
@@ -412,6 +427,12 @@ impl Session {
             tab_events: Vec::new(),
             tab_events_dropped: 0,
             permissions: Default::default(),
+            counters: SessionUsage {
+                quota: opts.quota,
+                tabs_peak: 1,
+                ..SessionUsage::default()
+            },
+            retired_network: Default::default(),
         };
         session.attach_target(&opts, &target_id)?;
         session.start_tab_watcher();
@@ -879,7 +900,8 @@ impl Session {
         self.pages[idx]
             .conn
             .send_raw("Page.close", serde_json::json!({}))?;
-        let closed = self.pages.remove(idx);
+        let mut closed = self.pages.remove(idx);
+        self.retire_page_totals(&mut closed);
         self.record_tab_event(serde_json::json!({
             "type": "tab_closed",
             "tab_id": closed.id.to_string(),
@@ -937,9 +959,9 @@ impl Session {
     }
 
     /// Usage snapshot for the resource controller.
-    pub fn usage(&self) -> SessionUsage {
+    pub fn usage(&self) -> ResourceUsage {
         let rss = self.process.metrics().map(|m| m.rss_mb()).unwrap_or(0.0);
-        SessionUsage {
+        ResourceUsage {
             rss_mb: rss,
             idle: self.last_activity.elapsed(),
             suspended: self.suspended,
@@ -956,6 +978,133 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// Fold a closing tab's network totals into the session's
+    /// retired totals.
+    pub(crate) fn retire_page_totals(&mut self, page: &mut Page) {
+        let t = page.network_totals();
+        let r = &mut self.retired_network;
+        r.requests = r.requests.saturating_add(t.requests);
+        r.responses = r.responses.saturating_add(t.responses);
+        r.failed = r.failed.saturating_add(t.failed);
+        r.bytes_in = r.bytes_in.saturating_add(t.bytes_in);
+        r.bytes_out = r.bytes_out.saturating_add(t.bytes_out);
+    }
+
+    /// Gate + count one operation. Called by the manager after
+    /// authorization, before the operation runs. Status/usage and
+    /// session management are exempt (never counted, never
+    /// quota-blocked — a quota-exhausted session must stay
+    /// inspectable and closable). Quota refusals count as errors,
+    /// not actions.
+    pub fn begin_action(&mut self, op: jx_permission::guard::Operation) -> JxResult<()> {
+        use jx_permission::guard::Operation::*;
+        if matches!(op, GetStatus | ManageSession) {
+            return Ok(());
+        }
+        let quota = self.counters.quota;
+        if let Some(max) = quota.max_actions {
+            if self.counters.actions_total >= max {
+                self.counters.errors_total = self.counters.errors_total.saturating_add(1);
+                return Err(JxError::new(
+                    ErrorKind::ResourceExhausted,
+                    format!(
+                        "session action quota reached ({max} actions); close the session or raise max_actions_per_session"
+                    ),
+                ));
+            }
+        }
+        if matches!(
+            op,
+            GetDom | GetAccessibilityTree | GetInteractiveElements | GetCompactPage | GetText
+        ) {
+            if let Some(max) = quota.max_snapshot_bytes {
+                let used = self
+                    .counters
+                    .snapshot_bytes
+                    .saturating_add(self.counters.compact_bytes);
+                if used >= max {
+                    self.counters.errors_total = self.counters.errors_total.saturating_add(1);
+                    return Err(JxError::new(
+                        ErrorKind::ResourceExhausted,
+                        format!(
+                            "session snapshot-byte quota reached ({used}/{max} bytes returned); close the session or raise max_snapshot_bytes_per_session"
+                        ),
+                    ));
+                }
+            }
+        }
+        self.counters.actions_total = self.counters.actions_total.saturating_add(1);
+        *self
+            .counters
+            .actions_by_type
+            .entry(op.name().to_string())
+            .or_default() += 1;
+        let tabs = self.pages.len() as u64;
+        if tabs > self.counters.tabs_peak {
+            self.counters.tabs_peak = tabs;
+        }
+        Ok(())
+    }
+
+    /// Record returned-payload bytes by class. `kind` is one of
+    /// `snapshot`, `compact`, `screenshot`, `pdf`. Sizes only.
+    pub fn record_returned_bytes(&mut self, kind: &str, bytes: u64) {
+        let slot = match kind {
+            "snapshot" => &mut self.counters.snapshot_bytes,
+            "compact" => &mut self.counters.compact_bytes,
+            "screenshot" => &mut self.counters.screenshot_bytes,
+            "pdf" => &mut self.counters.pdf_bytes,
+            _ => return,
+        };
+        *slot = slot.saturating_add(bytes);
+    }
+
+    /// Record one failed operation.
+    pub fn record_error(&mut self) {
+        self.counters.errors_total = self.counters.errors_total.saturating_add(1);
+    }
+
+    /// Full usage snapshot: stored counters merged with live
+    /// network totals (all tabs + retired), duration and tabs.
+    pub fn usage_counters(&mut self) -> SessionUsage {
+        let mut out = self.counters.clone();
+        let mut net = self.retired_network;
+        for page in &mut self.pages {
+            let t = page.network_totals();
+            net.requests = net.requests.saturating_add(t.requests);
+            net.responses = net.responses.saturating_add(t.responses);
+            net.failed = net.failed.saturating_add(t.failed);
+            net.bytes_in = net.bytes_in.saturating_add(t.bytes_in);
+            net.bytes_out = net.bytes_out.saturating_add(t.bytes_out);
+        }
+        out.network_requests = net.requests;
+        out.network_responses = net.responses;
+        out.network_failed = net.failed;
+        out.network_bytes_in = net.bytes_in;
+        out.network_bytes_out = net.bytes_out;
+        out.duration_ms = self.created_at.elapsed().as_millis() as u64;
+        out.tabs_current = self.pages.len() as u64;
+        if out.tabs_current > out.tabs_peak {
+            out.tabs_peak = out.tabs_current;
+            self.counters.tabs_peak = out.tabs_peak;
+        }
+        out
+    }
+
+    /// Reset counters and set a new quota (warm-pool checkout: the
+    /// session is re-owned, so its accounting starts fresh).
+    pub fn reset_usage(&mut self, quota: UsageQuota) {
+        self.counters = SessionUsage {
+            quota,
+            tabs_peak: self.pages.len() as u64,
+            ..SessionUsage::default()
+        };
+        self.retired_network = Default::default();
+        for page in &mut self.pages {
+            page.clear_network_log();
+        }
     }
 
     /// Metadata for listing.
@@ -998,6 +1147,7 @@ impl Session {
                 .unwrap_or(0),
             tabs,
             suspended: self.suspended,
+            usage: self.usage_counters(),
         }
     }
 
@@ -1141,6 +1291,6 @@ pub fn plan_sessions(
     controller: &AdaptiveController,
     sessions: &[&Session],
 ) -> Vec<jx_resource::Recommendation> {
-    let usages: Vec<SessionUsage> = sessions.iter().map(|s| s.usage()).collect();
+    let usages: Vec<ResourceUsage> = sessions.iter().map(|s| s.usage()).collect();
     controller.plan(&usages)
 }

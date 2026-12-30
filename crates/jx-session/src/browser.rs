@@ -16,6 +16,7 @@
 use jx_core::OptimizationConfig;
 use jx_core::{
     BrowserMode, CdpTransport, JxResult, LaunchOptions, Permission, SessionId, SessionInfo,
+    SessionUsage, UsageQuota,
 };
 use jx_network::policy::NavigationPolicy;
 use jx_permission::guard::Operation;
@@ -130,6 +131,9 @@ pub struct Browser {
     shared: Arc<Mutex<Vec<SharedBrowser>>>,
     pub controller: AdaptiveController,
     closed: Arc<std::sync::atomic::AtomicBool>,
+    /// Global per-session usage quota (config); scoped-token quotas
+    /// intersect with it at session creation.
+    default_quota: Mutex<UsageQuota>,
 }
 
 impl std::fmt::Debug for Browser {
@@ -172,6 +176,7 @@ impl Browser {
             shared: Arc::new(Mutex::new(Vec::new())),
             controller,
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            default_quota: Mutex::new(UsageQuota::default()),
         };
         browser.ensure_warm_pool();
         browser.start_reaper();
@@ -199,6 +204,16 @@ impl Browser {
             extra_args: Vec::new(),
             transport: CdpTransport::Tcp,
         }
+    }
+
+    /// Set the global per-session usage quota applied to sessions
+    /// created from now on (existing sessions keep theirs).
+    pub fn set_default_quota(&self, quota: UsageQuota) {
+        *lock(&self.default_quota) = quota;
+    }
+
+    pub fn default_quota(&self) -> UsageQuota {
+        *lock(&self.default_quota)
     }
 
     /// Number of live sessions (excluding ones still spawning).
@@ -445,6 +460,31 @@ impl Browser {
         allowed_domains: &[String],
         ttl_seconds: u64,
     ) -> JxResult<SessionHandle> {
+        self.new_session_scoped_quota(
+            owner,
+            mode,
+            permission,
+            profile,
+            allowed_domains,
+            ttl_seconds,
+            UsageQuota::default(),
+        )
+    }
+
+    /// Like `new_session_scoped`, with a per-principal usage quota
+    /// (intersected with the global default quota).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_session_scoped_quota(
+        &self,
+        owner: &str,
+        mode: BrowserMode,
+        permission: Permission,
+        profile: Option<&str>,
+        allowed_domains: &[String],
+        ttl_seconds: u64,
+        quota: UsageQuota,
+    ) -> JxResult<SessionHandle> {
+        let quota = self.default_quota().intersect(quota);
         let auth_profile = match profile {
             Some(name) => Some(self.auth_profile_path(owner, name)?),
             None => None,
@@ -467,12 +507,16 @@ impl Browser {
         // and register it. Its profile is fresh, so isolation is identical
         // to a cold spawn; only the startup wait is gone.
         if auth_profile.is_none() && allowed_domains.is_empty() && ttl_seconds == 0 {
+            // Warm sessions are re-owned below with fresh accounting
+            // and this session's quota, so quota alone does not force
+            // a cold spawn.
             if let Some(handle) = self.checkout_warm(mode) {
                 let id = {
                     let mut session = lock(&handle);
                     session.owner = owner.to_string();
                     session.grant = jx_permission::AgentGrant::new(owner, permission);
                     session.created_at = std::time::Instant::now();
+                    session.reset_usage(quota);
                     session.touch();
                     session.id.clone()
                 };
@@ -530,6 +574,7 @@ impl Browser {
         opts.download_dir = Some(self.handle.paths.downloads.join(id.as_str()));
         opts.auth_profile = auth_profile;
         opts.ttl_seconds = ttl_seconds;
+        opts.quota = quota;
 
         let spawned = Session::open(opts);
         let mut registry = lock(&self.registry);
@@ -556,6 +601,30 @@ impl Browser {
         allowed_domains: &[String],
         ttl_seconds: u64,
     ) -> JxResult<SessionHandle> {
+        self.new_session_context_quota(
+            owner,
+            mode,
+            permission,
+            profile,
+            allowed_domains,
+            ttl_seconds,
+            UsageQuota::default(),
+        )
+    }
+
+    /// Like `new_session_context`, with a per-principal usage quota.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_session_context_quota(
+        &self,
+        owner: &str,
+        mode: BrowserMode,
+        permission: Permission,
+        profile: Option<&str>,
+        allowed_domains: &[String],
+        ttl_seconds: u64,
+        quota: UsageQuota,
+    ) -> JxResult<SessionHandle> {
+        let quota = self.default_quota().intersect(quota);
         let auth_profile = match profile {
             Some(name) => Some(self.auth_profile_path(owner, name)?),
             None => None,
@@ -597,6 +666,7 @@ impl Browser {
         opts.download_dir = Some(self.handle.paths.downloads.join(id.as_str()));
         opts.auth_profile = auth_profile;
         opts.ttl_seconds = ttl_seconds;
+        opts.quota = quota;
         let spawned = Session::open_context(opts, shared);
         let mut registry = lock(&self.registry);
         registry.pending -= 1;
@@ -740,6 +810,9 @@ impl Browser {
                 op,
             };
             guard.authorize(&req, &grant, id.as_str())?;
+            // Usage accounting + quota gate: counted here, the one
+            // choke point every MCP/REST operation passes through.
+            session.begin_action(op)?;
             session.touch();
         }
         Ok(handle)
@@ -770,6 +843,68 @@ impl Browser {
                 .filter_map(|j| j.join().ok().flatten())
                 .collect()
         })
+    }
+
+    /// Record an operation outcome for accounting: returned-payload
+    /// bytes by class (`snapshot`/`compact`/`screenshot`/`pdf`) and
+    /// whether it failed. Called by the MCP/REST wrappers after the
+    /// operation completes. Bounded wait: accounting must never
+    /// queue behind a long operation on the same session.
+    pub fn record_result(&self, id: &SessionId, kind: Option<&str>, bytes: u64, error: bool) {
+        let Some(handle) = self.handle_of(id) else {
+            return;
+        };
+        let guard = lock_with_timeout(&handle, Duration::from_secs(2));
+        if let Some(mut session) = guard {
+            if let Some(kind) = kind {
+                if bytes > 0 {
+                    session.record_returned_bytes(kind, bytes);
+                }
+            }
+            if error {
+                session.record_error();
+            }
+        }
+    }
+
+    /// Per-owner usage aggregates over live sessions, for /metrics.
+    /// Owners are bounded by the session cap; busy sessions are
+    /// skipped rather than queued behind (their counters join the
+    /// next scrape). Returns (owner, live_sessions, summed usage).
+    pub fn usage_by_owner(&self) -> Vec<(String, u64, SessionUsage)> {
+        let handles: Vec<SessionHandle> = lock(&self.registry).sessions.values().cloned().collect();
+        let mut by_owner: BTreeMap<String, (u64, SessionUsage)> = BTreeMap::new();
+        for handle in handles {
+            let Ok(mut session) = handle.try_lock() else {
+                continue;
+            };
+            let owner = session.owner.clone();
+            let usage = session.usage_counters();
+            let entry = by_owner.entry(owner).or_default();
+            entry.0 += 1;
+            let a = &mut entry.1;
+            a.actions_total = a.actions_total.saturating_add(usage.actions_total);
+            for (k, v) in usage.actions_by_type {
+                *a.actions_by_type.entry(k).or_default() += v;
+            }
+            a.errors_total = a.errors_total.saturating_add(usage.errors_total);
+            a.snapshot_bytes = a.snapshot_bytes.saturating_add(usage.snapshot_bytes);
+            a.compact_bytes = a.compact_bytes.saturating_add(usage.compact_bytes);
+            a.screenshot_bytes = a.screenshot_bytes.saturating_add(usage.screenshot_bytes);
+            a.pdf_bytes = a.pdf_bytes.saturating_add(usage.pdf_bytes);
+            a.network_requests = a.network_requests.saturating_add(usage.network_requests);
+            a.network_responses = a.network_responses.saturating_add(usage.network_responses);
+            a.network_failed = a.network_failed.saturating_add(usage.network_failed);
+            a.network_bytes_in = a.network_bytes_in.saturating_add(usage.network_bytes_in);
+            a.network_bytes_out = a.network_bytes_out.saturating_add(usage.network_bytes_out);
+            a.duration_ms = a.duration_ms.saturating_add(usage.duration_ms);
+            a.tabs_current = a.tabs_current.saturating_add(usage.tabs_current);
+            a.tabs_peak = a.tabs_peak.saturating_add(usage.tabs_peak);
+        }
+        by_owner
+            .into_iter()
+            .map(|(owner, (n, usage))| (owner, n, usage))
+            .collect()
     }
 
     /// Usage snapshot for sessions not mid-operation, for the resource
@@ -950,6 +1085,7 @@ impl Browser {
                 shared,
                 controller,
                 closed: Arc::clone(&closed),
+                default_quota: Mutex::new(UsageQuota::default()),
             };
             while !closed.load(std::sync::atomic::Ordering::Relaxed) {
                 // Sleep in slices so shutdown is noticed promptly.

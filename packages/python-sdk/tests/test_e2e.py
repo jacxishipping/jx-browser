@@ -451,3 +451,15 @@ def test_actions_waits_dialogs_downloads_emulation_cookies_routes_errors(
     )
     session.reset_permissions()
     assert session.list_permissions()["permissions"] == []
+
+    # Usage accounting: counters moved through the whole flow.
+    usage = session.usage()
+    assert usage["actions_total"] > 20, usage
+    assert usage["actions_by_type"]["navigate"] >= 1, usage
+    assert usage["compact_bytes"] > 0, usage
+    assert usage["screenshot_bytes"] > 0, usage
+    assert usage["pdf_bytes"] > 0, usage
+    assert usage["network_requests"] > 0, usage
+    assert usage["network_bytes_in"] > 0, usage
+    assert usage["tabs_peak"] >= 2, usage
+    assert session.status()["usage"]["actions_total"] == usage["actions_total"]

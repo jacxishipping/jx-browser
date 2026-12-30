@@ -123,6 +123,10 @@ impl Api {
                 ),
             );
         }
+        // Usage accounting: returned-payload bytes by class + errors
+        // for session routes. Action counting/quota gating happens
+        // in Browser::get. Sizes only, never content.
+        self.account_result(req, &resp);
         if req.path.starts_with("/v1/") {
             self.events.publish(json!({
                 "event": "request",
@@ -133,6 +137,160 @@ impl Api {
             }));
         }
         resp
+    }
+
+    /// Per-owner usage aggregates for /metrics. Cardinality is
+    /// bounded: one owner label per live session owner, and live
+    /// sessions are capped by max_concurrent_sessions (<= 256).
+    /// Values sum live sessions only, so they decrease when a
+    /// session closes — hence gauges, not counters. Owners are
+    /// validated to a safe charset at session creation; label
+    /// values are still escaped.
+    fn owner_metrics(&self) -> String {
+        fn esc(v: &str) -> String {
+            v.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+        }
+        let mut out = String::new();
+        type Series = (
+            &'static str,
+            &'static str,
+            fn(&jx_core::SessionUsage) -> u64,
+        );
+        let series: &[Series] = &[
+            (
+                "jx_owner_actions",
+                "Countable actions, live sessions",
+                |u| u.actions_total,
+            ),
+            ("jx_owner_errors", "Failed operations, live sessions", |u| {
+                u.errors_total
+            }),
+            (
+                "jx_owner_snapshot_bytes",
+                "Snapshot bytes returned, live sessions",
+                |u| u.snapshot_bytes,
+            ),
+            (
+                "jx_owner_compact_bytes",
+                "Compact bytes returned, live sessions",
+                |u| u.compact_bytes,
+            ),
+            (
+                "jx_owner_screenshot_bytes",
+                "Screenshot bytes returned, live sessions",
+                |u| u.screenshot_bytes,
+            ),
+            (
+                "jx_owner_pdf_bytes",
+                "PDF bytes returned, live sessions",
+                |u| u.pdf_bytes,
+            ),
+            (
+                "jx_owner_network_requests",
+                "Network requests observed, live sessions",
+                |u| u.network_requests,
+            ),
+            (
+                "jx_owner_network_bytes_in",
+                "Network wire bytes in, live sessions",
+                |u| u.network_bytes_in,
+            ),
+            (
+                "jx_owner_network_bytes_out",
+                "Network request-body bytes out, live sessions",
+                |u| u.network_bytes_out,
+            ),
+            (
+                "jx_owner_duration_ms",
+                "Summed session age ms, live sessions",
+                |u| u.duration_ms,
+            ),
+            (
+                "jx_owner_tabs_peak",
+                "Summed per-session peak tabs, live sessions",
+                |u| u.tabs_peak,
+            ),
+        ];
+        let owners = self.browser.usage_by_owner();
+        out.push_str(
+            "# HELP jx_owner_sessions Live sessions per owner\n# TYPE jx_owner_sessions gauge\n",
+        );
+        for (owner, sessions, _) in &owners {
+            out.push_str(&format!(
+                "jx_owner_sessions{{owner=\"{}\"}} {sessions}\n",
+                esc(owner)
+            ));
+        }
+        for (name, help, get) in series {
+            out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n"));
+            for (owner, _, usage) in &owners {
+                out.push_str(&format!(
+                    "{name}{{owner=\"{}\"}} {}\n",
+                    esc(owner),
+                    get(usage)
+                ));
+            }
+        }
+        out
+    }
+
+    fn account_result(&self, req: &Request, resp: &Response) {
+        let segs: Vec<&str> = req
+            .path
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let ["v1", "sessions", id, action] = segs.as_slice() else {
+            return;
+        };
+        let Some(sid) = SessionId::parse(*id) else {
+            return;
+        };
+        if resp.status >= 400 {
+            // Quota refusals already counted at the gate; usage and
+            // status reads are exempt from error counting.
+            let body = String::from_utf8_lossy(&resp.body);
+            if *action != "usage" && !body.contains("quota reached") {
+                self.browser.record_result(&sid, None, 0, true);
+            }
+            return;
+        }
+        // Payloads that carry an explicit rendered/binary byte count
+        // use it; other snapshot-class routes measure the body.
+        let explicit_bytes = serde_json::from_slice::<Value>(&resp.body)
+            .ok()
+            .and_then(|v| v.get("bytes").and_then(Value::as_u64));
+        let (kind, bytes) = match *action {
+            "compact" => (
+                Some("compact"),
+                explicit_bytes.unwrap_or(resp.body.len() as u64),
+            ),
+            "screenshot" => (Some("screenshot"), explicit_bytes.unwrap_or(0)),
+            "capture-frames" => {
+                // Bundle carries total_base64_bytes; convert to
+                // decoded size (padding error < 1 byte/frame).
+                let b64 = serde_json::from_slice::<Value>(&resp.body)
+                    .ok()
+                    .and_then(|v| v.get("total_base64_bytes").and_then(Value::as_u64))
+                    .unwrap_or(0);
+                (Some("screenshot"), b64 / 4 * 3)
+            }
+            "pdf" => (Some("pdf"), explicit_bytes.unwrap_or(0)),
+            "dom" => (
+                Some("snapshot"),
+                explicit_bytes.unwrap_or(resp.body.len() as u64),
+            ),
+            "text" | "a11y" | "aria-snapshot" | "elements" | "links" | "forms" | "frames" => {
+                (Some("snapshot"), resp.body.len() as u64)
+            }
+            _ => (None, 0),
+        };
+        if kind.is_some() {
+            self.browser.record_result(&sid, kind, bytes, false);
+        }
     }
 
     fn route(&self, req: &Request) -> JxResult<Response> {
@@ -225,13 +383,15 @@ impl Api {
                  jx_warm_sessions {}\n\
                  # HELP jx_uptime_seconds Seconds since the API started\n\
                  # TYPE jx_uptime_seconds gauge\n\
-                 jx_uptime_seconds {}\n",
+                 jx_uptime_seconds {}\n\
+                 {}",
                 self.metrics.requests.load(Relaxed),
                 self.metrics.errors.load(Relaxed),
                 self.metrics.sessions_created.load(Relaxed),
                 self.browser.session_count(),
                 self.browser.warm_count(),
                 self.started.elapsed().as_secs(),
+                self.owner_metrics(),
             );
             return Ok(Response::new(
                 200,
@@ -340,22 +500,24 @@ impl Api {
                                     }
                                 }
                                 if context_mode {
-                                    self.browser.new_session_context(
+                                    self.browser.new_session_context_quota(
                                         &owner,
                                         mode,
                                         permission,
                                         profile,
                                         &t.allowed_domains,
                                         t.session_ttl_seconds.unwrap_or(0),
+                                        t.usage_quota(),
                                     )?
                                 } else {
-                                    self.browser.new_session_scoped(
+                                    self.browser.new_session_scoped_quota(
                                         &owner,
                                         mode,
                                         permission,
                                         profile,
                                         &t.allowed_domains,
                                         t.session_ttl_seconds.unwrap_or(0),
+                                        t.usage_quota(),
                                     )?
                                 }
                             }
@@ -415,6 +577,15 @@ impl Api {
                     }
                     _ => Ok(method_not_allowed("GET, DELETE")),
                 }
+            }
+
+            ["v1", "sessions", id, "usage"] => {
+                if req.method != "GET" {
+                    return Ok(method_not_allowed("GET"));
+                }
+                let handle = self.session(id, Operation::GetStatus, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(Response::json(200, &json!(s.usage_counters())))
             }
 
             ["v1", "sessions", id, "navigate"] => {

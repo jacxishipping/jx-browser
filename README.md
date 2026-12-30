@@ -34,7 +34,7 @@ real Chromium on Linux (see `CHANGELOG.md`):
 | SSRF / private-network / metadata policy on every request (Fetch interception) | Implemented, unit + integration-tested |
 | Permissions (READ/INTERACT/DOWNLOAD/NETWORK/ADMIN) and ownership | Implemented, integration-tested |
 | Resource controller + background reaper (idle suspension, memory pressure, TTL, concurrency cap, warm pool) | Implemented, unit + integration-tested |
-| MCP server with 74 tools | Implemented, e2e-tested through the shipped binary |
+| MCP server with 75 tools | Implemented, e2e-tested through the shipped binary |
 | REST/WebSocket API service (`jx-browser serve`) | Implemented, e2e-tested against real Chromium |
 | Browserless-compatible raw CDP endpoint (`/cdp`, `/json/version`; opt-in) | Implemented, Puppeteer + Playwright verified |
 | TypeScript SDK `@jx-browser/sdk` | Implemented, e2e-tested against real Chromium |

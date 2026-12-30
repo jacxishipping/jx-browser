@@ -19,7 +19,8 @@ for screenshots. Tool failures set `isError: true` and the text starts with
 |---|---|---|
 | `browser_launch` | – | `mode?` (`lightweight`/`full`/`headed`), `owner?`, `permission?`, `profile?`, `isolation?`, `emulation?` |
 | `browser_close` | ADMIN | `session_id` |
-| `browser_get_status` | READ | `session_id?` (omit for all sessions) |
+| `browser_get_status` | READ | `session_id?` (omit for all sessions; info includes `usage` counters) |
+| `browser_get_usage` | READ | `session_id` (usage counters + quota; counts/bytes only, never quota-blocked) |
 | `browser_new_tab` | INTERACT | `session_id` |
 | `browser_close_tab` | INTERACT | `session_id`, `tab_id` |
 | `browser_list_tabs` | READ | `session_id` |

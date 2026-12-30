@@ -159,6 +159,8 @@ mod tests {
             max_sessions: Some(2),
             allowed_domains: vec![],
             session_ttl_seconds: None,
+            max_actions_per_session: None,
+            max_snapshot_bytes_per_session: None,
         }];
         assert_eq!(
             match_scoped(&tokens, "s3cret").map(|t| t.name.as_str()),

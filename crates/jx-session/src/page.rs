@@ -2493,6 +2493,14 @@ impl Page {
         self.recorder.events().to_vec()
     }
 
+    /// Cumulative network totals for accounting. Drains buffered
+    /// events first so just-finished loads are counted; does not
+    /// pump the socket (usage reads stay cheap).
+    pub fn network_totals(&mut self) -> jx_network::recorder::NetworkTotals {
+        self.drain_buffered();
+        self.recorder.totals()
+    }
+
     /// Clear the recorded network log.
     pub fn clear_network_log(&mut self) {
         self.recorder.clear();

@@ -13,5 +13,5 @@ pub use ids::{CheckpointId, IdGen, SessionId, TabId};
 pub use types::{
     BoundingBox, BrowserMode, DownloadPolicy, ElementInfo, ElementType, InteractiveQuery,
     LaunchOptions, Locator, NetworkEvent, PdfOptions, Permission, ScreenshotFormat,
-    ScreenshotOptions, SessionInfo, TabInfo,
+    ScreenshotOptions, SessionInfo, SessionUsage, TabInfo, UsageQuota,
 };

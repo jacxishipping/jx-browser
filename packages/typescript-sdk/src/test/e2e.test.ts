@@ -469,6 +469,18 @@ test("actions, waits, dialogs, downloads, emulation, cookies, routes, page error
     );
     await session.resetPermissions();
     assert.deepEqual((await session.listPermissions()).permissions, []);
+
+    // Usage accounting: counters moved through the whole flow.
+    const usage = await session.usage();
+    assert.ok(usage.actions_total > 20, JSON.stringify(usage));
+    assert.ok((usage.actions_by_type?.navigate ?? 0) >= 1);
+    assert.ok(usage.compact_bytes > 0);
+    assert.ok(usage.screenshot_bytes > 0);
+    assert.ok(usage.pdf_bytes > 0);
+    assert.ok(usage.network_requests > 0);
+    assert.ok(usage.network_bytes_in > 0);
+    assert.ok(usage.tabs_peak >= 2);
+    assert.equal((await session.status()).usage.actions_total, usage.actions_total);
   } finally {
     await browser.close();
     page.close();

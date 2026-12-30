@@ -25,5 +25,8 @@
   "data_dir": null,
   "extra_args": [],
   "cdp_endpoint_enabled": false,
-  "cdp_transport": "tcp"
+  "cdp_transport": "tcp",
+  "max_actions_per_session": null,
+  "max_snapshot_bytes_per_session": null,
+  "api_tokens": []
 }
