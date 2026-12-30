@@ -302,9 +302,24 @@ impl BrowserProcess {
             // (parent_write, child_read, parent_read, child_write)
             let mut cmd_pipe = [0i32; 2];
             let mut msg_pipe = [0i32; 2];
+            // pipe2(O_CLOEXEC) is Linux/*BSD; macOS libc has no
+            // pipe2, so create plain pipes there and set FD_CLOEXEC
+            // per end before spawn.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             let ok = unsafe {
                 libc::pipe2(cmd_pipe.as_mut_ptr(), libc::O_CLOEXEC) == 0
                     && libc::pipe2(msg_pipe.as_mut_ptr(), libc::O_CLOEXEC) == 0
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let ok = unsafe {
+                let cloexec = |fd: i32| {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    flags >= 0 && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) == 0
+                };
+                libc::pipe(cmd_pipe.as_mut_ptr()) == 0
+                    && libc::pipe(msg_pipe.as_mut_ptr()) == 0
+                    && cmd_pipe.iter().all(|&fd| cloexec(fd))
+                    && msg_pipe.iter().all(|&fd| cloexec(fd))
             };
             if !ok {
                 return Err(JxError::new(

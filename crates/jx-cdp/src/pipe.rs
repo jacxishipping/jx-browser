@@ -448,7 +448,10 @@ impl Drop for PipeEndpoint {
     }
 }
 
-#[cfg(test)]
+// The fake-browser harness wires real os pipes, which only exist in
+// this form on Unix; pipe transport itself is Unix-only (Windows
+// requires tcp), so the tests are too.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::io::FromRawFd;
