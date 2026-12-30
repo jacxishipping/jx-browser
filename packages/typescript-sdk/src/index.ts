@@ -51,6 +51,9 @@ import type {
   EmulationState,
   ExtractField,
   ExtractResult,
+  FillFormOptions,
+  FormFillResult,
+  FormSchema,
   FrameBundle,
   FramesResult,
   HarImportOptions,
@@ -858,6 +861,29 @@ export class Session {
     options: { frame_id?: string } = {},
   ): Promise<ExtractResult> {
     return jsonOf(await this.call("browser_extract", { fields, ...options }));
+  }
+
+  /**
+   * Form schema discovery (READ): fillable fields with
+   * label/name/type/required/options/constraints, shadow-piercing.
+   * Current values are never included.
+   */
+  async formSchema(options: { frame_id?: string } = {}): Promise<FormSchema> {
+    return jsonOf(await this.call("browser_get_form_schema", options));
+  }
+
+  /**
+   * Fill many form fields at once (INTERACT; file fields also
+   * require DOWNLOAD). values maps field name/label/id to
+   * string/number/bool/array. Everything is validated before
+   * anything mutates; per-field errors mean nothing was filled.
+   * dry_run returns the plan; submit is explicit opt-in.
+   */
+  async fillForm(
+    values: Record<string, string | number | boolean | string[]>,
+    options: FillFormOptions = {},
+  ): Promise<FormFillResult> {
+    return jsonOf(await this.call("browser_fill_form", { values, ...options }));
   }
 
   /**

@@ -1744,6 +1744,68 @@ impl Page {
         super::extract::extract(&mut self.conn, fields, None)
     }
 
+    /// Form schema discovery (see [`super::form`]): fields with
+    /// label/name/type/required/options/constraints, shadow-piercing.
+    /// Current values are never included.
+    pub fn form_schema(&mut self) -> JxResult<Value> {
+        super::form::form_schema(&mut self.conn, None)
+    }
+
+    /// Form schema inside a frame.
+    pub fn form_schema_frame(&mut self, frame_id: &str) -> JxResult<Value> {
+        self.frame_entry(frame_id)?;
+        let context_id = self.frame_context(frame_id)?;
+        match super::form::form_schema(&mut self.conn, Some(context_id)) {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                self.frame_contexts.remove(frame_id);
+                let context_id = self.frame_context(frame_id)?;
+                super::form::form_schema(&mut self.conn, Some(context_id))
+            }
+        }
+    }
+
+    /// Prevalidated multi-field form fill (see [`super::form`]).
+    /// Trace records keys/counts only — values may be passwords and
+    /// are never logged, traced, or recorded for replay.
+    pub fn fill_form(
+        &mut self,
+        values: &Value,
+        opts: &super::form::FillFormOptions,
+    ) -> JxResult<Value> {
+        let keys: Vec<String> = values
+            .as_object()
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default();
+        self.record(
+            "fill_form",
+            json!({ "keys": keys, "dry_run": opts.dry_run, "submit": opts.submit }),
+        );
+        super::form::fill_form(&mut self.conn, values, opts, None)
+    }
+
+    /// Form fill inside a frame. No context-stale retry: a fill may
+    /// have partially applied before an error, and blindly retrying
+    /// could double-apply (e.g. submit twice).
+    pub fn fill_form_frame(
+        &mut self,
+        frame_id: &str,
+        values: &Value,
+        opts: &super::form::FillFormOptions,
+    ) -> JxResult<Value> {
+        let keys: Vec<String> = values
+            .as_object()
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default();
+        self.record(
+            "fill_form_frame",
+            json!({ "frame_id": frame_id, "keys": keys, "dry_run": opts.dry_run, "submit": opts.submit }),
+        );
+        self.frame_entry(frame_id)?;
+        let context_id = self.frame_context(frame_id)?;
+        super::form::fill_form(&mut self.conn, values, opts, Some(context_id))
+    }
+
     pub fn get_dom(&mut self, selector: Option<&str>) -> JxResult<String> {
         jx_dom::dom::get_html(&mut self.conn, selector)
     }

@@ -762,6 +762,36 @@ class Session:
             args["frame_id"] = frame_id
         return _json_of(self._call("browser_extract", args))
 
+    def form_schema(self, frame_id: Optional[str] = None) -> dict[str, Any]:
+        """Form schema discovery (READ): fillable fields with
+        label/name/type/required/options/constraints,
+        shadow-piercing. Current values are never included."""
+        args: dict[str, Any] = {}
+        if frame_id is not None:
+            args["frame_id"] = frame_id
+        return _json_of(self._call("browser_get_form_schema", args))
+
+    def fill_form(
+        self,
+        values: dict[str, Any],
+        dry_run: bool = False,
+        submit: bool = False,
+        form_index: Optional[int] = None,
+        frame_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Fill many form fields at once (INTERACT; file fields
+        also require DOWNLOAD). values maps field name/label/id to
+        string/number/bool/list. Everything is validated before
+        anything mutates; per-field errors mean nothing was
+        filled. dry_run returns the plan; submit is explicit
+        opt-in. Values are never logged or echoed."""
+        args: dict[str, Any] = {"values": values, "dry_run": dry_run, "submit": submit}
+        if form_index is not None:
+            args["form_index"] = form_index
+        if frame_id is not None:
+            args["frame_id"] = frame_id
+        return _json_of(self._call("browser_fill_form", args))
+
     def a11y_audit(
         self,
         max_findings: Optional[int] = None,

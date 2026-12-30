@@ -324,6 +324,16 @@ pub fn tools() -> Vec<ToolDef> {
             input_schema: obj(json!({ "session_id": session_id_prop(), "fields": { "type": "array", "minItems": 1, "items": extract_field_schema() }, "frame_id": frame_id_prop() }), &["session_id", "fields"]),
         },
         ToolDef {
+            name: "browser_get_form_schema",
+            description: "Form schema discovery (READ): every fillable field on the page (open shadow roots pierced, closed roots inaccessible) with label, name, id, type, required, disabled, readonly, multiple, form_index, visible, constraints (pattern/min/max/step/accept/autocomplete/placeholder/minlength/maxlength), options for select/radio/checkbox groups, and checked state. Forms listed with method and redacted action (origin+path). Current values are never included. Pass frame_id for an iframe.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "frame_id": frame_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_fill_form",
+            description: "Fill many form fields at once (INTERACT; file fields also require DOWNLOAD). values maps field name, label, or id (exact name first, then normalized label, then id; ambiguous keys are per-field errors, never silent first match) to string/number (text-like incl. date/time/email), bool (single checkbox), string (radio/select), array of strings (multi-select, checkbox group, file paths). Everything is validated before anything mutates: unknown/ambiguous keys, disabled/read-only, wrong types, constraint violations (required/pattern/length/range/step), unknown options, and file accept/count problems return per-field errors [{key, code, message}] and nothing is filled. dry_run returns the validated plan without mutating. submit:true also checks all required fields of the target form in prevalidation, then requestSubmit() after filling (explicit opt-in; form_index disambiguates multi-form pages). Returns {ok, dry_run, planned, filled, errors, submitted, form}. Values are never logged/traced/echoed; not recorded for replay. Pass frame_id to fill inside an iframe.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "values": { "type": "object", "description": "Map of field name/label/id to value" }, "dry_run": { "type": "boolean", "default": false }, "submit": { "type": "boolean", "default": false }, "form_index": { "type": "integer", "minimum": 0 }, "frame_id": frame_id_prop() }), &["session_id", "values"]),
+        },
+        ToolDef {
             name: "browser_get_network_logs",
             description: "Recorded network events (requests, responses, failures, websockets). Header values are redacted.",
             input_schema: obj(json!({ "session_id": session_id_prop(), "clear": { "type": "boolean" } }), &["session_id"]),
@@ -805,6 +815,7 @@ fn returned_bytes(name: &str, content: &[Value]) -> (Option<&'static str>, u64) 
         | "browser_get_interactive_elements"
         | "browser_extract_text"
         | "browser_extract"
+        | "browser_get_form_schema"
         | "browser_list_frames" => (Some("snapshot"), text_len(content)),
         "browser_get_compact_page" => (Some("compact"), text_len(content)),
         "browser_screenshot" => (
@@ -1537,6 +1548,47 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             let result = match args.get("frame_id").and_then(Value::as_str) {
                 Some(id) => s.active()?.extract_frame(id, &fields)?,
                 None => s.active()?.extract(&fields)?,
+            };
+            Ok(json_text(&result))
+        }
+        "browser_get_form_schema" => {
+            let handle = browser.get(&session_id, &agent, Operation::GetFormSchema)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let result = match args.get("frame_id").and_then(Value::as_str) {
+                Some(id) => s.active()?.form_schema_frame(id)?,
+                None => s.active()?.form_schema()?,
+            };
+            Ok(json_text(&result))
+        }
+        "browser_fill_form" => {
+            let values = args
+                .get("values")
+                .cloned()
+                .ok_or_else(|| jx_core::JxError::invalid_argument("missing values object"))?;
+            jx_session::form::validate_values(&values)?;
+            // File fields need DOWNLOAD on top; absence is not an
+            // error unless a file field is actually targeted (the
+            // fill refuses those in prevalidation).
+            let allow_upload = browser
+                .get(&session_id, &agent, Operation::UploadFile)
+                .is_ok();
+            let opts = jx_session::form::FillFormOptions {
+                dry_run: args
+                    .get("dry_run")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                submit: args.get("submit").and_then(Value::as_bool).unwrap_or(false),
+                form_index: args
+                    .get("form_index")
+                    .and_then(Value::as_u64)
+                    .map(|i| i as usize),
+                allow_upload,
+            };
+            let handle = browser.get(&session_id, &agent, Operation::FillForm)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let result = match args.get("frame_id").and_then(Value::as_str) {
+                Some(id) => s.active()?.fill_form_frame(id, &values, &opts)?,
+                None => s.active()?.fill_form(&values, &opts)?,
             };
             Ok(json_text(&result))
         }
@@ -2545,6 +2597,8 @@ mod tests {
             "browser_extract_links",
             "browser_extract_tables",
             "browser_extract",
+            "browser_get_form_schema",
+            "browser_fill_form",
             "browser_get_network_logs",
             "browser_add_route_rule",
             "browser_list_route_rules",

@@ -89,6 +89,8 @@ works via `frame_id` as usual.
 | `browser_extract_links` | READ | `session_id` |
 | `browser_extract_tables` | READ | `session_id` |
 | `browser_extract` | READ | `session_id`, `fields`, `frame_id?` (declarative structured extraction; see below) |
+| `browser_get_form_schema` | READ | `session_id`, `frame_id?` (form discovery; see below) |
+| `browser_fill_form` | INTERACT (file fields DOWNLOAD) | `session_id`, `values`, `dry_run?`, `submit?`, `form_index?`, `frame_id?` (see below) |
 | `browser_a11y_audit` | READ | `session_id`, `max_findings?` (1–500), `frame_id?` (subset audit, see below) |
 | `browser_get_console_logs` | READ | `session_id`, `level?`, `limit?`, `since_seq?`, `clear?` (bounded ring, see below) |
 | `browser_get_page_errors` | READ | `session_id`, `clear?` (uncaught exceptions + Log-domain errors, bounded, redacted) |
@@ -136,6 +138,52 @@ Declarative schema in, typed JSON out — no arbitrary JS (that stays
 - `frame_id` extracts inside an iframe. REST:
   `POST /v1/sessions/{id}/extract` with `{"fields": [...], "frame_id"?}`;
   SDKs: `extract(fields, {frame_id})` / `extract(fields, frame_id=...)`.
+
+### Forms (`browser_get_form_schema`, `browser_fill_form`)
+
+Schema discovery scans the composed tree (open shadow roots
+pierced; closed roots inaccessible) for fillable controls —
+hidden/submit/button inputs excluded — and returns
+`{forms, fields, total_fields, truncated, note}`. Each field:
+`label`, `name`, `id`, `type` (input type, or
+`select`/`textarea`/`contenteditable`), `required`, `disabled`,
+`readonly`, `multiple`, `form_index`, `visible`, `constraints`
+(pattern/min/max/step/accept/autocomplete/placeholder/title/
+minlength/maxlength), `options` for select/radio/checkbox groups
+(value/label/selected-or-checked/disabled), and `checked` for a
+single checkbox. Form actions are redacted to origin+path.
+**Current values are never included.**
+
+`browser_fill_form` takes `values`: a map keyed by field name,
+label, or id (exact name first, then normalized label — case- and
+trailing `*`/`:`-insensitive — then id; multiple matches at the
+winning level are an `ambiguous` per-field error, never a silent
+first match). Value types: string/number for text-like fields
+(incl. date/time/email/number), bool for a single checkbox,
+string for radio/select (option value or label), array of strings
+for multi-select, checkbox groups, and file paths. **Everything
+is validated before anything mutates** — unknown/ambiguous keys,
+disabled/read-only fields, wrong types, constraint violations
+(required, pattern, length, numeric/date range and step,
+email/url type), unknown/disabled options, and file
+count/`accept` mismatches are per-field
+`errors: [{key, code, message}]` and the whole fill is refused.
+File fields additionally require DOWNLOAD permission and the
+usual upload path validation, also checked before mutation.
+`dry_run: true` returns the validated plan (`planned`) without
+mutating. `submit: true` is explicit opt-in: all required fields
+of the target form (planned or existing values) are checked in
+prevalidation, then `requestSubmit()` runs after filling;
+`form_index` disambiguates multi-form pages (fields spanning
+multiple forms cannot submit without it). Result:
+`{ok, dry_run, planned, filled, errors, submitted, form}`.
+Values are never logged, traced, recorded for replay, or echoed
+in errors (trace carries keys/counts only). Caps: 50 forms, 500
+fields, 200 options/field, 200 value entries, values ≤ 256 KiB.
+REST: `GET /v1/sessions/{id}/form-schema?frame_id=`,
+`POST /v1/sessions/{id}/fill-form`; SDKs:
+`formSchema()`/`fillForm(values, {dry_run, submit, form_index, frame_id})`
+/ `form_schema()`/`fill_form(values, dry_run=, submit=, form_index=, frame_id=)`.
 
 ### Accessibility audit, console, clipboard
 

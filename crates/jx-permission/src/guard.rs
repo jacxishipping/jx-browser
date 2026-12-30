@@ -34,6 +34,9 @@ pub enum Operation {
     GetConsoleLogs,
     /// List page-change watches / wait for a change event.
     GetWatches,
+    /// Form schema discovery: fixed scan, current values never
+    /// returned. Same read-only class as extraction.
+    GetFormSchema,
     // INTERACT
     Navigate,
     Click,
@@ -60,6 +63,11 @@ pub enum Operation {
     /// the clipboard is an action on the page; reading it back can
     /// exfiltrate whatever the user copied, so read is ADMIN.
     ClipboardWrite,
+    /// Multi-field form fill (prevalidated). INTERACT like Fill;
+    /// a fill targeting a file field additionally requires
+    /// UploadFile (checked by the handler, refused in
+    /// prevalidation before any mutation).
+    FillForm,
     // DOWNLOAD
     Download,
     /// Setting files on a file input exposes local files to the page,
@@ -123,10 +131,11 @@ impl Operation {
             | GetTakeover
             | A11yAudit
             | GetConsoleLogs
-            | GetWatches => Permission::Read,
+            | GetWatches
+            | GetFormSchema => Permission::Read,
             Navigate | Click | Type | Fill | Press | Hover | Scroll | SelectOption | Check
             | DragAndDrop | SetDialogPolicy | SetPopupPolicy | Emulate | Replay | RequestHuman
-            | ClipboardWrite => Permission::Interact,
+            | ClipboardWrite | FillForm => Permission::Interact,
             Download | UploadFile => Permission::Download,
             GetNetworkLogs | InterceptNetwork | ManageCookies | ExportRecording | ManageWatches => {
                 Permission::Network
@@ -163,6 +172,7 @@ impl Operation {
             A11yAudit => "a11y_audit",
             GetConsoleLogs => "get_console_logs",
             GetWatches => "get_watches",
+            GetFormSchema => "get_form_schema",
             Navigate => "navigate",
             Click => "click",
             Type => "type",
@@ -180,6 +190,7 @@ impl Operation {
             Replay => "replay",
             RequestHuman => "request_human",
             ClipboardWrite => "clipboard_write",
+            FillForm => "fill_form",
             Download => "download",
             GetNetworkLogs => "get_network_logs",
             InterceptNetwork => "intercept_network",

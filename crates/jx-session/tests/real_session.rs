@@ -4586,3 +4586,276 @@ fn page_change_watching_events_and_signed_webhook() {
     assert_eq!(stopped["watch"]["webhook"]["deliveries"], 1);
     std::env::remove_var("JX_WATCH_E2E_SECRET");
 }
+
+#[test]
+fn form_schema_and_fill_validation_shadow_submit_and_frame() {
+    let Some(b) = browser("formfill") else { return };
+    let base = serve(&[
+        (
+            "/apply",
+            r#"<!doctype html><html><head><title>Apply</title></head><body>
+            <form id="apply" method="post" action="/submit?token=sekret">
+              <label>Full name <input name="full_name" required minlength="2"></label>
+              <label for="em">Email</label><input id="em" name="email" type="email" required>
+              <label>Password <input name="password" type="password" value="preset-secret"></label>
+              <label>Age <input name="age" type="number" min="18" max="99"></label>
+              <label>Start date <input name="start" type="date"></label>
+              <label>Country <select name="country" required>
+                <option value="">Choose</option><option value="af">Afghanistan</option>
+                <option value="de">Germany</option></select></label>
+              <fieldset><legend>Plan</legend>
+                <label><input type="radio" name="plan" value="free"> Free</label>
+                <label><input type="radio" name="plan" value="pro"> Pro</label>
+              </fieldset>
+              <fieldset><legend>Extras</legend>
+                <label><input type="checkbox" name="extras" value="a"> Alpha</label>
+                <label><input type="checkbox" name="extras" value="b"> Beta</label>
+              </fieldset>
+              <label>Subscribe <input type="checkbox" name="subscribe"></label>
+              <label>CV <input name="cv" type="file" accept=".pdf"></label>
+              <label>Note <input name="note1"></label>
+              <label>Note <input name="note2"></label>
+              <x-city></x-city>
+              <input type="hidden" name="csrf" value="hidden-secret">
+              <button type="submit">Send</button>
+            </form>
+            <iframe name="ff-frame" src="/frame"></iframe>
+            <script>
+            class XCity extends HTMLElement { connectedCallback() {
+              const r = this.attachShadow({mode:'open'});
+              r.innerHTML = '<label>City <input name="city"></label>';
+            }}
+            customElements.define('x-city', XCity);
+            document.getElementById('apply').addEventListener('submit', e => {
+              e.preventDefault(); document.title = 'Submitted:' +
+                new FormData(e.target).get('full_name');
+            });
+            </script></body></html>"#,
+        ),
+        (
+            "/frame",
+            r#"<!doctype html><html><body><form><label>Code <input name="code" required></label></form></body></html>"#,
+        ),
+    ]);
+    let handle = b.new_session("agent-a").expect("session");
+    let mut s = handle.lock().unwrap();
+    let page = s.active().unwrap();
+    page.goto(&format!("{base}/apply")).unwrap();
+
+    // Schema: labels/types/options/constraints, shadow field, no values.
+    let schema = page.form_schema().unwrap();
+    let schema_text = schema.to_string();
+    assert!(
+        !schema_text.contains("preset-secret"),
+        "schema leaks value: {schema}"
+    );
+    assert!(
+        !schema_text.contains("hidden-secret"),
+        "schema leaks hidden: {schema}"
+    );
+    assert!(
+        !schema_text.contains("token=sekret"),
+        "action not redacted: {schema}"
+    );
+    let fields = schema["fields"].as_array().unwrap();
+    let by_name = |n: &str| {
+        fields
+            .iter()
+            .find(|f| f["name"] == n)
+            .unwrap_or_else(|| panic!("field {n} in {schema}"))
+    };
+    assert_eq!(by_name("full_name")["label"], "Full name");
+    assert_eq!(by_name("full_name")["required"], true);
+    assert_eq!(by_name("email")["type"], "email");
+    assert_eq!(by_name("age")["constraints"]["min"], "18");
+    assert_eq!(by_name("country")["options"][1]["label"], "Afghanistan");
+    assert_eq!(by_name("plan")["options"].as_array().unwrap().len(), 2);
+    assert_eq!(by_name("city")["label"], "City", "shadow field: {schema}");
+    assert_eq!(schema["forms"][0]["id"], "apply");
+
+    let opts = |dry_run, submit, allow_upload| jx_session::form::FillFormOptions {
+        dry_run,
+        submit,
+        form_index: None,
+        allow_upload,
+    };
+    let value_of = |page: &mut jx_session::Page, name: &str| -> String {
+        page.evaluate(&format!(
+            "document.querySelector('[name={name}]')?.value ?? ''"
+        ))
+        .unwrap()
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+    };
+
+    // Dry run validates but does not mutate.
+    let dry = page
+        .fill_form(
+            &serde_json::json!({ "Full name": "Grace Hopper", "email": "grace@example.com" }),
+            &opts(true, false, false),
+        )
+        .unwrap();
+    assert_eq!(dry["ok"], true, "{dry}");
+    assert_eq!(dry["filled"].as_array().unwrap().len(), 0);
+    assert_eq!(value_of(page, "full_name"), "");
+
+    // Invalid batch: per-field errors, nothing mutates (atomicity).
+    let bad = page
+        .fill_form(
+            &serde_json::json!({
+                "full_name": "Grace Hopper",
+                "email": "not-an-email",
+                "age": 12,
+                "country": "Atlantis",
+                "Note": "ambiguous label",
+                "nope": "x"
+            }),
+            &opts(false, false, false),
+        )
+        .unwrap();
+    assert_eq!(bad["ok"], false, "{bad}");
+    let codes: Vec<(&str, &str)> = bad["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["key"].as_str().unwrap(), e["code"].as_str().unwrap()))
+        .collect();
+    assert!(codes.contains(&("email", "type_error")), "{codes:?}");
+    assert!(codes.contains(&("age", "constraint")), "{codes:?}");
+    assert!(codes.contains(&("country", "invalid_option")), "{codes:?}");
+    assert!(codes.contains(&("Note", "ambiguous")), "{codes:?}");
+    assert!(codes.contains(&("nope", "not_found")), "{codes:?}");
+    assert_eq!(value_of(page, "full_name"), "", "invalid batch mutated");
+
+    // Valid multi-field fill incl. shadow, select by label, radio,
+    // checkbox group, date, password (never echoed).
+    let filled = page
+        .fill_form(
+            &serde_json::json!({
+                "Full name": "Grace Hopper",
+                "em": "grace@example.com",
+                "password": "new-secret-123",
+                "age": 37,
+                "start": "2027-01-15",
+                "country": "Germany",
+                "plan": "pro",
+                "extras": ["a", "Beta"],
+                "subscribe": true,
+                "city": "Herat"
+            }),
+            &opts(false, false, false),
+        )
+        .unwrap();
+    assert_eq!(filled["ok"], true, "{filled}");
+    assert!(
+        !filled.to_string().contains("new-secret-123"),
+        "echoed: {filled}"
+    );
+    assert_eq!(value_of(page, "full_name"), "Grace Hopper");
+    assert_eq!(value_of(page, "country"), "de");
+    assert_eq!(
+        page.evaluate("document.querySelector('x-city').shadowRoot.querySelector('input').value")
+            .unwrap(),
+        "Herat"
+    );
+    assert_eq!(
+        page.evaluate("document.querySelector('[name=plan]:checked').value")
+            .unwrap(),
+        "pro"
+    );
+    assert_eq!(
+        page.evaluate("Array.from(document.querySelectorAll('[name=extras]:checked')).map(e=>e.value).join(',')")
+            .unwrap(),
+        "a,b"
+    );
+
+    // File field: permission gate, accept check, then real upload.
+    let denied = page
+        .fill_form(
+            &serde_json::json!({ "cv": "/tmp/whatever.pdf" }),
+            &opts(false, false, false),
+        )
+        .unwrap();
+    assert_eq!(denied["errors"][0]["code"], "permission_denied", "{denied}");
+    let tmp = std::env::temp_dir().join(format!("jx-formfill-{}.pdf", std::process::id()));
+    std::fs::write(&tmp, b"%PDF-fake").unwrap();
+    let wrong_ext = page
+        .fill_form(
+            &serde_json::json!({ "cv": tmp.with_extension("txt").to_string_lossy() }),
+            &opts(false, false, true),
+        )
+        .unwrap();
+    assert_eq!(
+        wrong_ext["errors"][0]["code"], "invalid_option",
+        "{wrong_ext}"
+    );
+    let uploaded = page
+        .fill_form(
+            &serde_json::json!({ "cv": tmp.to_string_lossy() }),
+            &opts(false, false, true),
+        )
+        .unwrap();
+    assert_eq!(uploaded["ok"], true, "{uploaded}");
+    assert_eq!(
+        page.evaluate("document.querySelector('[name=cv]').files.length")
+            .unwrap(),
+        1
+    );
+    let _ = std::fs::remove_file(&tmp);
+
+    // Submit with a required field cleared: refused in prevalidation.
+    page.evaluate("document.querySelector('[name=country]').value=''")
+        .unwrap();
+    let refused = page
+        .fill_form(&serde_json::json!({ "age": 40 }), &opts(false, true, false))
+        .unwrap();
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["submitted"], false);
+    assert!(
+        refused["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "required"),
+        "{refused}"
+    );
+    assert_eq!(value_of(page, "age"), "37", "refused submit mutated");
+
+    // Explicit submit after refilling the required field.
+    let submitted = page
+        .fill_form(
+            &serde_json::json!({ "country": "af" }),
+            &opts(false, true, false),
+        )
+        .unwrap();
+    assert_eq!(submitted["ok"], true, "{submitted}");
+    assert_eq!(submitted["submitted"], true, "{submitted}");
+    assert_eq!(page.title().unwrap(), "Submitted:Grace Hopper");
+
+    // Trace/recording never carry typed values.
+    let trace = page.trace_bundle().unwrap().to_string();
+    assert!(!trace.contains("new-secret-123"), "trace leaks password");
+    assert!(!trace.contains("grace@example.com"), "trace leaks email");
+
+    // Frame schema + fill.
+    let frames = page.frames().unwrap();
+    let frame_id = frames["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["main"] == false)
+        .and_then(|f| f["id"].as_str())
+        .expect("iframe id")
+        .to_string();
+    let fschema = page.form_schema_frame(&frame_id).unwrap();
+    assert_eq!(fschema["fields"][0]["name"], "code", "{fschema}");
+    let ffilled = page
+        .fill_form_frame(
+            &frame_id,
+            &serde_json::json!({ "Code": "42" }),
+            &opts(false, false, false),
+        )
+        .unwrap();
+    assert_eq!(ffilled["ok"], true, "{ffilled}");
+}
