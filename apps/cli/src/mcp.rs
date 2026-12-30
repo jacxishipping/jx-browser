@@ -293,6 +293,11 @@ pub fn tools() -> Vec<ToolDef> {
             input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
         },
         ToolDef {
+            name: "browser_extract",
+            description: "Structured extraction with a declarative schema (READ; no arbitrary JS). fields: [{name, css|locator, type, required, multiple, max_items, attr, item_type, fields}]. type: text (default)|number|bool|url|attr|html|table|object|list. Locators are the usual strategies, scoped to the enclosing object/list item, piercing open shadow roots; hidden elements match; no locator reads the scope element itself. Single fields are strict (>1 match = ambiguous error unless nth). Returns {data, errors:[{path, code, message}]}: field problems (missing_required, type_error, ambiguous, invalid_locator, truncated, sensitive_value) never fail the call; missing optional = null/[]. Coercion: number takes first numeric token ($1,299.00 -> 1299, 50% -> 50); bool true/yes/on/1/checked vs false/no/off/0/unchecked (checkbox reads checked); url resolves against page, javascript:/data:/file: rejected; attr needs attr name; table maps headers to row objects; list repeats fields (object items) or item_type (scalar items) per match. Password values never extracted. Caps: schema 64KiB/200 fields/depth 5, max_items <=1000 (default 100), result 1MiB. Pass frame_id to extract inside an iframe.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "fields": { "type": "array", "minItems": 1, "items": extract_field_schema() }, "frame_id": frame_id_prop() }), &["session_id", "fields"]),
+        },
+        ToolDef {
             name: "browser_get_network_logs",
             description: "Recorded network events (requests, responses, failures, websockets). Header values are redacted.",
             input_schema: obj(json!({ "session_id": session_id_prop(), "clear": { "type": "boolean" } }), &["session_id"]),
@@ -494,6 +499,29 @@ pub fn tools() -> Vec<ToolDef> {
     ]
 }
 
+/// One extraction field; `fields` nests the same shape (server
+/// validates depth/count caps; the schema describes two levels).
+fn extract_field_schema() -> Value {
+    let leaf = json!({
+        "type": "object",
+        "properties": {
+            "name": { "type": "string" },
+            "css": { "type": "string", "description": "CSS shorthand for locator {css}" },
+            "locator": locator_schema(),
+            "type": { "type": "string", "enum": ["text","number","bool","url","attr","html","table","object","list"] },
+            "item_type": { "type": "string", "enum": ["text","number","bool","url","attr","html","table"], "description": "Scalar item type for type list without fields" },
+            "attr": { "type": "string", "description": "Attribute name for type/item_type attr" },
+            "required": { "type": "boolean" },
+            "multiple": { "type": "boolean", "description": "Collect every match as a list of scalars" },
+            "max_items": { "type": "integer", "minimum": 1, "maximum": 1000 },
+            "fields": { "type": "array", "items": { "type": "object" } }
+        },
+        "required": ["name"],
+        "additionalProperties": false
+    });
+    leaf
+}
+
 fn locator_schema() -> Value {
     json!({
         "type": "object",
@@ -632,6 +660,7 @@ fn returned_bytes(name: &str, content: &[Value]) -> (Option<&'static str>, u64) 
         | "browser_aria_snapshot"
         | "browser_get_interactive_elements"
         | "browser_extract_text"
+        | "browser_extract"
         | "browser_list_frames" => (Some("snapshot"), text_len(content)),
         "browser_get_compact_page" => (Some("compact"), text_len(content)),
         "browser_screenshot" => (
@@ -1281,6 +1310,19 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
                 jx_dom::dom::DEEP_JS
             ))?;
             Ok(json_text(&v))
+        }
+        "browser_extract" => {
+            let fields = args
+                .get("fields")
+                .cloned()
+                .ok_or_else(|| jx_core::JxError::invalid_argument("missing fields array"))?;
+            let handle = browser.get(&session_id, &agent, Operation::Extract)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let result = match args.get("frame_id").and_then(Value::as_str) {
+                Some(id) => s.active()?.extract_frame(id, &fields)?,
+                None => s.active()?.extract(&fields)?,
+            };
+            Ok(json_text(&result))
         }
         "browser_get_network_logs" => {
             let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
@@ -2207,6 +2249,7 @@ mod tests {
             "browser_extract_text",
             "browser_extract_links",
             "browser_extract_tables",
+            "browser_extract",
             "browser_get_network_logs",
             "browser_add_route_rule",
             "browser_list_route_rules",

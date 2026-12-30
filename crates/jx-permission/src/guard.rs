@@ -16,6 +16,9 @@ pub enum Operation {
     /// PDF of the page: same read-only output class as a screenshot.
     Pdf,
     GetText,
+    /// Declarative structured extraction (fixed program, schema as
+    /// data; not arbitrary JS, which stays ADMIN via Evaluate).
+    Extract,
     GetStatus,
     Wait,
     GetDialogs,
@@ -91,6 +94,7 @@ impl Operation {
             | Screenshot
             | Pdf
             | GetText
+            | Extract
             | GetStatus
             | Wait
             | GetDialogs
@@ -126,6 +130,7 @@ impl Operation {
             Screenshot => "screenshot",
             Pdf => "pdf",
             GetText => "get_text",
+            Extract => "extract",
             GetStatus => "get_status",
             Wait => "wait",
             GetDialogs => "get_dialogs",

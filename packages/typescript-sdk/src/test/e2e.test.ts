@@ -146,6 +146,27 @@ test("launch, navigate, inspect, screenshot, close", { skip: !CHROMIUM && "set J
     const links = await session.links();
     assert.ok(links.some((l) => l.href.includes("/more")));
 
+    const extracted = await session.extract([
+      { name: "title", css: "h1", required: true },
+      {
+        name: "links",
+        type: "list",
+        css: "a[href]",
+        fields: [
+          { name: "label", required: true },
+          { name: "url", type: "url" },
+        ],
+      },
+      { name: "missing", css: ".nope", required: true },
+    ]);
+    assert.equal(extracted.data.title, "SDK E2E");
+    const exLinks = extracted.data.links as { label: string; url: string }[];
+    assert.ok(exLinks.some((l) => l.label === "More" && l.url.includes("/more")));
+    assert.deepEqual(
+      extracted.errors.map((e) => [e.path, e.code]),
+      [["missing", "missing_required"]],
+    );
+
     const logs = await networkLogsWith(session);
     assert.ok(logs.some((e) => e.event === "request" && e.url.includes("127.0.0.1")));
 

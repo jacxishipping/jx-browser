@@ -88,8 +88,53 @@ works via `frame_id` as usual.
 | `browser_aria_snapshot` | READ | `session_id`, `max_nodes?` (1–2000; compact indented role/name/state text) |
 | `browser_extract_links` | READ | `session_id` |
 | `browser_extract_tables` | READ | `session_id` |
+| `browser_extract` | READ | `session_id`, `fields`, `frame_id?` (declarative structured extraction; see below) |
 | `browser_get_console_logs` | READ | `session_id` |
 | `browser_get_page_errors` | READ | `session_id`, `clear?` (uncaught exceptions + Log-domain errors, bounded, redacted) |
+
+### Structured extraction (`browser_extract`)
+
+Declarative schema in, typed JSON out — no arbitrary JS (that stays
+`browser_evaluate` at ADMIN). Each field:
+`{name, css | locator, type?, required?, multiple?, max_items?, attr?, item_type?, fields?}`.
+
+- `type`: `text` (default), `number`, `bool`, `url`, `attr`, `html`,
+  `table`, `object`, `list`. `object` scopes its `fields` to the
+  matched element; `list` repeats `fields` (object items) or
+  `item_type` (scalar items) per match; `multiple: true` collects
+  every match of a scalar/table field. Nesting depth ≤ 5.
+- Locators use the usual strategies/fallback order, scoped to the
+  enclosing object/list item, piercing open shadow roots (closed
+  roots inaccessible; xpath is light-DOM). Unlike actions, hidden
+  elements match — extraction reads data. No locator reads the scope
+  element itself. Single fields are strict: >1 match is an
+  `ambiguous` error unless `nth` picks one.
+- Result is `{data, errors: [{path, code, message}]}`. Field
+  problems never fail the call: `missing_required`, `type_error`,
+  `ambiguous`, `invalid_locator`, `truncated`, `sensitive_value`,
+  with JSON paths like `products[2].price`. Missing optional fields
+  are `null` (`[]` for lists). Schema problems (unknown
+  keys/types, duplicate names, cap violations) fail the call with
+  `invalid_argument` before anything runs.
+- Coercion: `text` is visible composed text (form controls read
+  their value; password values are never returned), whitespace
+  collapsed. `number` takes the first numeric token
+  (`$1,299.00` → 1299, `4.5 stars` → 4.5, `50%` → 50). `bool`
+  accepts true/yes/on/1/checked vs false/no/off/0/unchecked
+  (checkbox/radio read checked state). `url` resolves href/src or
+  text against the page URL; `javascript:`/`data:`/`vbscript:`/
+  `file:` are rejected. `attr` reads `getAttribute(attr)`. `html`
+  is innerHTML (light DOM only). `table` returns
+  `{headers, rows}` with rows as objects keyed by header (duplicate
+  headers suffixed, empty cells `null`; no header row → rows are
+  arrays).
+- Caps: schema ≤ 64 KiB / 200 fields, `max_items` ≤ 1000 (default
+  100; table rows default 1000, cols ≤ 64), text ≤ 10k chars/value,
+  html ≤ 64 KiB, attr ≤ 4 KiB, ≤ 10k scalar values, result
+  ≤ 1 MiB serialized (explicit error past that).
+- `frame_id` extracts inside an iframe. REST:
+  `POST /v1/sessions/{id}/extract` with `{"fields": [...], "frame_id"?}`;
+  SDKs: `extract(fields, {frame_id})` / `extract(fields, frame_id=...)`.
 
 ### Waiting, dialogs, downloads
 
