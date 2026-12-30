@@ -389,6 +389,33 @@ test("actions, waits, dialogs, downloads, emulation, cookies, routes, page error
       `captured body missing: ${JSON.stringify(logs)}`,
     );
     assert.equal((await session.setBodyCapture(false)).enabled, false);
+
+    // Recording export (placeholders, never values), replay, frames.
+    await session.reload();
+    const recording = await session.exportRecording();
+    assert.ok(recording.steps.length > 5);
+    assert.ok(recording.placeholders.length > 0);
+    assert.ok(!JSON.stringify(recording).includes("alpha.txt"), "upload paths must not leak");
+    assert.ok(recording.typescript.includes("process.env."));
+    assert.ok(recording.python.includes("os.environ.get"));
+    const replay = await session.replay(
+      [
+        { action: "goto", url: page.url },
+        { action: "check", locator: { css: "#cb" } },
+        { action: "wait_for_selector", selector: "#cb", state: "visible" },
+      ],
+      { step_timeout_ms: 10000 },
+    );
+    assert.equal(replay.failed_at, null, JSON.stringify(replay));
+    assert.equal(replay.steps_run, 3);
+    await assert.rejects(
+      () => session.replay([{ action: "evaluate" } as never]),
+      (err: unknown) => err instanceof JXError,
+    );
+    const bundle = await session.captureFrames({ duration_ms: 600, max_frames: 5 });
+    assert.equal(bundle.format, "jpeg-frame-bundle");
+    assert.ok(bundle.frame_count >= 1 && bundle.frame_count <= 5);
+    assert.ok(bundle.frames[0]!.data.length > 100);
   } finally {
     await browser.close();
     page.close();

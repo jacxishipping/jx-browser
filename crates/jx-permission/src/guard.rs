@@ -32,6 +32,10 @@ pub enum Operation {
     DragAndDrop,
     SetDialogPolicy,
     Emulate,
+    /// Replay a validated recorded step list. INTERACT for the
+    /// step vocabulary itself; a replay containing upload_files
+    /// additionally requires UploadFile (checked by the handler).
+    Replay,
     // DOWNLOAD
     Download,
     /// Setting files on a file input exposes local files to the page,
@@ -41,6 +45,8 @@ pub enum Operation {
     GetNetworkLogs,
     InterceptNetwork,
     ManageCookies,
+    /// Recording export carries URLs/locators like the trace bundle.
+    ExportRecording,
     // ADMIN
     /// Arbitrary JavaScript in the page: full page control (read
     /// non-HttpOnly cookies/storage, act as the logged-in user), so
@@ -66,9 +72,11 @@ impl Operation {
             | Wait
             | GetDialogs => Permission::Read,
             Navigate | Click | Type | Fill | Press | Hover | Scroll | SelectOption | Check
-            | DragAndDrop | SetDialogPolicy | Emulate => Permission::Interact,
+            | DragAndDrop | SetDialogPolicy | Emulate | Replay => Permission::Interact,
             Download | UploadFile => Permission::Download,
-            GetNetworkLogs | InterceptNetwork | ManageCookies => Permission::Network,
+            GetNetworkLogs | InterceptNetwork | ManageCookies | ExportRecording => {
+                Permission::Network
+            }
             Evaluate | ManageSession | ConfigureRuntime | ManagePermissions => Permission::Admin,
         }
     }
@@ -99,10 +107,12 @@ impl Operation {
             UploadFile => "upload_file",
             SetDialogPolicy => "set_dialog_policy",
             Emulate => "emulate",
+            Replay => "replay",
             Download => "download",
             GetNetworkLogs => "get_network_logs",
             InterceptNetwork => "intercept_network",
             ManageCookies => "manage_cookies",
+            ExportRecording => "export_recording",
             Evaluate => "evaluate",
             ManageSession => "manage_session",
             ConfigureRuntime => "configure_runtime",

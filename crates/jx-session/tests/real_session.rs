@@ -2594,3 +2594,130 @@ fn response_body_capture_is_opt_in_capped_and_in_har() {
     drop(s);
     b.shutdown();
 }
+
+#[test]
+fn recording_export_replay_and_frame_bundle() {
+    let Some(b) = browser("recording") else {
+        return;
+    };
+    let base = serve(&[(
+        "/app",
+        r#"<!doctype html><html><head><title>App</title></head><body>
+            <label for="name">Name</label><input id="name">
+            <button id="save" onclick="document.getElementById('out').innerText =
+              'saved:' + document.getElementById('name').value">Save</button>
+            <div id="out"></div>
+            <div id="tick">0</div>
+            <script>
+              let n = 0;
+              setInterval(() => {
+                n++;
+                document.getElementById('tick').innerText = String(n);
+                document.body.style.background = n % 2 ? '#fee' : '#efe';
+              }, 100);
+            </script>
+            </body></html>"#,
+    )]);
+    // Record a flow with a secret typed value and a token-bearing URL.
+    let export = {
+        let handle = b.new_session("agent-a").unwrap();
+        let mut s = handle.lock().unwrap();
+        let page = s.active().unwrap();
+        page.goto(&format!("{base}/app?token=supersecret")).unwrap();
+        page.fill(&Locator::css("#name"), "ada-lovelace").unwrap();
+        page.click(&Locator::css("#save")).unwrap();
+        page.wait_for_text("saved:ada-lovelace", None, false, Duration::from_secs(5))
+            .unwrap();
+        page.recording_export()
+    };
+    let exported = serde_json::to_string(&export).unwrap();
+    assert!(
+        !exported.contains("ada-lovelace") && !exported.contains("supersecret"),
+        "export must not contain typed text or URL tokens: {exported}"
+    );
+    let steps = export["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 4, "goto/fill/click/wait steps: {export}");
+    assert_eq!(steps[0]["action"], "goto");
+    assert!(
+        steps[0]["url"].as_str().unwrap().starts_with("{{url_"),
+        "credential URL must be a placeholder: {export}"
+    );
+    assert!(export["typescript"]
+        .as_str()
+        .unwrap()
+        .contains("process.env.FILL_"));
+    assert!(export["python"]
+        .as_str()
+        .unwrap()
+        .contains("os.environ.get"));
+    // Replay on a fresh session with substitutions.
+    let placeholders = export["placeholders"].as_array().unwrap();
+    let mut subs = serde_json::Map::new();
+    for p in placeholders {
+        let name = p["name"].as_str().unwrap();
+        let value = match p["kind"].as_str().unwrap() {
+            "url" => format!("{base}/app"),
+            "fill" => "grace-hopper".to_string(),
+            "wait_text" => "saved:grace-hopper".to_string(),
+            other => panic!("unexpected placeholder kind {other}"),
+        };
+        subs.insert(name.to_string(), serde_json::json!(value));
+    }
+    {
+        let handle = b.new_session("agent-b").unwrap();
+        let mut s = handle.lock().unwrap();
+        let page = s.active().unwrap();
+        // Evaluate steps are rejected before anything runs.
+        let err = page
+            .replay(
+                &serde_json::json!([{ "action": "evaluate", "expression": "1" }]),
+                &serde_json::json!({}),
+                Duration::from_secs(5),
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, jx_core::ErrorKind::PermissionDenied);
+        let report = page
+            .replay(
+                &export["steps"],
+                &serde_json::Value::Object(subs),
+                Duration::from_secs(10),
+                true,
+            )
+            .unwrap();
+        assert_eq!(report["failed_at"], serde_json::Value::Null, "{report}");
+        assert_eq!(report["steps_run"], 4);
+        assert_eq!(
+            page.evaluate("document.getElementById('out').innerText")
+                .unwrap(),
+            serde_json::json!("saved:grace-hopper")
+        );
+        // Replay did not append itself to this session's recording.
+        assert_eq!(
+            page.recording_export()["steps"].as_array().unwrap().len(),
+            0
+        );
+        // Frame bundle on the animated page: bounded, timed, JPEG.
+        let bundle = page.capture_frame_bundle(1200, 10, 60, 800, 600).unwrap();
+        assert_eq!(bundle["format"], "jpeg-frame-bundle");
+        let frames = bundle["frames"].as_array().unwrap();
+        assert!(
+            !frames.is_empty(),
+            "animated page must yield frames: {bundle}"
+        );
+        assert!(frames.len() <= 10);
+        assert!(frames[0]["data"].as_str().unwrap().len() > 100);
+        let mut last = 0u64;
+        for f in frames {
+            let at = f["at_ms"].as_u64().unwrap();
+            assert!(at >= last, "at_ms must be monotonic");
+            last = at;
+        }
+        // Bounds are enforced.
+        assert!(page.capture_frame_bundle(50, 10, 60, 800, 600).is_err());
+        assert!(page
+            .capture_frame_bundle(1000, 10_000, 60, 800, 600)
+            .is_err());
+    }
+    b.shutdown();
+}

@@ -461,3 +461,99 @@ export interface DownloadOutcome {
   file: string;
   bytes: number;
 }
+
+/** One recorded, replayable step. Sensitive fields hold a
+ * `{{placeholder}}` token, never the real value. */
+export interface RecordedStep {
+  action: string;
+  locator?: Locator;
+  source?: Locator;
+  target?: Locator;
+  url?: string;
+  text?: string;
+  key?: string;
+  value?: string;
+  files?: string;
+  selector?: string | null;
+  pattern?: string;
+  state?: string;
+  policy?: string;
+  prompt_text?: string | null;
+  case_sensitive?: boolean;
+  dx?: number;
+  dy?: number;
+}
+
+export interface RecordingPlaceholder {
+  name: string;
+  kind: string;
+}
+
+/** Recording export: JSON steps + generated SDK code. */
+export interface RecordingExport {
+  version: number;
+  steps: RecordedStep[];
+  placeholders: RecordingPlaceholder[];
+  typescript: string;
+  python: string;
+  notes: string;
+}
+
+export interface ReplayOptions {
+  /** Placeholder values by name; upload_files takes string[]. */
+  substitutions?: Record<string, string | string[]>;
+  /** Per-step timeout, max 120000. Default: session action timeout. */
+  step_timeout_ms?: number;
+  /** Default true: first failure ends the replay. */
+  stop_on_error?: boolean;
+}
+
+export interface ReplayStepResult {
+  index: number;
+  action: string;
+  ok: boolean;
+  duration_ms: number;
+  error?: string;
+  kind?: string;
+}
+
+export interface ReplayReport {
+  steps_total: number;
+  steps_run: number;
+  failed_at: number | null;
+  results: ReplayStepResult[];
+}
+
+export interface CaptureFramesOptions {
+  /** 100..=30000, default 3000. */
+  duration_ms?: number;
+  /** 1..=300, default 60. */
+  max_frames?: number;
+  /** JPEG quality 1..=100, default 70. */
+  quality?: number;
+  max_width?: number;
+  max_height?: number;
+}
+
+export interface CapturedFrame {
+  index: number;
+  /** Milliseconds since capture start. */
+  at_ms: number;
+  timestamp: number;
+  width: number;
+  height: number;
+  mime_type: string;
+  /** Base64 JPEG. */
+  data: string;
+}
+
+/** Timed JPEG frame bundle — not an encoded video container. */
+export interface FrameBundle {
+  format: "jpeg-frame-bundle";
+  duration_ms: number;
+  frame_count: number;
+  total_base64_bytes: number;
+  truncated: boolean;
+  frames: CapturedFrame[];
+  notes: string;
+}

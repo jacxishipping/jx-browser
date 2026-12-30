@@ -371,7 +371,7 @@ impl Session {
             self.routes.clone(),
         );
         page.enable_domains()?;
-        page.set_dialog_policy(self.dialog_policy, self.dialog_prompt_text.clone());
+        page.inherit_dialog_policy(self.dialog_policy, self.dialog_prompt_text.clone());
         self.pages.push(page);
         self.active_page = self.pages.len() - 1;
         Ok(())
@@ -408,7 +408,7 @@ impl Session {
             self.routes.clone(),
         );
         page.enable_domains()?;
-        page.set_dialog_policy(self.dialog_policy, self.dialog_prompt_text.clone());
+        page.inherit_dialog_policy(self.dialog_policy, self.dialog_prompt_text.clone());
         self.pages.push(page);
         self.active_page = self.pages.len() - 1;
         Ok(self.pages.last().expect("just pushed"))

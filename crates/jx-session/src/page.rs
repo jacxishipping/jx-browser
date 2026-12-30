@@ -246,6 +246,13 @@ pub struct Page {
     next_snapshot_id: u64,
     /// Bounded action trace for debugging agent runs (see `trace_bundle`).
     trace: Vec<Value>,
+    /// Structured replayable steps (see `recording.rs`); sensitive
+    /// values are placeholders, never stored.
+    pub(crate) steps: Vec<Value>,
+    pub(crate) placeholders: Vec<Value>,
+    /// True while `replay` executes, so replayed steps are not
+    /// re-recorded.
+    pub(crate) replaying: bool,
     /// Session routing rules, shared with every tab and with the Fetch
     /// interceptor closure below.
     pub routes: RouteRuleSet,
@@ -518,6 +525,9 @@ impl Page {
             last_compact: None,
             next_snapshot_id: 1,
             trace: Vec::new(),
+            steps: Vec::new(),
+            placeholders: Vec::new(),
+            replaying: false,
             routes,
             page_errors: Vec::new(),
             page_errors_dropped: 0,
@@ -711,10 +721,16 @@ impl Page {
                 format!("navigation to {url} failed: {err}"),
             ));
         }
-        self.record(
-            "goto",
-            json!({ "url": jx_network::redact::redact_url(url) }),
-        );
+        let redacted = jx_network::redact::redact_url(url);
+        self.record("goto", json!({ "url": redacted }));
+        let step_url = if redacted == url {
+            url.to_string()
+        } else {
+            // Credential-bearing URL: the recording gets a
+            // placeholder, never the original or a broken redaction.
+            self.placeholder("url")
+        };
+        self.record_step(json!({ "action": "goto", "url": step_url }));
         self.wait_loaded()
     }
 
@@ -753,10 +769,12 @@ impl Page {
     }
 
     pub fn back(&mut self) -> JxResult<()> {
+        self.record_step(json!({ "action": "back" }));
         self.history(-1)
     }
 
     pub fn forward(&mut self) -> JxResult<()> {
+        self.record_step(json!({ "action": "forward" }));
         self.history(1)
     }
 
@@ -840,6 +858,7 @@ impl Page {
     }
 
     pub fn reload(&mut self) -> JxResult<()> {
+        self.record_step(json!({ "action": "reload" }));
         self.conn.call("Page.reload", json!({}))?;
         self.wait_loaded()
     }
@@ -966,6 +985,9 @@ impl Page {
         timeout: Duration,
     ) -> JxResult<Value> {
         Self::bounded_input(selector, "selector", 2048)?;
+        self.record_step(json!({
+            "action": "wait_for_selector", "selector": selector, "state": state.as_str(),
+        }));
         self.record(
             "wait_for_selector",
             json!({ "selector": selector, "state": state.as_str() }),
@@ -1011,6 +1033,11 @@ impl Page {
             Self::bounded_input(sel, "selector", 2048)?;
         }
         // Never record the awaited text itself: it may be sensitive.
+        let text_ph = self.placeholder("wait_text");
+        self.record_step(json!({
+            "action": "wait_for_text", "text": text_ph, "selector": selector,
+            "case_sensitive": case_sensitive,
+        }));
         self.record(
             "wait_for_text",
             json!({ "chars": text.chars().count(), "selector": selector }),
@@ -1055,6 +1082,8 @@ impl Page {
     pub fn wait_for_url_timeout(&mut self, pattern: &str, timeout: Duration) -> JxResult<Value> {
         Self::bounded_input(pattern, "url pattern", 2048)?;
         // Patterns can carry tokens; record length only.
+        let pattern_ph = self.placeholder("wait_url");
+        self.record_step(json!({ "action": "wait_for_url", "pattern": pattern_ph }));
         self.record(
             "wait_for_url",
             json!({ "pattern_chars": pattern.chars().count() }),
@@ -1091,6 +1120,9 @@ impl Page {
         timeout: Duration,
     ) -> JxResult<Value> {
         self.record("wait_for_load_state", json!({ "state": state.as_str() }));
+        self.record_step(json!({
+            "action": "wait_for_load_state", "state": state.as_str(),
+        }));
         let awaited = format!("load state {}", state.as_str());
         let mut idle_since: Option<Instant> = None;
         self.wait_poll(&awaited, timeout, |page| {
@@ -1145,10 +1177,29 @@ impl Page {
     /// when accepting a `prompt`. The text itself is never returned
     /// by [`Page::dialogs`] or recorded in the trace.
     pub fn set_dialog_policy(&mut self, policy: DialogPolicy, prompt_text: Option<String>) {
+        let prompt_ph = prompt_text
+            .as_ref()
+            .map(|_| self.placeholder("prompt_text"));
+        self.record_step(json!({
+            "action": "set_dialog_policy", "policy": policy.as_str(),
+            "prompt_text": prompt_ph,
+        }));
         self.record(
             "set_dialog_policy",
             json!({ "policy": policy.as_str(), "prompt_text": prompt_text.is_some() }),
         );
+        let mut state = self.dialog.lock().unwrap_or_else(|e| e.into_inner());
+        state.policy = policy;
+        state.prompt_text = prompt_text;
+    }
+
+    /// Inherit the session dialog policy on a new tab without
+    /// recording a step (the agent didn't take this action here).
+    pub(crate) fn inherit_dialog_policy(
+        &mut self,
+        policy: DialogPolicy,
+        prompt_text: Option<String>,
+    ) {
         let mut state = self.dialog.lock().unwrap_or_else(|e| e.into_inner());
         state.policy = policy;
         state.prompt_text = prompt_text;
@@ -1892,6 +1943,10 @@ impl Page {
     }
 
     fn click_count(&mut self, locator: &Locator, count: u32) -> JxResult<LocatorOutcome> {
+        self.record_step(json!({
+            "action": if count > 1 { "double_click" } else { "click" },
+            "locator": locator,
+        }));
         self.record(
             "click",
             json!({ "locator": locator.describe(), "count": count }),
@@ -1923,6 +1978,7 @@ impl Page {
     }
 
     pub fn hover(&mut self, locator: &Locator) -> JxResult<LocatorOutcome> {
+        self.record_step(json!({ "action": "hover", "locator": locator }));
         self.record("hover", json!({ "locator": locator.describe() }));
         let out = self.resolve_for_action(locator)?;
         match out.element.bounding_box {
@@ -1948,6 +2004,8 @@ impl Page {
     /// Fill an input: clears and types. Returns the resolved element.
     pub fn fill(&mut self, locator: &Locator, text: &str) -> JxResult<LocatorOutcome> {
         // Never record typed text: it may be a password or token.
+        let text_ph = self.placeholder("fill");
+        self.record_step(json!({ "action": "fill", "locator": locator, "text": text_ph }));
         self.record(
             "fill",
             json!({ "locator": locator.describe(), "chars": text.chars().count() }),
@@ -1965,6 +2023,8 @@ impl Page {
 
     /// Type text without clearing.
     pub fn type_text(&mut self, locator: &Locator, text: &str) -> JxResult<LocatorOutcome> {
+        let text_ph = self.placeholder("type");
+        self.record_step(json!({ "action": "type", "locator": locator, "text": text_ph }));
         self.record(
             "type",
             json!({ "locator": locator.describe(), "chars": text.chars().count() }),
@@ -1981,14 +2041,29 @@ impl Page {
     }
 
     pub fn press(&mut self, key: &str) -> JxResult<()> {
+        // A single-character key is typed text; named keys (Enter,
+        // Tab, Control+A) are safe to record literally.
+        let step_key = if key.chars().count() == 1 {
+            self.placeholder("key")
+        } else {
+            key.to_string()
+        };
+        self.record_step(json!({ "action": "press", "key": step_key }));
         super::actions::press_key(&mut self.conn, key)
     }
 
     pub fn scroll(&mut self, selector: Option<&str>, dx: f64, dy: f64) -> JxResult<()> {
+        self.record_step(json!({
+            "action": "scroll", "selector": selector, "dx": dx, "dy": dy,
+        }));
         super::actions::scroll(&mut self.conn, selector, dx, dy)
     }
 
     pub fn select_option(&mut self, locator: &Locator, value: &str) -> JxResult<LocatorOutcome> {
+        let value_ph = self.placeholder("select_value");
+        self.record_step(json!({
+            "action": "select_option", "locator": locator, "value": value_ph,
+        }));
         self.record("select", json!({ "locator": locator.describe() }));
         let out = self.resolve_for_action(locator)?;
         let sel = out.element.selector.clone().ok_or_else(|| {
@@ -2002,6 +2077,7 @@ impl Page {
     }
 
     pub fn check(&mut self, locator: &Locator) -> JxResult<LocatorOutcome> {
+        self.record_step(json!({ "action": "check", "locator": locator }));
         self.record("check", json!({ "locator": locator.describe() }));
         let out = self.resolve_for_action(locator)?;
         let sel = out.element.selector.clone().ok_or_else(|| {
@@ -2015,6 +2091,7 @@ impl Page {
     }
 
     pub fn uncheck(&mut self, locator: &Locator) -> JxResult<LocatorOutcome> {
+        self.record_step(json!({ "action": "uncheck", "locator": locator }));
         self.record("uncheck", json!({ "locator": locator.describe() }));
         let out = self.resolve_for_action(locator)?;
         let sel = out.element.selector.clone().ok_or_else(|| {
@@ -2039,6 +2116,10 @@ impl Page {
         paths: &[String],
     ) -> JxResult<LocatorOutcome> {
         let files = super::actions::validate_upload_files(paths)?;
+        let files_ph = self.placeholder("upload_files");
+        self.record_step(json!({
+            "action": "upload_files", "locator": locator, "files": files_ph,
+        }));
         self.record(
             "upload_files",
             json!({ "locator": locator.describe(), "files": files.len() }),
@@ -2072,6 +2153,9 @@ impl Page {
         source: &Locator,
         target: &Locator,
     ) -> JxResult<(LocatorOutcome, LocatorOutcome)> {
+        self.record_step(json!({
+            "action": "drag_and_drop", "source": source, "target": target,
+        }));
         self.record(
             "drag_and_drop",
             json!({ "source": source.describe(), "target": target.describe() }),

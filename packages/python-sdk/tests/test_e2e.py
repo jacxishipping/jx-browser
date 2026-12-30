@@ -371,3 +371,31 @@ def test_actions_waits_dialogs_downloads_emulation_cookies_routes_errors(
         e.get("body") == "real-api" and e.get("body_encoding") == "utf-8" for e in logs
     ), logs
     assert session.set_body_capture(False)["enabled"] is False
+
+    # Recording export (placeholders, never values), replay, frames.
+    session.reload()
+    recording = session.export_recording()
+    assert len(recording["steps"]) > 5
+    assert len(recording["placeholders"]) > 0
+    assert "alpha.txt" not in json.dumps(recording), "upload paths must not leak"
+    assert "process.env." in recording["typescript"]
+    assert "os.environ.get" in recording["python"]
+    replay = session.replay(
+        [
+            {"action": "goto", "url": page_url},
+            {"action": "check", "locator": {"css": "#cb"}},
+            {"action": "wait_for_selector", "selector": "#cb", "state": "visible"},
+        ],
+        step_timeout_ms=10000,
+    )
+    assert replay["failed_at"] is None, replay
+    assert replay["steps_run"] == 3
+    try:
+        session.replay([{"action": "evaluate", "expression": "1"}])
+        raise AssertionError("evaluate step must be rejected")
+    except Exception:
+        pass
+    bundle = session.capture_frames(duration_ms=600, max_frames=5)
+    assert bundle["format"] == "jpeg-frame-bundle"
+    assert 1 <= bundle["frame_count"] <= 5
+    assert len(bundle["frames"][0]["data"]) > 100
