@@ -1205,7 +1205,9 @@ impl Session {
             serde_json::to_string(text)?
         );
         let result = page.evaluate(&expr)?;
+        let mut method = "async";
         if result.get("ok").and_then(Value::as_bool) != Some(true) {
+            method = "fallback";
             // Headless Chromium throws NotAllowedError from
             // writeText even with the permission granted and the
             // document focused (verified Chrome 159): it wants
@@ -1238,7 +1240,7 @@ impl Session {
             })?;
         }
         self.touch();
-        Ok(json!({ "written": true, "chars": text.chars().count() }))
+        Ok(json!({ "written": true, "chars": text.chars().count(), "method": method }))
     }
 
     /// Read the page clipboard (ADMIN at the API layer: it may
@@ -1279,6 +1281,9 @@ impl Session {
                 )
             })?;
             result = read_back?;
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("method".into(), json!("fallback"));
+            }
         }
         let text = result
             .get("text")
@@ -1293,6 +1298,7 @@ impl Session {
             "text": text,
             "chars": chars,
             "truncated": chars as usize > MAX_CLIPBOARD_CHARS,
+            "method": result.get("method").and_then(Value::as_str).unwrap_or("async"),
         }))
     }
 }

@@ -4381,7 +4381,7 @@ fn a11y_audit_console_ring_and_clipboard() {
     // Clipboard round-trip (loopback is a secure context). Content
     // must not land in the trace.
     let written = s.clipboard_write("clip-secret-value").unwrap();
-    assert_eq!(written["written"], true);
+    assert_eq!(written["written"], true, "{written}");
     let read = s.clipboard_read().unwrap();
     assert_eq!(read["text"], "clip-secret-value", "{read}");
     assert_eq!(read["truncated"], false);
