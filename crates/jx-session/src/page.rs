@@ -271,6 +271,10 @@ pub struct Page {
     /// Tab lifecycle events observed on this page (main-frame
     /// navigations, crashes), drained by the session. Bounded.
     pending_tab_events: Vec<Value>,
+    /// Init-script identifiers for imported storage-state
+    /// localStorage, by origin, so a re-import replaces the script
+    /// instead of accumulating stale values.
+    pub(crate) storage_state_scripts: std::collections::BTreeMap<String, String>,
 }
 
 /// Page-error ring capacity; oldest drop past this.
@@ -539,6 +543,7 @@ impl Page {
             frame_contexts: std::collections::HashMap::new(),
             children,
             pending_tab_events: Vec::new(),
+            storage_state_scripts: std::collections::BTreeMap::new(),
         }
     }
 

@@ -52,7 +52,8 @@ pub fn tools() -> Vec<ToolDef> {
                 "mode": { "type": "string", "enum": ["lightweight", "full", "headed"], "description": "Execution profile" },
                 "owner": { "type": "string", "description": "Agent id that owns the session" },
                 "permission": { "type": "string", "enum": ["READ","INTERACT","DOWNLOAD","NETWORK","ADMIN"], "description": "Permission level granted to the owner" },
-                "profile": { "type": "string", "description": "Saved auth profile to restore (cookies + localStorage); created by browser_save_profile. Missing profile starts logged out." },
+                "profile": { "type": "string", "description": "Saved auth profile to restore (cookies + localStorage); created by browser_save_profile. Missing profile starts logged out. Mutually exclusive with storage_state." },
+                "storage_state": storage_state_schema(),
                 "isolation": { "type": "string", "enum": ["process", "context"], "description": "process (default): dedicated Chromium. context: isolated browser context in a shared process — much denser, weaker isolation, trusted same-tenant only." },
                 "emulation": emulation_schema()
             }), &[]),
@@ -61,6 +62,16 @@ pub fn tools() -> Vec<ToolDef> {
             name: "browser_save_profile",
             description: "Save this session's auth state (cookies + current-origin localStorage) under a named profile for its owner, to restore on a later browser_launch with profile. The saved file is a credential.",
             input_schema: obj(json!({ "session_id": session_id_prop(), "name": { "type": "string" } }), &["session_id", "name"]),
+        },
+        ToolDef {
+            name: "browser_export_storage_state",
+            description: "Export Playwright-compatible storageState JSON {cookies, origins:[{origin, localStorage:[{name, value}]}]} (ADMIN permission, like browser_save_profile). Captures every cookie plus localStorage for origins of open top-level tabs; sessionStorage and IndexedDB are never included, and origins navigated away from are not retained. The result is a credential that restores a logged-in session. Caps: 2000 cookies, 128 origins, 10000 localStorage entries, 8MiB; export fails explicitly instead of truncating.",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_import_storage_state",
+            description: "Import a Playwright storageState JSON document into this session (NETWORK permission). The whole document is strictly validated before anything applies: exact cookie/origin fields, canonical http(s) origins, caps (2000 cookies, 128 origins, 10000 entries, 8MiB), no duplicates; sessionStorage/indexedDB keys are rejected, never silently dropped. Cookies apply immediately; localStorage applies on navigation to each origin in current and future tabs (mirrored into matching open tabs, app changes preserved). Returns counts only. Also accepted as storage_state on browser_launch for a new session.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "storage_state": storage_state_schema() }), &["session_id", "storage_state"]),
         },
         ToolDef {
             name: "browser_checkpoint_session",
@@ -344,7 +355,7 @@ pub fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "browser_add_route_rule",
-            description: "Add a per-session request routing rule (NETWORK permission). Pattern is an anchored glob over the whole URL: * = any sequence, ? = one character, rest literal (case-sensitive). First matching rule wins. fulfill (status/headers/body, body max 256KiB) and abort (error_reason, a CDP Fetch.ErrorReason) are answered locally and never touch the network, so they can mock private or nonexistent URLs. continue lets the request proceed but it must still pass the SSRF policy — a rule can never allowlist a private address. Max 64 rules per session; rules apply to all tabs and die with the session.",
+            description: "Add a per-session request routing rule (NETWORK permission). Pattern is an anchored glob over the whole URL: * = any sequence, ? = one character, backslash escapes the next character (\\? matches a literal query-string ?), rest literal (case-sensitive). First matching rule wins. fulfill (status/headers/body, body max 256KiB) and abort (error_reason, a CDP Fetch.ErrorReason) are answered locally and never touch the network, so they can mock private or nonexistent URLs. continue lets the request proceed but it must still pass the SSRF policy — a rule can never allowlist a private address. Max 64 rules per session; rules apply to all tabs and die with the session.",
             input_schema: obj(json!({
                 "session_id": session_id_prop(),
                 "pattern": { "type": "string", "description": "Anchored URL glob, e.g. https://api.example.com/* or */api/items*" },
@@ -365,6 +376,16 @@ pub fn tools() -> Vec<ToolDef> {
             name: "browser_clear_route_rules",
             description: "Remove routing rules (NETWORK permission): one rule when rule_id is given, otherwise all of the session's rules.",
             input_schema: obj(json!({ "session_id": session_id_prop(), "rule_id": { "type": "integer" } }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_import_har",
+            description: "Import a HAR 1.1/1.2 document as exact-URL fulfill route rules (NETWORK permission). Only GET responses with UTF-8 text bodies (plain or base64 content) become rules; non-GET, duplicate, body-less, non-UTF8, userinfo-bearing and already-shadowed entries are skipped with counted reasons. Sensitive/framing response headers (Set-Cookie, Authorization, token-like, Content-Length/Encoding) are dropped, never stored; rule listing shows body size only. Options: url_pattern (anchored glob filter), not_found fallback (default; unmatched requests proceed under SSRF policy) or abort (append an abort rule for url_pattern, or *). Whole document validated before any rule is added; caps 1000 entries, 8MiB document, 4MiB total bodies, 64 rules/session. Returns counts and rule ids only — no URLs, headers or bodies.",
+            input_schema: obj(json!({
+                "session_id": session_id_prop(),
+                "har": { "type": "object", "description": "HAR document {log: {version, entries}}" },
+                "url_pattern": { "type": "string", "description": "Anchored URL glob filter; only matching entries import" },
+                "not_found": { "type": "string", "enum": ["fallback", "abort"], "default": "fallback" }
+            }), &["session_id", "har"]),
         },
         ToolDef {
             name: "browser_get_page_errors",
@@ -590,6 +611,61 @@ fn emulation_schema() -> Value {
             "user_agent": { "type": "string", "maxLength": 512 },
             "clear": { "type": "boolean", "description": "Reset all overrides (cannot combine with other fields)" }
         },
+        "additionalProperties": false
+    })
+}
+
+/// Playwright storageState shape. The server validates strictly
+/// (exact fields, caps, canonical origins); the schema describes the
+/// document for clients.
+fn storage_state_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Playwright storageState JSON: cookies + per-origin localStorage. A credential. sessionStorage/indexedDB are rejected. Mutually exclusive with profile at launch.",
+        "properties": {
+            "cookies": {
+                "type": "array", "maxItems": 2000,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string" },
+                        "value": { "type": "string", "maxLength": 4096 },
+                        "domain": { "type": "string" },
+                        "path": { "type": "string" },
+                        "expires": { "type": "number", "description": "Epoch seconds, or -1 for a session cookie" },
+                        "httpOnly": { "type": "boolean" },
+                        "secure": { "type": "boolean" },
+                        "sameSite": { "type": "string", "enum": ["Strict", "Lax", "None"] }
+                    },
+                    "required": ["name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite"],
+                    "additionalProperties": false
+                }
+            },
+            "origins": {
+                "type": "array", "maxItems": 128,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "origin": { "type": "string", "description": "Canonical http(s) origin, e.g. https://example.com" },
+                        "localStorage": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "value": { "type": "string" }
+                                },
+                                "required": ["name", "value"],
+                                "additionalProperties": false
+                            }
+                        }
+                    },
+                    "required": ["origin", "localStorage"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["cookies", "origins"],
         "additionalProperties": false
     })
 }
@@ -844,11 +920,30 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             None => None,
         };
         let profile = args.get("profile").and_then(Value::as_str);
+        // Playwright storageState for the new session: validated
+        // before spawning so a bad credential document never leaks a
+        // session, and mutually exclusive with a named profile.
+        let storage_state = args.get("storage_state");
+        if profile.is_some() && storage_state.is_some() {
+            return Err(jx_core::JxError::invalid_argument(
+                "profile and storage_state are mutually exclusive",
+            ));
+        }
+        if let Some(state) = storage_state {
+            jx_session::compat::validate_storage_state(state)?;
+        }
         let handle = if args.get("isolation").and_then(Value::as_str) == Some("context") {
             browser.new_session_context(owner, mode, permission, profile, &[], 0)?
         } else {
             browser.new_session_profile(owner, mode, permission, profile)?
         };
+        if let Some(state) = storage_state {
+            if let Err(e) = browser.import_storage_state_into(&handle, state) {
+                let id = handle.lock().unwrap_or_else(|e| e.into_inner()).id.clone();
+                let _ = browser.close_session(&id, Duration::from_secs(5));
+                return Err(e);
+            }
+        }
         if let Some(emulation) = &emulation {
             let applied = {
                 let mut session = handle.lock().unwrap_or_else(|e| e.into_inner());
@@ -958,6 +1053,21 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             browser.get(&session_id, &agent, Operation::ManageSession)?;
             browser.save_auth_profile(&session_id, &agent, &name)?;
             Ok(text(format!("profile {name} saved for {agent}")))
+        }
+        "browser_export_storage_state" => {
+            // ADMIN, like saving a profile: the result restores a
+            // logged-in session.
+            let handle = browser.get(&session_id, &agent, Operation::ManageSession)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.export_storage_state()?))
+        }
+        "browser_import_storage_state" => {
+            let state = args.get("storage_state").ok_or_else(|| {
+                jx_core::JxError::invalid_argument("storage_state (object) is required")
+            })?;
+            let handle = browser.get(&session_id, &agent, Operation::ManageCookies)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.import_storage_state(state)?))
         }
         "browser_checkpoint_session" => {
             browser.get(&session_id, &agent, Operation::ManageSession)?;
@@ -1515,6 +1625,21 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
                 )),
                 None => Ok(json_text(&json!({ "removed": s.routes.clear() }))),
             }
+        }
+        "browser_import_har" => {
+            let har = args
+                .get("har")
+                .ok_or_else(|| jx_core::JxError::invalid_argument("har (object) is required"))?;
+            let mut options = json!({});
+            if let Some(pattern) = args.get("url_pattern") {
+                options["url_pattern"] = pattern.clone();
+            }
+            if let Some(not_found) = args.get("not_found") {
+                options["not_found"] = not_found.clone();
+            }
+            let handle = browser.get(&session_id, &agent, Operation::InterceptNetwork)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.import_har(har, &options)?))
         }
         "browser_get_page_errors" => {
             let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
@@ -2343,6 +2468,9 @@ mod tests {
             "browser_delete_checkpoint",
             "browser_get_audit_log",
             "browser_reload_config",
+            "browser_export_storage_state",
+            "browser_import_storage_state",
+            "browser_import_har",
         ] {
             assert!(names.contains(&required), "missing tool {required}");
         }

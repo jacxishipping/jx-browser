@@ -719,6 +719,17 @@ impl Api {
                         None => None,
                     };
                     let profile = body.get("profile").and_then(Value::as_str);
+                    // Playwright storageState: validated before
+                    // spawning, mutually exclusive with a profile.
+                    let storage_state = body.get("storage_state");
+                    if profile.is_some() && storage_state.is_some() {
+                        return Err(JxError::invalid_argument(
+                            "profile and storage_state are mutually exclusive",
+                        ));
+                    }
+                    if let Some(state) = storage_state {
+                        jx_session::compat::validate_storage_state(state)?;
+                    }
                     let context_mode = match body.get("isolation").and_then(Value::as_str) {
                         None | Some("process") => false,
                         Some("context") => true,
@@ -782,6 +793,15 @@ impl Api {
                                 }
                             }
                         };
+                    if let Some(state) = storage_state {
+                        if let Err(e) = self.browser.import_storage_state_into(&handle, state) {
+                            let id = handle.lock().unwrap_or_else(|e| e.into_inner()).id.clone();
+                            let _ = self
+                                .browser
+                                .close_session(&id, std::time::Duration::from_secs(5));
+                            return Err(e);
+                        }
+                    }
                     if let Some(emulation) = &emulation {
                         let applied = {
                             let mut session = handle.lock().unwrap_or_else(|e| e.into_inner());
@@ -1536,6 +1556,28 @@ impl Api {
                 ))
             }
 
+            // Playwright storageState: export is ADMIN (the document
+            // restores a logged-in session, like a saved profile);
+            // import is NETWORK and strictly validated before any of
+            // it applies. Values are never logged (route logging is
+            // path+status only).
+            ["v1", "sessions", id, "storage-state"] => match req.method.as_str() {
+                "GET" => {
+                    let handle = self.session(id, Operation::ManageSession, &agent)?;
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    Ok(Response::json(200, &s.export_storage_state()?))
+                }
+                "POST" => {
+                    let state = body.get("storage_state").ok_or_else(|| {
+                        JxError::invalid_argument("storage_state (object) is required")
+                    })?;
+                    let handle = self.session(id, Operation::ManageCookies, &agent)?;
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    Ok(Response::json(200, &s.import_storage_state(state)?))
+                }
+                _ => Ok(method_not_allowed("GET, POST")),
+            },
+
             // Session checkpoints: opt-in persistence/resume across
             // server restarts. Files are per-owner credentials; the
             // owner is the authenticated agent (scoped tokens are
@@ -1669,6 +1711,28 @@ impl Api {
                 let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let har = s.active()?.har();
                 Ok(Response::json(200, &har))
+            }
+
+            // HAR import: recorded GET responses become exact-URL
+            // fulfill rules (NETWORK). Sensitive headers are dropped,
+            // bodies are never echoed; report is counts only.
+            ["v1", "sessions", id, "har", "import"] => {
+                if req.method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let har = body
+                    .get("har")
+                    .ok_or_else(|| JxError::invalid_argument("har (object) is required"))?;
+                let mut options = json!({});
+                if let Some(pattern) = body.get("url_pattern") {
+                    options["url_pattern"] = pattern.clone();
+                }
+                if let Some(not_found) = body.get("not_found") {
+                    options["not_found"] = not_found.clone();
+                }
+                let handle = self.session(id, Operation::InterceptNetwork, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(Response::json(200, &s.import_har(har, &options)?))
             }
 
             ["v1", "sessions", id, "trace"] => {

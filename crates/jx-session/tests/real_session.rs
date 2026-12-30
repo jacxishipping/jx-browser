@@ -970,6 +970,190 @@ fn auth_profile_roundtrip() {
 }
 
 #[test]
+fn playwright_storage_state_and_har_import_roundtrip() {
+    let Some(b) = browser("compat") else {
+        return;
+    };
+    let base = serve(&[
+        (
+            "/app",
+            r#"<!doctype html><title>App</title><body><div id="out"></div>
+            <script>
+              document.getElementById('out').innerText =
+                (document.cookie.includes('session=abc123') ? 'cookie ' : '') +
+                (localStorage.getItem('token') === 'xyz' ? 'storage ' : '') +
+                (sessionStorage.getItem('ephemeral') ? 'session' : 'nosession');
+            </script></body>"#,
+        ),
+        ("/api/items", "{\"real\":true}"),
+    ]);
+    let origin = base.clone();
+    let domain = "127.0.0.1";
+
+    // Export from a live session: Playwright shape exactly, cookie +
+    // localStorage present, sessionStorage never included.
+    let exported = {
+        let handle = b
+            .new_session_with(
+                "agent-a",
+                jx_core::BrowserMode::Lightweight,
+                Permission::Admin,
+            )
+            .expect("session");
+        let mut s = handle.lock().unwrap();
+        let page = s.active().expect("page");
+        page.goto(&format!("{base}/app")).expect("goto");
+        page.evaluate(
+            "document.cookie = 'session=abc123; path=/'; \
+             localStorage.setItem('token', 'xyz'); \
+             sessionStorage.setItem('ephemeral', 'gone'); 'ok'",
+        )
+        .unwrap();
+        let exported = s.export_storage_state().expect("export");
+        let sid = s.id.clone();
+        drop(s);
+        // Export is ADMIN: a NETWORK session is refused by the gate.
+        assert!(b.get(&sid, "agent-a", Operation::ManageSession).is_ok());
+        exported
+    };
+    let mut top_keys: Vec<&str> = exported
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    top_keys.sort();
+    assert_eq!(top_keys, ["cookies", "origins"]);
+    let cookie = exported["cookies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "session")
+        .expect("session cookie exported")
+        .clone();
+    let mut cookie_keys: Vec<&str> = cookie
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    cookie_keys.sort();
+    assert_eq!(
+        cookie_keys,
+        ["domain", "expires", "httpOnly", "name", "path", "sameSite", "secure", "value"]
+    );
+    assert_eq!(cookie["value"], "abc123");
+    assert_eq!(cookie["domain"], domain);
+    assert_eq!(cookie["expires"], -1.0);
+    assert_eq!(exported["origins"][0]["origin"], origin);
+    assert_eq!(
+        exported["origins"][0]["localStorage"],
+        serde_json::json!([{ "name": "token", "value": "xyz" }])
+    );
+    assert!(!exported.to_string().contains("ephemeral"));
+
+    // Import into a fresh existing session before navigating: cookie
+    // and localStorage land, sessionStorage does not come back.
+    {
+        let handle = b
+            .new_session_with(
+                "agent-a",
+                jx_core::BrowserMode::Lightweight,
+                Permission::Network,
+            )
+            .expect("session2");
+        let mut s = handle.lock().unwrap();
+        let report = s.import_storage_state(&exported).expect("import");
+        assert_eq!(report["origins"], 1);
+        assert_eq!(report["local_storage_entries"], 1);
+        let page = s.active().expect("page");
+        page.goto(&format!("{base}/app")).expect("goto2");
+        let out = page
+            .evaluate("document.getElementById('out').innerText")
+            .unwrap();
+        assert_eq!(out.as_str(), Some("cookie storage nosession"));
+    }
+
+    // A Playwright-shaped fixture (as context.storageState() writes
+    // it) imports into another fresh session.
+    let fixture = serde_json::json!({
+        "cookies": [{
+            "name": "session", "value": "abc123", "domain": domain,
+            "path": "/", "expires": -1, "httpOnly": false, "secure": false,
+            "sameSite": "Lax"
+        }],
+        "origins": [{
+            "origin": origin,
+            "localStorage": [{ "name": "token", "value": "xyz" }]
+        }]
+    });
+    {
+        let handle = b.new_session("agent-a").expect("session3");
+        let mut s = handle.lock().unwrap();
+        s.import_storage_state(&fixture).expect("fixture import");
+        // Malicious shapes are rejected whole and change nothing.
+        let mut bad = fixture.clone();
+        bad["origins"][0]["sessionStorage"] =
+            serde_json::json!([{ "name": "ephemeral", "value": "back" }]);
+        assert!(s.import_storage_state(&bad).is_err());
+        let mut bad = fixture.clone();
+        bad["cookies"][0]["sameSite"] = serde_json::json!("None");
+        assert!(s.import_storage_state(&bad).is_err());
+        let page = s.active().expect("page");
+        page.goto(&format!("{base}/app")).expect("goto3");
+        let out = page
+            .evaluate("document.getElementById('out').innerText")
+            .unwrap();
+        assert_eq!(out.as_str(), Some("cookie storage nosession"));
+
+        // HAR import: exact-URL fulfill rule, secrets dropped from
+        // the stored rule and its list view, body served locally.
+        let har = serde_json::json!({
+            "log": {
+                "version": "1.2",
+                "creator": { "name": "playwright", "version": "1" },
+                "entries": [
+                    {
+                        "request": { "method": "GET", "url": format!("{base}/api/items?full=1"), "headers": [] },
+                        "response": {
+                            "status": 200,
+                            "headers": [
+                                { "name": "Content-Type", "value": "application/json" },
+                                { "name": "Set-Cookie", "value": "session=harsecret" },
+                                { "name": "Authorization", "value": "Bearer harsecret" }
+                            ],
+                            "content": { "size": 15, "mimeType": "application/json", "text": "{\"mocked\":true}" }
+                        }
+                    },
+                    {
+                        "request": { "method": "POST", "url": format!("{base}/api/items"), "headers": [] },
+                        "response": {
+                            "status": 200, "headers": [],
+                            "content": { "size": 2, "mimeType": "application/json", "text": "{}" }
+                        }
+                    }
+                ]
+            }
+        });
+        let report = s
+            .import_har(&har, &serde_json::json!({}))
+            .expect("har import");
+        assert_eq!(report["imported"], 1);
+        assert_eq!(report["skipped"], 1);
+        assert_eq!(report["headers_dropped"], 2);
+        let listed = s.routes.list()[0].to_json().to_string();
+        assert!(!listed.contains("harsecret"), "{listed}");
+        assert!(!listed.contains("mocked"), "{listed}");
+        let page = s.active().expect("page");
+        let fetched = page
+            .evaluate("fetch('/api/items?full=1').then(r => r.text())")
+            .unwrap();
+        assert_eq!(fetched.as_str(), Some("{\"mocked\":true}"));
+    }
+    b.shutdown();
+}
+
+#[test]
 fn context_mode_shares_process_but_isolates_cookies() {
     let Some(b) = browser("context") else {
         return;

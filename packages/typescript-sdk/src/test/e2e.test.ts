@@ -325,6 +325,35 @@ test("actions, waits, dialogs, downloads, emulation, cookies, routes, page error
     cookies = await session.cookies([page.url]);
     assert.ok(!cookies.cookies.some((c) => c.name === "sdk_cookie2"));
 
+    // Playwright storage state: export shape, launch import.
+    await session.setCookie({ name: "state_cookie", value: "sv", url: page.url });
+    await session.evaluate("localStorage.setItem('state_token', 'tv'); 'ok'");
+    const storageState = await session.exportStorageState();
+    assert.deepEqual(Object.keys(storageState).sort(), ["cookies", "origins"]);
+    assert.ok(
+      storageState.cookies.some(
+        (c) => c.name === "state_cookie" && c.value === "sv" && c.expires === -1,
+      ),
+    );
+    assert.ok(
+      storageState.origins.some(
+        (o) =>
+          o.origin === new URL(page.url).origin &&
+          o.localStorage.some((e) => e.name === "state_token" && e.value === "tv"),
+      ),
+    );
+    const restoredState = await browser.newSession({ permission: "ADMIN", storageState });
+    await restoredState.goto(page.url);
+    assert.equal(
+      await restoredState.evaluate(
+        "document.cookie.includes('state_cookie=sv') && localStorage.getItem('state_token') === 'tv'",
+      ),
+      true,
+    );
+    const reimport = await restoredState.importStorageState(storageState);
+    assert.equal(reimport.origins, 1);
+    await restoredState.close();
+
     // Route rules: fulfill mocks the API, abort blocks it, clear restores.
     const rule = await session.addRouteRule({
       pattern: "*/api/data",
@@ -347,6 +376,34 @@ test("actions, waits, dialogs, downloads, emulation, cookies, routes, page error
     assert.equal(clearedRules.removed, 1);
     await session.click({ css: "#fetch" });
     await session.waitForText("fetch:200:real-api", { selector: "#fetchout" });
+
+    // HAR import mocks the exact recorded URL; secrets and bodies
+    // never appear in the rule list.
+    const harReport = await session.importHar({
+      log: {
+        version: "1.2",
+        entries: [
+          {
+            request: { method: "GET", url: `${new URL(page.url).origin}/api/data`, headers: [] },
+            response: {
+              status: 200,
+              headers: [
+                { name: "Content-Type", value: "text/plain" },
+                { name: "Authorization", value: "Bearer har-secret" },
+              ],
+              content: { size: 10, mimeType: "text/plain", text: "har-mocked" },
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(harReport.imported, 1);
+    assert.equal(harReport.headers_dropped, 1);
+    const harRules = JSON.stringify(await session.listRouteRules());
+    assert.ok(!harRules.includes("har-secret") && !harRules.includes("har-mocked"));
+    await session.click({ css: "#fetch" });
+    await session.waitForText("fetch:200:har-mocked", { selector: "#fetchout" });
+    await session.clearRouteRules();
 
     // ARIA snapshot + strict semantic locators.
     const aria = await session.ariaSnapshot();
@@ -471,7 +528,7 @@ test("actions, waits, dialogs, downloads, emulation, cookies, routes, page error
     assert.equal(report.checkpoint_id, meta.checkpoint_id);
     assert.ok(report.tabs_restored >= 1);
     assert.ok((await restored.listTabs()).length >= 1);
-    await restored.close();
+    await restoredState.close();
     await browser.deleteCheckpoint(meta.checkpoint_id);
     assert.ok(
       !(await browser.listCheckpoints()).checkpoints.some(
