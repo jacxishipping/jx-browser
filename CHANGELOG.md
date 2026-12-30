@@ -5,6 +5,37 @@ workspace and both SDKs; bump them together (workspace `Cargo.toml`,
 `packages/typescript-sdk/package.json`, `packages/shared-types/package.json`,
 `packages/python-sdk/pyproject.toml`, and the SDK `clientInfo` strings).
 
+## [Unreleased]
+
+Wave-7 agent feature pass (four parallel branches, MCP tools 91 → 97):
+
+- Examples + onboarding: runnable TypeScript/Python examples
+  (quickstart, extraction, checkpoint, takeover, watch webhook),
+  a getting-started guide, install-script CI (including a
+  PowerShell fixture test for `install.ps1` — first real run is
+  in CI), and GitHub Action pin updates superseding the open
+  dependabot PRs (close them after this lands).
+- Recording codegen: recording export additionally generates
+  Playwright TypeScript (`@playwright/test`), Playwright Python
+  (sync API) and pytest-playwright code from the same redacted
+  steps/placeholders (waits become `expect` assertions).
+  Residual: generated Playwright code is syntax-checked, not
+  executed against a real Playwright install.
+- Form schema + fill: `browser_get_form_schema` (READ) discovers
+  fields/labels/types/options/constraints (shadow-piercing,
+  frame-scoped variant; current values never returned), and
+  `browser_fill_form` (INTERACT; file fields additionally
+  require DOWNLOAD) prevalidates a multi-field fill before any
+  mutation. Residual: values are set, not typed as keystrokes,
+  so key-event-driven page logic may not fire.
+- Visual baselines + diff: `browser_capture_baseline` /
+  `browser_list_baselines` / `browser_delete_baseline`
+  (INTERACT, owner-scoped files) and `browser_visual_diff`
+  (READ) compare the current viewport against a stored baseline
+  with an in-page canvas pixel diff and optional masks.
+  Residuals: viewport-only (no full-page), pixel-count diff
+  (no SSIM/perceptual scoring).
+
 ## [0.6.0] - 2026-12-31
 
 Waves 3–6 agent feature passes (MCP tools 58 → 91), detailed below.
