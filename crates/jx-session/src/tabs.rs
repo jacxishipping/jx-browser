@@ -1213,7 +1213,7 @@ impl Session {
             // selected scratch textarea is the honest fallback —
             // same clipboard, browser-mediated.
             let setup = format!(
-                "(() => {{ const ta = document.createElement('textarea'); ta.value = {}; ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta); ta.focus(); ta.select(); window.__jxClipTa = ta; return ta.value.length; }})()",
+                "(() => {{ const ta = document.createElement('textarea'); ta.value = {}; ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta); ta.focus(); ta.select(); window.__jxClipTa = ta; try {{ document.execCommand('copy'); }} catch (e) {{}} return ta.value.length; }})()",
                 serde_json::to_string(text)?
             );
             page.evaluate(&setup)?;
@@ -1259,7 +1259,7 @@ impl Session {
             // Same headless NotAllowedError as write: paste into a
             // scratch textarea with a real Ctrl+V and read it back.
             page.evaluate(
-                "(() => { const ta = document.createElement('textarea'); ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta); ta.focus(); window.__jxClipTa = ta; })()",
+                "(() => { const ta = document.createElement('textarea'); ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta); ta.focus(); window.__jxClipTa = ta; try { document.execCommand('paste'); } catch (e) {} })()",
             )?;
             let pasted = super::actions::press_key(&mut page.conn, paste_chord());
             std::thread::sleep(std::time::Duration::from_millis(200));
