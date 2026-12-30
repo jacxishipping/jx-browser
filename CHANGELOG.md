@@ -5,6 +5,32 @@ workspace and both SDKs; bump them together (workspace `Cargo.toml`,
 `packages/typescript-sdk/package.json`, `packages/shared-types/package.json`,
 `packages/python-sdk/pyproject.toml`, and the SDK `clientInfo` strings).
 
+## [Unreleased]
+
+Wave-3 agent feature pass (four parallel branches, MCP tools 58 → 70):
+
+- Recording: export a session's recorded steps as a validated,
+  replayable script with secret placeholders (never values),
+  `browser_replay` with per-step validation, timed JPEG frame
+  bundles (`browser_capture_frames`), and `browser_reload`.
+  Recording is per-tab and records attempted steps; the frame
+  bundle is timed stills, not a video file.
+- CDP pipe transport: opt-in `"cdp_transport": "pipe"`
+  (`--remote-debugging-pipe`, no DevTools TCP listener), reported
+  as `SessionInfo.transport`. Config-only (no per-session switch),
+  Unix only — Windows pipe mode is unsupported and errors
+  explicitly; incompatible with the raw CDP endpoint.
+- Popups/tabs/permissions: `target=_blank`/`window.open` popups are
+  captured paused, SSRF-intercepted before first navigation, and
+  adopted as tabs or auto-closed by policy (verified in process,
+  context, and pipe modes); tab focus + lifecycle events; browser
+  permissions grant/deny/reset per origin (ADMIN). Popup adoption
+  completes on the next tab/popup sync call, and the permissions
+  list is the session's own grant record, not a browser-wide query.
+- Performance: `docs/benchmarks.md` density/click measurements and a
+  faster click auto-wait stability check; the snapshot hot path
+  remains the main per-step cost.
+
 ## [0.5.0] - 2026-12-30
 
 Wave-2 agent feature pass (four parallel branches, MCP tools 51 → 58):
