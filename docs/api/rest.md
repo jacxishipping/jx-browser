@@ -62,6 +62,16 @@ asks for the token itself and talks to the same API.
 | POST | `/v1/sessions/{id}/screenshot` | `{"full_page"?, "element"?}`; returns base64 |
 | GET | `/v1/sessions/{id}/network` | Recorded network events |
 | GET | `/v1/sessions/{id}/console` | Console logs |
+| GET | `/v1/sessions/{id}/page-errors?clear=true` | Page errors (exceptions + Log errors, bounded, redacted) |
+| POST | `/v1/sessions/{id}/routes` | Add route rule `{"pattern","action":"fulfill\|abort\|continue","status"?,"headers"?,"content_type"?,"body"?,"error_reason"?}` (NETWORK) |
+| GET | `/v1/sessions/{id}/routes` | List route rules (NETWORK; bodies not echoed) |
+| DELETE | `/v1/sessions/{id}/routes` | Clear all route rules (NETWORK) |
+| DELETE | `/v1/sessions/{id}/routes/{rule_id}` | Remove one route rule (NETWORK) |
+
+Route patterns are anchored URL globs (`*`/`?`); first match wins.
+Fulfill/abort answer locally without network access; continue is still
+SSRF-policy-checked per request and cannot allowlist private
+addresses.
 | WS | `/v1/events` | Server event stream |
 | WS | `/v1/sessions/{id}/screencast` | Live JPEG frames of the active page |
 

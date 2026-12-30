@@ -74,6 +74,23 @@ Reaching a private address requires the explicit `allow_private_urls`
 opt-in (exact scheme/host, port when given); metadata hosts stay
 blocked even then.
 
+Per-session request routing rules (NETWORK permission) compose with
+this policy instead of replacing it. A rule's pattern is an anchored
+URL glob; first match wins. `fulfill` and `abort` are answered locally
+by the Fetch domain — the request never reaches the network — so a
+rule may mock a private or nonexistent URL without granting access to
+anything real (a redirect out of a fulfilled response is a new request
+and is checked again). `continue`, and requests matching no rule, must
+still pass the full policy check above: a route rule can never
+allowlist a private address, waive the blocklist, or reach metadata.
+That is why routing is NETWORK rather than ADMIN — raw CDP, which
+disables interception while attached, remains the ADMIN surface.
+Rules are bounded (64 per session, 512-byte patterns, 256 KiB
+fulfilled bodies, framing headers rejected), apply to every tab in
+the session, die with it, and are never shared across sessions.
+Listing rules does not echo fulfilled bodies and redacts sensitive
+header values.
+
 WebSocket handshakes are not paused by Fetch interception or
 `Network.setBlockedURLs` (verified against Chrome 159), so the
 page-context `WebSocket` constructor is wrapped by an init script:

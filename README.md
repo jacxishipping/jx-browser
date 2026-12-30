@@ -33,7 +33,7 @@ real Chromium on Linux (see `CHANGELOG.md`):
 | SSRF / private-network / metadata policy on every request (Fetch interception) | Implemented, unit + integration-tested |
 | Permissions (READ/INTERACT/DOWNLOAD/NETWORK/ADMIN) and ownership | Implemented, integration-tested |
 | Resource controller + background reaper (idle suspension, memory pressure, TTL, concurrency cap, warm pool) | Implemented, unit + integration-tested |
-| MCP server with 29 tools | Implemented, e2e-tested through the shipped binary |
+| MCP server with 33 tools | Implemented, e2e-tested through the shipped binary |
 | REST/WebSocket API service (`jx-browser serve`) | Implemented, e2e-tested against real Chromium |
 | Browserless-compatible raw CDP endpoint (`/cdp`, `/json/version`; opt-in) | Implemented, Puppeteer + Playwright verified |
 | TypeScript SDK `@jx-browser/sdk` | Implemented, e2e-tested against real Chromium |
@@ -44,6 +44,7 @@ real Chromium on Linux (see `CHANGELOG.md`):
 | Named auth-state profiles (cookies + localStorage) | Implemented, integration-tested |
 | Scoped per-agent API tokens (ceiling, quota, domains, TTL) | Implemented, integration-tested |
 | HAR export, trace bundle, Prometheus `/metrics` | Implemented |
+| Request routing rules (fulfill/abort/continue, NETWORK permission) + page-error capture | Implemented, integration-tested; rules compose with the SSRF policy and cannot allowlist private addresses |
 | Release workflow, Docker image (GHCR), `install --download` | Implemented; v0.3.0 release published by the workflow |
 | Desktop UI, installers | Not built yet (see `ROADMAP.md`) |
 

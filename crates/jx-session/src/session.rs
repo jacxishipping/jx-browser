@@ -6,6 +6,7 @@ use jx_core::{
     BrowserMode, ErrorKind, JxError, JxResult, Permission, SessionId, SessionInfo, TabInfo,
 };
 use jx_network::policy::NavigationPolicy;
+use jx_network::routing::RouteRuleSet;
 use jx_permission::guard::{AgentGrant, Guard};
 use jx_process::{BrowserProcess, BrowserProcessOptions};
 use jx_resource::controller::{AdaptiveController, SessionUsage};
@@ -155,6 +156,10 @@ pub struct Session {
     pub download_dir: Option<PathBuf>,
     /// Per-session TTL cap in seconds; 0 = manager default only.
     pub ttl_seconds: u64,
+    /// Request routing rules for this session, shared by all its tabs.
+    /// Rules die with the session; they are never shared across
+    /// sessions or agents.
+    pub routes: RouteRuleSet,
 }
 
 /// Maximum tabs per session. Each tab is a renderer; uncapped tab
@@ -214,6 +219,7 @@ impl Session {
             suspended: false,
             download_dir: opts.download_dir.clone(),
             ttl_seconds: opts.ttl_seconds,
+            routes: RouteRuleSet::new(),
         };
         session.new_page_with(&opts)?;
         if let Some(state) = &opts.auth_profile {
@@ -292,6 +298,7 @@ impl Session {
             suspended: false,
             download_dir: opts.download_dir.clone(),
             ttl_seconds: opts.ttl_seconds,
+            routes: RouteRuleSet::new(),
         };
         session.attach_target(&opts, &target_id)?;
         if let Some(state) = &opts.auth_profile {
@@ -318,6 +325,7 @@ impl Session {
             opts.policy.clone(),
             opts.navigation_timeout,
             opts.action_timeout,
+            self.routes.clone(),
         );
         page.enable_domains()?;
         self.pages.push(page);
@@ -353,6 +361,7 @@ impl Session {
             opts.policy.clone(),
             opts.navigation_timeout,
             opts.action_timeout,
+            self.routes.clone(),
         );
         page.enable_domains()?;
         self.pages.push(page);
