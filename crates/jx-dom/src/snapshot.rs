@@ -774,6 +774,11 @@ pub fn resolve_locator_wait_in(
     let deadline = std::time::Instant::now() + timeout;
     let mut blocker: String;
     let mut last_box: Option<(i64, i64, i64, i64)> = None;
+    // Poll cadence: when the element exists and only stability is
+    // outstanding, re-check after one frame (~16ms) instead of the
+    // full 50ms search cadence — measured click latency was dominated
+    // by the fixed 50ms sleep. Not-found/disabled keep 50ms so a
+    // long wait does not busy-poll the page.
     loop {
         match resolve_locator_in(conn, locator, context_id) {
             Ok(out) => {
@@ -796,8 +801,64 @@ pub fn resolve_locator_wait_in(
                     if key.is_none() {
                         return Ok(out);
                     }
+                    // Fast stability check: one frame later, re-read
+                    // only this element's box/enabled by its hit
+                    // selector instead of a second full locator scan
+                    // (the helpers script is ~27 KB and re-parsing it
+                    // per poll dominated click latency). If it moved,
+                    // fall through to the full resolve loop.
+                    if let Some(selector) = out.element.selector.clone() {
+                        std::thread::sleep(std::time::Duration::from_millis(16));
+                        if let Ok(sel) = js_str(&selector) {
+                            let expr = format!(
+                                "(() => {{ const el = document.querySelector({sel}); if (!el) return null; const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return {{ x: r.x, y: r.y, width: r.width, height: r.height, visible: r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none', enabled: !el.disabled && el.getAttribute('aria-disabled') !== 'true' }}; }})()"
+                            );
+                            if let Ok(v) = evaluate_in(conn, &expr, context_id) {
+                                if !v.is_null() {
+                                    let key2 = (
+                                        v.get("x").and_then(Value::as_f64).unwrap_or(0.0).round()
+                                            as i64,
+                                        v.get("y").and_then(Value::as_f64).unwrap_or(0.0).round()
+                                            as i64,
+                                        v.get("width")
+                                            .and_then(Value::as_f64)
+                                            .unwrap_or(0.0)
+                                            .round() as i64,
+                                        v.get("height")
+                                            .and_then(Value::as_f64)
+                                            .unwrap_or(0.0)
+                                            .round() as i64,
+                                    );
+                                    let visible =
+                                        v.get("visible").and_then(Value::as_bool).unwrap_or(false);
+                                    let enabled =
+                                        v.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                                    if visible && (!require_enabled || enabled) && Some(key2) == key
+                                    {
+                                        let mut out = out;
+                                        out.element.bounding_box = Some(BoundingBox {
+                                            x: v.get("x").and_then(Value::as_f64).unwrap_or(0.0),
+                                            y: v.get("y").and_then(Value::as_f64).unwrap_or(0.0),
+                                            width: v
+                                                .get("width")
+                                                .and_then(Value::as_f64)
+                                                .unwrap_or(0.0),
+                                            height: v
+                                                .get("height")
+                                                .and_then(Value::as_f64)
+                                                .unwrap_or(0.0),
+                                        });
+                                        return Ok(out);
+                                    }
+                                    last_box = Some(key2);
+                                }
+                            }
+                        }
+                    }
                     blocker = "element is still moving (layout/animation)".to_string();
-                    last_box = key;
+                    if last_box.is_none() {
+                        last_box = key;
+                    }
                 }
             }
             Err(e) if e.kind == ErrorKind::ElementNotFound => {

@@ -150,7 +150,17 @@ fn terminate_startup_child(child: &mut Child, pid: u32) {
 /// Error for a browser that exited before its DevTools endpoint came up,
 /// carrying the tail of its log so the cause is visible to the caller.
 fn startup_exit_error(status: std::process::ExitStatus, log_path: &Path) -> JxError {
-    let tail = read_log_tail(log_path, 2048);
+    // The stderr drain thread may not have flushed the child's last
+    // lines yet when try_wait reports the exit (observed as a flake
+    // under parallel load: empty tail, cause lost). The pipe is at
+    // EOF once the child is gone, so the drain finishes promptly;
+    // wait bounded for a non-empty, size-stable tail.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut tail = read_log_tail(log_path, 2048);
+    while tail.trim().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        tail = read_log_tail(log_path, 2048);
+    }
     let tail = tail.trim();
     if tail.is_empty() {
         JxError::new(
