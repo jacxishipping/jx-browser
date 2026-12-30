@@ -21,16 +21,37 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type {
   BrowserMode,
+  ClearRouteRulesResult,
+  ClearStorageResult,
   ContentBlock,
+  CookieSpec,
+  CookiesResult,
+  DialogPolicy,
+  DialogPolicyResult,
+  DialogsResult,
+  DownloadOutcome,
+  DownloadsResult,
+  DragOutcome,
   ElementInfo,
+  EmulationOptions,
+  EmulationState,
   InteractiveQuery,
+  LoadState,
   Locator,
   LocatorOutcome,
   NetworkEvent,
+  PageErrorsResult,
   Permission,
+  RouteRule,
+  RouteRuleInput,
   ScreenshotOptions,
   SessionInfo,
   TabInfo,
+  UploadOutcome,
+  WaitForSelectorOptions,
+  WaitForTextOptions,
+  WaitOptions,
+  WaitResult,
 } from "./types.js";
 
 export type * from "./types.js";
@@ -85,6 +106,8 @@ export interface LaunchOptions {
   profile?: string;
   /** "process" (default, dedicated Chromium) or "context" (shared process, denser, weaker isolation). */
   isolation?: "process" | "context";
+  /** Test emulation applied at launch (viewport/locale/timezone/geolocation/user agent). */
+  emulation?: EmulationOptions;
   /** Override the command that starts the MCP server. */
   command?: string;
   args?: string[];
@@ -255,6 +278,7 @@ export class JXBrowser {
       ...(options.permission ? { permission: options.permission } : {}),
       ...(options.profile ? { profile: options.profile } : {}),
       ...(options.isolation ? { isolation: options.isolation } : {}),
+      ...(options.emulation ? { emulation: options.emulation } : {}),
     });
     await browser.newSession();
     return browser;
@@ -270,6 +294,7 @@ export class JXBrowser {
       ...(overrides.permission ? { permission: overrides.permission } : {}),
       ...(overrides.profile ? { profile: overrides.profile } : {}),
       ...(overrides.isolation ? { isolation: overrides.isolation } : {}),
+      ...(overrides.emulation ? { emulation: overrides.emulation } : {}),
     };
     const result = jsonOf<{ session_id: string; mode: BrowserMode }>(
       await this.client.callTool("browser_launch", args),
@@ -398,6 +423,134 @@ export class Session {
     await this.call("browser_scroll", options);
   }
 
+  async doubleClick(locator: Locator): Promise<LocatorOutcome> {
+    return jsonOf(await this.call("browser_double_click", { locator }));
+  }
+
+  /** Select a <select> option by value or label. */
+  async selectOption(locator: Locator, value: string): Promise<LocatorOutcome> {
+    return jsonOf(await this.call("browser_select_option", { locator, value }));
+  }
+
+  async check(locator: Locator): Promise<LocatorOutcome> {
+    return jsonOf(await this.call("browser_check", { locator }));
+  }
+
+  async uncheck(locator: Locator): Promise<LocatorOutcome> {
+    return jsonOf(await this.call("browser_uncheck", { locator }));
+  }
+
+  /** Drag source onto target; both must be visible together. */
+  async dragAndDrop(source: Locator, target: Locator): Promise<DragOutcome> {
+    return jsonOf(await this.call("browser_drag_and_drop", { source, target }));
+  }
+
+  /**
+   * Set files on a file input (which may be hidden). Local paths,
+   * max 32 regular files, 512 MiB each. Requires DOWNLOAD permission:
+   * uploading exposes local files to the page.
+   */
+  async uploadFiles(locator: Locator, files: string[]): Promise<UploadOutcome> {
+    return jsonOf(await this.call("browser_upload_files", { locator, files }));
+  }
+
+  // ----- Waits, dialogs, downloads -----
+
+  /** Wait for a selector state; timeouts throw naming the blocker. */
+  async waitForSelector(selector: string, options: WaitForSelectorOptions = {}): Promise<WaitResult> {
+    return jsonOf(await this.call("browser_wait_for_selector", { selector, ...options }));
+  }
+
+  /** Wait for visible text (case-insensitive unless case_sensitive). */
+  async waitForText(text: string, options: WaitForTextOptions = {}): Promise<WaitResult> {
+    return jsonOf(await this.call("browser_wait_for_text", { text, ...options }));
+  }
+
+  /** Wait for the URL to match a substring, or a `*`-glob over the whole URL. */
+  async waitForUrl(pattern: string, options: WaitOptions = {}): Promise<WaitResult> {
+    return jsonOf(await this.call("browser_wait_for_url", { pattern, ...options }));
+  }
+
+  async waitForLoadState(state: LoadState = "load", options: WaitOptions = {}): Promise<WaitResult> {
+    return jsonOf(await this.call("browser_wait_for_load_state", { state, ...options }));
+  }
+
+  /**
+   * How JavaScript dialogs are answered (default dismiss, so
+   * confirm() returns false). Dialogs are answered the moment they
+   * open, never left to freeze the page. promptText is used only
+   * when accepting a prompt and is never echoed back.
+   */
+  async setDialogPolicy(policy: DialogPolicy, promptText?: string): Promise<DialogPolicyResult> {
+    return jsonOf(
+      await this.call("browser_set_dialog_policy", {
+        policy,
+        ...(promptText !== undefined ? { prompt_text: promptText } : {}),
+      }),
+    );
+  }
+
+  /** Recent dialogs across the session's tabs, with the current policy. */
+  async dialogs(): Promise<DialogsResult> {
+    return jsonOf(await this.call("browser_get_dialogs"));
+  }
+
+  /**
+   * Click a locator and wait for the resulting download (downloads
+   * are denied by default; enabled for this call only).
+   */
+  async download(locator: Locator): Promise<DownloadOutcome> {
+    return jsonOf(await this.call("browser_download", { locator }));
+  }
+
+  /** Downloads in the session directory: filename/bytes/state, no paths. */
+  async downloads(): Promise<DownloadsResult> {
+    return jsonOf(await this.call("browser_list_downloads"));
+  }
+
+  // ----- Emulation and cookies -----
+
+  /**
+   * Merge test-emulation overrides (viewport/locale/timezone/
+   * geolocation/user agent) into the session; new tabs inherit them,
+   * `{ clear: true }` resets. Returns the stored state. Locale,
+   * timezone and user-agent overrides apply to pages loaded after
+   * the change — reload to see them on the current page.
+   */
+  async setEmulation(emulation: EmulationOptions): Promise<EmulationState> {
+    const r = jsonOf<{ emulation: EmulationState }>(
+      await this.call("browser_set_emulation", { emulation }),
+    );
+    return r.emulation;
+  }
+
+  /** Session cookies (all, or only those for `urls`). Values are credentials. */
+  async cookies(urls?: string[]): Promise<CookiesResult> {
+    return jsonOf(await this.call("browser_get_cookies", urls ? { urls } : {}));
+  }
+
+  /** Set one cookie; returns its name (the value is never echoed). */
+  async setCookie(cookie: CookieSpec): Promise<string> {
+    const r = jsonOf<{ set: string }>(await this.call("browser_set_cookie", { cookie }));
+    return r.set;
+  }
+
+  /** Delete cookies matching name (optionally url/domain/path); returns the name. */
+  async deleteCookies(
+    name: string,
+    options: { url?: string; domain?: string; path?: string } = {},
+  ): Promise<string> {
+    const r = jsonOf<{ deleted: string }>(
+      await this.call("browser_delete_cookies", { name, ...options }),
+    );
+    return r.deleted;
+  }
+
+  /** Clear cookies + web storage for the active page's origin. */
+  async clearStorage(): Promise<ClearStorageResult> {
+    return jsonOf(await this.call("browser_clear_storage"));
+  }
+
   // ----- Inspection -----
 
   /** Serialized HTML of the page or a selector. */
@@ -447,6 +600,33 @@ export class Session {
 
   async consoleLogs(): Promise<unknown[]> {
     return jsonOf(await this.call("browser_get_console_logs"));
+  }
+
+  /**
+   * Add a request routing rule (anchored URL glob, first match
+   * wins). Fulfill/abort answer locally; continue is still
+   * SSRF-policy-checked. Returns the stored rule (body not echoed).
+   */
+  async addRouteRule(rule: RouteRuleInput): Promise<RouteRule> {
+    const r = jsonOf<{ rule: RouteRule }>(await this.call("browser_add_route_rule", rule));
+    return r.rule;
+  }
+
+  async listRouteRules(): Promise<RouteRule[]> {
+    const r = jsonOf<{ rules: RouteRule[] }>(await this.call("browser_list_route_rules"));
+    return r.rules;
+  }
+
+  /** Clear all route rules, or one by id. */
+  async clearRouteRules(ruleId?: number): Promise<ClearRouteRulesResult> {
+    return jsonOf(
+      await this.call("browser_clear_route_rules", ruleId !== undefined ? { rule_id: ruleId } : {}),
+    );
+  }
+
+  /** Captured page errors (uncaught exceptions + Log errors, redacted). */
+  async pageErrors(options: { clear?: boolean } = {}): Promise<PageErrorsResult> {
+    return jsonOf(await this.call("browser_get_page_errors", options));
   }
 
   /** Compact page; pass `since` (a previous snapshot_id) for a diff. */

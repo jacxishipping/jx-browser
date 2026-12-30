@@ -15,6 +15,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -26,17 +27,86 @@ CHROMIUM = os.environ.get("JX_BROWSER_EXECUTABLE")
 
 pytestmark = pytest.mark.skipif(not CHROMIUM, reason="set JX_BROWSER_EXECUTABLE to run browser tests")
 
-PAGE = (
-    "<!doctype html><html><head><title>SDK E2E</title></head>"
-    "<body><h1>SDK E2E</h1><a href='/more'>More</a></body></html>"
-)
+PAGE = """<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>SDK E2E</title><style>
+#src{width:120px;height:60px;background:#cde;position:absolute;left:20px;top:420px}
+#dst{width:160px;height:80px;background:#dec;position:absolute;left:300px;top:420px}
+</style></head><body>
+<h1>SDK E2E</h1><a href='/more'>More</a>
+<input id="up" type="file" multiple style="display:none">
+<div id="files"></div>
+<button id="dbl" type="button">Double</button><div id="dblout">0</div>
+<input id="cb" type="checkbox">
+<select id="sel"><option value="a">Alpha</option><option value="b">Beta</option></select>
+<div id="src" draggable="true">drag me</div>
+<div id="dst">drop here</div><div id="dropout"></div>
+<div id="root">starting</div><div id="gone">temporary</div>
+<button id="confirm" type="button">Confirm</button>
+<button id="prompt" type="button">Prompt</button>
+<div id="dialogout"></div>
+<a id="dl" href="/file" download>download</a>
+<button id="fetch" type="button">Fetch</button><div id="fetchout"></div>
+<button id="boom" type="button">Boom</button>
+<div id="env"></div>
+<script>
+  document.getElementById('up').addEventListener('change', e => {
+    document.getElementById('files').innerText =
+      'up:' + Array.from(e.target.files).map(f => f.name + '=' + f.size).join(',');
+  });
+  let n = 0;
+  document.getElementById('dbl').addEventListener('dblclick', () => {
+    document.getElementById('dblout').innerText = String(++n);
+  });
+  const dst = document.getElementById('dst');
+  dst.addEventListener('dragover', e => e.preventDefault());
+  dst.addEventListener('drop', e => { e.preventDefault();
+    document.getElementById('dropout').innerText = 'dropped'; });
+  setTimeout(() => {
+    const b = document.createElement('button');
+    b.id = 'late'; b.textContent = 'Ready Now';
+    document.getElementById('root').appendChild(b);
+    document.getElementById('gone').remove();
+    history.pushState({}, '', '/done');
+  }, 300);
+  document.getElementById('confirm').addEventListener('click', () => {
+    document.getElementById('dialogout').innerText = 'confirm:' + confirm('sure?');
+  });
+  document.getElementById('prompt').addEventListener('click', () => {
+    document.getElementById('dialogout').innerText = 'prompt:' + prompt('name?', 'default-name');
+  });
+  document.getElementById('fetch').addEventListener('click', async () => {
+    try {
+      const r = await fetch('/api/data', { cache: 'no-store' });
+      document.getElementById('fetchout').innerText = 'fetch:' + r.status + ':' + (await r.text());
+    } catch (e) {
+      document.getElementById('fetchout').innerText = 'fetch-error';
+    }
+  });
+  document.getElementById('boom').addEventListener('click', () => {
+    setTimeout(() => { throw new Error('sdk e2e boom'); }, 10);
+  });
+  document.getElementById('env').innerText =
+    'env:' + window.innerWidth + ':' + navigator.language + ':' +
+    Intl.DateTimeFormat().resolvedOptions().timeZone + ':' + navigator.userAgent;
+</script></body></html>"""
 
 
 class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 - http.server API
-        body = PAGE.encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html")
+        if self.path == "/file":
+            body = b"report-body"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header(
+                "Content-Disposition", "attachment; filename=report.txt"
+            )
+        elif self.path == "/api/data":
+            body = b"real-api"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+        else:
+            body = PAGE.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -110,3 +180,146 @@ def test_tabs_and_close(browser: JXBrowser) -> None:
     assert len(session.list_tabs()) == 1
     with pytest.raises(JXError):
         session.close_page(session.list_tabs()[0]["id"])  # last tab cannot close
+
+
+def test_actions_waits_dialogs_downloads_emulation_cookies_routes_errors(
+    browser: JXBrowser, page_url: str, tmp_path: object
+) -> None:
+    # Emulation at launch: viewport + locale + user agent on first load.
+    session = browser.new_session(
+        permission="ADMIN",
+        emulation={
+            "viewport": {
+                "width": 800,
+                "height": 600,
+                "device_scale_factor": 2,
+                "mobile": True,
+                "touch": True,
+            },
+            "locale": "de-DE",
+            "user_agent": "SdkTestAgent/1.0",
+        },
+    )
+    session.goto(page_url)
+    session.wait_for_load_state("load")
+    text = session.text("#env")
+    assert "env:800:de-DE:" in text
+    assert "SdkTestAgent/1.0" in text
+
+    # Waits: delayed element, text, url, detached, timeout kind.
+    waited = session.wait_for_selector("#late", timeout_ms=5000)
+    assert waited["matched"] is True
+    assert waited["tag"] == "button"
+    session.wait_for_text("ready now", timeout_ms=5000)
+    session.wait_for_url("/done", timeout_ms=5000)
+    session.wait_for_selector("#gone", state="detached", timeout_ms=5000)
+    with pytest.raises(JXError) as exc:
+        session.wait_for_selector("#never", timeout_ms=300)
+    assert exc.value.kind == "timeout"
+
+    # Actions.
+    session.double_click({"css": "#dbl"})
+    session.wait_for_text("1", selector="#dblout")
+    session.check({"css": "#cb"})
+    session.uncheck({"css": "#cb"})
+    selected = session.select_option({"css": "#sel"}, "Beta")
+    assert selected["element"]["tag"] == "select"
+    f1 = tmp_path / "alpha.txt"  # type: ignore[operator]
+    f2 = tmp_path / "beta.txt"  # type: ignore[operator]
+    f1.write_text("hello")
+    f2.write_text("world!")
+    up = session.upload_files({"css": "#up"}, [str(f1), str(f2)])
+    assert up["files"] == 2
+    session.wait_for_text("up:alpha.txt=5,beta.txt=6", selector="#files")
+    drag = session.drag_and_drop({"css": "#src"}, {"css": "#dst"})
+    assert drag["source"]["selector"] and drag["target"]["selector"]
+    session.wait_for_text("dropped", selector="#dropout")
+
+    # Dialogs: default dismiss, then accept with prompt text.
+    session.click({"css": "#confirm"})
+    session.wait_for_text("confirm:false", selector="#dialogout")
+    policy = session.set_dialog_policy("accept", prompt_text="ada")
+    assert policy == {"policy": "accept", "prompt_text_set": True}
+    session.click({"css": "#prompt"})
+    session.wait_for_text("prompt:ada", selector="#dialogout")
+    dialogs = session.dialogs()
+    assert dialogs["policy"] == "accept"
+    assert len(dialogs["dialogs"]) == 2
+    assert dialogs["dialogs"][0]["action"] == "dismiss"
+    assert dialogs["dialogs"][1]["type"] == "prompt"
+    assert "ada" not in json.dumps(dialogs)
+
+    # Download + listing.
+    dl = session.download({"css": "#dl"})
+    assert dl["bytes"] == len("report-body")
+    downloads = session.downloads()
+    assert any(
+        d["filename"] == "report.txt" and d["state"] == "completed"
+        for d in downloads["downloads"]
+    )
+
+    # Emulation update merges and applies after reload; clear resets.
+    state = session.set_emulation({"timezone": "Europe/Berlin"})
+    assert state["timezone"] == "Europe/Berlin"
+    assert state["locale"] == "de-DE"
+    session.goto(page_url)
+    assert "Europe/Berlin" in session.text("#env")
+    cleared = session.set_emulation({"clear": True})
+    assert cleared["timezone"] is None
+    assert cleared["viewport"] is None
+
+    # Cookies + storage.
+    assert (
+        session.set_cookie({"name": "sdk_cookie", "value": "v1", "url": page_url})
+        == "sdk_cookie"
+    )
+    cookies = session.cookies([page_url])
+    assert any(
+        c["name"] == "sdk_cookie" and c["value"] == "v1" for c in cookies["cookies"]
+    )
+    assert session.delete_cookies("sdk_cookie", url=page_url) == "sdk_cookie"
+    cookies = session.cookies([page_url])
+    assert not any(c["name"] == "sdk_cookie" for c in cookies["cookies"])
+    session.set_cookie({"name": "sdk_cookie2", "value": "v2", "url": page_url})
+    cleared_storage = session.clear_storage()
+    assert "127.0.0.1" in cleared_storage["cleared_origin"]
+    cookies = session.cookies([page_url])
+    assert not any(c["name"] == "sdk_cookie2" for c in cookies["cookies"])
+
+    # Route rules: fulfill mocks, abort blocks, clear restores.
+    rule = session.add_route_rule(
+        {
+            "pattern": "*/api/data",
+            "action": "fulfill",
+            "status": 201,
+            "content_type": "text/plain",
+            "body": "mocked-api",
+        }
+    )
+    assert rule["action"] == "fulfill"
+    assert rule["body_bytes"] == len("mocked-api")
+    session.click({"css": "#fetch"})
+    session.wait_for_text("fetch:201:mocked-api", selector="#fetchout")
+    assert len(session.list_route_rules()) == 1
+    assert session.clear_route_rules(rule["id"])["removed"] is True
+    session.add_route_rule(
+        {"pattern": "*/api/data", "action": "abort", "error_reason": "BlockedByClient"}
+    )
+    session.click({"css": "#fetch"})
+    session.wait_for_text("fetch-error", selector="#fetchout")
+    assert session.clear_route_rules()["removed"] == 1
+    session.click({"css": "#fetch"})
+    session.wait_for_text("fetch:200:real-api", selector="#fetchout")
+
+    # Page errors.
+    session.click({"css": "#boom"})
+    errors = session.page_errors()
+    for _ in range(50):
+        if any("sdk e2e boom" in e["message"] for e in errors["errors"]):
+            break
+        time.sleep(0.1)
+        session.text()  # any call pumps CDP events into the ring
+        errors = session.page_errors()
+    assert any("sdk e2e boom" in e["message"] for e in errors["errors"])
+    assert len(session.page_errors(clear=True)["errors"]) >= 1
+    assert session.page_errors()["errors"] == []

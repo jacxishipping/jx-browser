@@ -133,3 +133,245 @@ export interface NetworkEvent {
   failed: boolean;
   headers?: Record<string, string>;
 }
+
+/** Outcome of uploadFiles: the file input plus how many files were set. */
+export interface UploadOutcome extends LocatorOutcome {
+  files: number;
+}
+
+/** Outcome of dragAndDrop: both resolved elements. */
+export interface DragOutcome {
+  source: ElementInfo;
+  target: ElementInfo;
+}
+
+/** Element state waitForSelector can await. */
+export type SelectorState = "visible" | "hidden" | "attached" | "detached";
+
+/** Page lifecycle state waitForLoadState can await. */
+export type LoadState = "domcontentloaded" | "load" | "networkidle";
+
+/**
+ * Result of a wait that matched (timeouts throw instead, naming what
+ * was awaited and the last observed state). Extra fields depend on
+ * the wait kind: selector/tag, text_length, url, or
+ * ready_state/inflight/idle_ms.
+ */
+export interface WaitResult {
+  matched: true;
+  awaited: string;
+  state: string;
+  elapsed_ms: number;
+  timeout_ms: number;
+  selector?: string;
+  tag?: string | null;
+  text_length?: number | null;
+  url?: string;
+  ready_state?: string;
+  inflight?: number;
+  idle_ms?: number;
+}
+
+export interface WaitForSelectorOptions {
+  state?: SelectorState;
+  /** 1–120000; defaults to the session action timeout. */
+  timeout_ms?: number;
+}
+
+export interface WaitForTextOptions {
+  /** Scope the search to this CSS selector. */
+  selector?: string;
+  case_sensitive?: boolean;
+  timeout_ms?: number;
+}
+
+export interface WaitOptions {
+  timeout_ms?: number;
+}
+
+/** How JavaScript dialogs are answered. Default: "dismiss". */
+export type DialogPolicy = "accept" | "dismiss";
+
+/** One answered JavaScript dialog (message truncated, URL redacted). */
+export interface DialogRecord {
+  type: string;
+  message: string;
+  default_prompt: string | null;
+  url: string;
+  action: DialogPolicy;
+  at_ms: number;
+  tab_id: string;
+}
+
+export interface DialogsResult {
+  policy: DialogPolicy;
+  prompt_text_set: boolean;
+  dialogs: DialogRecord[];
+  dropped: number;
+}
+
+export interface DialogPolicyResult {
+  policy: DialogPolicy;
+  /** The prompt text itself is never echoed back. */
+  prompt_text_set: boolean;
+}
+
+/** One download in the session directory. Paths are never exposed. */
+export interface DownloadInfo {
+  filename: string;
+  bytes: number;
+  state: "in_progress" | "completed";
+}
+
+export interface DownloadsResult {
+  downloads: DownloadInfo[];
+  truncated: boolean;
+}
+
+/** Viewport/device metrics override (test emulation). */
+export interface EmulationViewport {
+  /** 100–8192 px per side. */
+  width: number;
+  height: number;
+  /** 0.1–5, default 1. */
+  device_scale_factor?: number;
+  mobile?: boolean;
+  touch?: boolean;
+}
+
+/** Geolocation override (test coordinates supplied by the caller). */
+export interface EmulationGeolocation {
+  latitude: number;
+  longitude: number;
+  /** Metres, default 1. */
+  accuracy?: number;
+}
+
+/**
+ * Partial test-emulation update: present fields merge into the
+ * session state, new tabs inherit it, `clear: true` resets every
+ * override (and cannot combine with other fields). For testing your
+ * own sites at other sizes/locales — not anti-detection.
+ */
+export interface EmulationOptions {
+  viewport?: EmulationViewport;
+  /** BCP 47 tag, e.g. "de-DE". */
+  locale?: string;
+  /** IANA name, e.g. "Europe/Berlin". */
+  timezone?: string;
+  geolocation?: EmulationGeolocation;
+  user_agent?: string;
+  clear?: boolean;
+}
+
+/** Stored emulation state after an update; null means no override. */
+export interface EmulationState {
+  viewport: Required<EmulationViewport> | null;
+  locale: string | null;
+  timezone: string | null;
+  geolocation: Required<EmulationGeolocation> | null;
+  user_agent: string | null;
+}
+
+/** A cookie as returned by the engine. Values are credentials. */
+export interface Cookie {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  /** Epoch seconds; -1 for session cookies. */
+  expires: number;
+  size: number;
+  http_only: boolean;
+  secure: boolean;
+  session: boolean;
+  same_site?: string | null;
+}
+
+export interface CookiesResult {
+  cookies: Cookie[];
+  truncated: boolean;
+}
+
+/** One cookie to set. Without url/domain the active page's URL is used. */
+export interface CookieSpec {
+  name: string;
+  value: string;
+  url?: string;
+  domain?: string;
+  path?: string;
+  secure?: boolean;
+  http_only?: boolean;
+  same_site?: "Strict" | "Lax" | "None";
+  /** Epoch seconds. */
+  expires?: number;
+}
+
+export interface ClearStorageResult {
+  cleared_origin: string;
+}
+
+/** What a matching route rule does with the request. */
+export type RouteAction = "fulfill" | "abort" | "continue";
+
+/**
+ * A per-session request routing rule. `pattern` is an anchored URL
+ * glob (`*`/`?`); first match wins. Fulfill/abort answer locally
+ * without network access; continue is still SSRF-policy-checked and
+ * cannot allowlist private addresses.
+ */
+export interface RouteRuleInput {
+  pattern: string;
+  action: RouteAction;
+  /** Fulfill only: HTTP status, default 200. */
+  status?: number;
+  /** Fulfill only. */
+  headers?: Record<string, string> | { name: string; value: string }[];
+  /** Fulfill only: sets Content-Type unless headers already do. */
+  content_type?: string;
+  /** Fulfill only: response body, max 256 KiB. */
+  body?: string;
+  /** Abort only: a CDP Fetch.ErrorReason, default "Aborted". */
+  error_reason?: string;
+}
+
+/** A stored route rule. Bodies are not echoed, only their size. */
+export interface RouteRule {
+  id: number;
+  pattern: string;
+  action: RouteAction;
+  status?: number;
+  headers?: Record<string, string>;
+  body_bytes?: number;
+  error_reason?: string;
+}
+
+export interface ClearRouteRulesResult {
+  /** Count cleared, or (single-rule removal) whether it existed. */
+  removed: number | boolean;
+  rule_id?: number;
+}
+
+/** One captured page error (message truncated, URLs redacted). */
+export interface PageError {
+  level: "error";
+  message: string;
+  source: string | null;
+  line: number | null;
+  column: number | null;
+  timestamp: number | null;
+}
+
+export interface PageErrorsResult {
+  errors: PageError[];
+  /** Errors dropped because the bounded ring was full. */
+  dropped: number;
+}
+
+/** Outcome of download: the clicked element and the saved file. */
+export interface DownloadOutcome {
+  element: ElementInfo;
+  /** Path of the downloaded file in the session download directory. */
+  file: string;
+  bytes: number;
+}

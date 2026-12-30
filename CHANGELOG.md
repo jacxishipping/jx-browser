@@ -33,12 +33,15 @@ Agent feature pass (four parallel branches, MCP tools 29 → 51):
   Page-error capture (`browser_get_page_errors`: uncaught exceptions
   + Log errors, bounded ring, redacted).
 
+- SDK parity: the TypeScript and Python SDKs expose all of the above
+  (actions, waits, dialogs, downloads, emulation incl. at launch,
+  cookies/storage, route rules, page errors), with wire types in
+  `packages/shared-types` and e2e coverage in both SDKs.
+
 Known residuals: routing covers Fetch-intercepted page requests
 only — WebSocket handshakes and service-worker requests are not
 routed (the page-context WebSocket guard still applies); response
-bodies are not captured (HAR/trace carry metadata only); the
-TypeScript/Python SDKs do not yet expose the new operations
-(MCP/REST only).
+bodies are not captured (HAR/trace carry metadata only).
 
 ## [0.3.0] - 2026-12-27
 

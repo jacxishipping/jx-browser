@@ -189,6 +189,7 @@ class JXBrowser:
         mode: Optional[str] = None,
         profile: Optional[str] = None,
         isolation: Optional[str] = None,
+        emulation: Optional[dict[str, Any]] = None,
         command: str = "jx-browser",
         args: Optional[list[str]] = None,
         env: Optional[dict[str, str]] = None,
@@ -206,6 +207,7 @@ class JXBrowser:
                     "mode": mode,
                     "profile": profile,
                     "isolation": isolation,
+                    "emulation": emulation,
                 }.items()
                 if v
             },
@@ -309,6 +311,165 @@ class Session:
             args["selector"] = selector
         self._call("browser_scroll", args)
 
+    def double_click(self, locator: dict[str, Any]) -> dict[str, Any]:
+        return _json_of(self._call("browser_double_click", {"locator": locator}))
+
+    def select_option(self, locator: dict[str, Any], value: str) -> dict[str, Any]:
+        """Select a <select> option by value or label."""
+        return _json_of(
+            self._call("browser_select_option", {"locator": locator, "value": value})
+        )
+
+    def check(self, locator: dict[str, Any]) -> dict[str, Any]:
+        return _json_of(self._call("browser_check", {"locator": locator}))
+
+    def uncheck(self, locator: dict[str, Any]) -> dict[str, Any]:
+        return _json_of(self._call("browser_uncheck", {"locator": locator}))
+
+    def drag_and_drop(
+        self, source: dict[str, Any], target: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Drag source onto target; both must be visible together."""
+        return _json_of(
+            self._call("browser_drag_and_drop", {"source": source, "target": target})
+        )
+
+    def upload_files(
+        self, locator: dict[str, Any], files: list[str]
+    ) -> dict[str, Any]:
+        """Set files on a file input (which may be hidden).
+
+        Local paths, max 32 regular files, 512 MiB each. Requires
+        DOWNLOAD permission: uploading exposes local files to the page.
+        """
+        return _json_of(
+            self._call("browser_upload_files", {"locator": locator, "files": files})
+        )
+
+    # ----- Waits, dialogs, downloads -----
+
+    def wait_for_selector(
+        self,
+        selector: str,
+        state: Optional[str] = None,
+        timeout_ms: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Wait for a selector state (visible/hidden/attached/detached).
+
+        Timeouts raise JXError naming what was awaited and the last
+        observed state.
+        """
+        args: dict[str, Any] = {"selector": selector}
+        if state is not None:
+            args["state"] = state
+        if timeout_ms is not None:
+            args["timeout_ms"] = timeout_ms
+        return _json_of(self._call("browser_wait_for_selector", args))
+
+    def wait_for_text(
+        self,
+        text: str,
+        selector: Optional[str] = None,
+        case_sensitive: bool = False,
+        timeout_ms: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Wait for visible text (case-insensitive unless case_sensitive)."""
+        args: dict[str, Any] = {"text": text, "case_sensitive": case_sensitive}
+        if selector is not None:
+            args["selector"] = selector
+        if timeout_ms is not None:
+            args["timeout_ms"] = timeout_ms
+        return _json_of(self._call("browser_wait_for_text", args))
+
+    def wait_for_url(
+        self, pattern: str, timeout_ms: Optional[int] = None
+    ) -> dict[str, Any]:
+        """Wait for the URL to match a substring, or a *-glob over the whole URL."""
+        args: dict[str, Any] = {"pattern": pattern}
+        if timeout_ms is not None:
+            args["timeout_ms"] = timeout_ms
+        return _json_of(self._call("browser_wait_for_url", args))
+
+    def wait_for_load_state(
+        self, state: str = "load", timeout_ms: Optional[int] = None
+    ) -> dict[str, Any]:
+        """Wait for domcontentloaded / load / networkidle."""
+        args: dict[str, Any] = {"state": state}
+        if timeout_ms is not None:
+            args["timeout_ms"] = timeout_ms
+        return _json_of(self._call("browser_wait_for_load_state", args))
+
+    def set_dialog_policy(
+        self, policy: str, prompt_text: Optional[str] = None
+    ) -> dict[str, Any]:
+        """How JavaScript dialogs are answered (default "dismiss").
+
+        Dialogs are answered the moment they open, never left to
+        freeze the page. prompt_text is used only when accepting a
+        prompt and is never echoed back.
+        """
+        args: dict[str, Any] = {"policy": policy}
+        if prompt_text is not None:
+            args["prompt_text"] = prompt_text
+        return _json_of(self._call("browser_set_dialog_policy", args))
+
+    def dialogs(self) -> dict[str, Any]:
+        """Recent dialogs across the session's tabs, with the current policy."""
+        return _json_of(self._call("browser_get_dialogs"))
+
+    def download(self, locator: dict[str, Any]) -> dict[str, Any]:
+        """Click a locator and wait for the resulting download.
+
+        Downloads are denied by default; enabled for this call only.
+        Returns the clicked element, saved file path and byte count.
+        """
+        return _json_of(self._call("browser_download", {"locator": locator}))
+
+    def downloads(self) -> dict[str, Any]:
+        """Downloads in the session directory: filename/bytes/state, no paths."""
+        return _json_of(self._call("browser_list_downloads"))
+
+    # ----- Emulation and cookies -----
+
+    def set_emulation(self, emulation: dict[str, Any]) -> dict[str, Any]:
+        """Merge test-emulation overrides into the session.
+
+        Viewport/locale/timezone/geolocation/user_agent; new tabs
+        inherit them, {"clear": True} resets. Returns the stored
+        state. Locale/timezone/user-agent overrides apply to pages
+        loaded after the change — reload to see them on the current
+        page. For testing your own sites, not anti-detection.
+        """
+        return _json_of(self._call("browser_set_emulation", {"emulation": emulation}))[
+            "emulation"
+        ]
+
+    def cookies(self, urls: Optional[list[str]] = None) -> dict[str, Any]:
+        """Session cookies (all, or only those for urls). Values are credentials."""
+        return _json_of(self._call("browser_get_cookies", {"urls": urls} if urls else {}))
+
+    def set_cookie(self, cookie: dict[str, Any]) -> str:
+        """Set one cookie; returns its name (the value is never echoed)."""
+        return _json_of(self._call("browser_set_cookie", {"cookie": cookie}))["set"]
+
+    def delete_cookies(
+        self,
+        name: str,
+        url: Optional[str] = None,
+        domain: Optional[str] = None,
+        path: Optional[str] = None,
+    ) -> str:
+        """Delete cookies matching name; returns the name."""
+        args: dict[str, Any] = {"name": name}
+        for key, value in (("url", url), ("domain", domain), ("path", path)):
+            if value is not None:
+                args[key] = value
+        return _json_of(self._call("browser_delete_cookies", args))["deleted"]
+
+    def clear_storage(self) -> dict[str, Any]:
+        """Clear cookies + web storage for the active page's origin."""
+        return _json_of(self._call("browser_clear_storage"))
+
     # ----- Inspection -----
 
     def content(self, selector: Optional[str] = None) -> str:
@@ -353,6 +514,27 @@ class Session:
 
     def console_logs(self) -> list[Any]:
         return _json_of(self._call("browser_get_console_logs"))
+
+    def add_route_rule(self, rule: dict[str, Any]) -> dict[str, Any]:
+        """Add a request routing rule; returns the stored rule.
+
+        pattern is an anchored URL glob, first match wins;
+        fulfill/abort answer locally, continue is still
+        SSRF-policy-checked. Bodies are not echoed back.
+        """
+        return _json_of(self._call("browser_add_route_rule", rule))["rule"]
+
+    def list_route_rules(self) -> list[dict[str, Any]]:
+        return _json_of(self._call("browser_list_route_rules"))["rules"]
+
+    def clear_route_rules(self, rule_id: Optional[int] = None) -> dict[str, Any]:
+        """Clear all route rules, or one by id."""
+        args = {"rule_id": rule_id} if rule_id is not None else {}
+        return _json_of(self._call("browser_clear_route_rules", args))
+
+    def page_errors(self, clear: bool = False) -> dict[str, Any]:
+        """Captured page errors (uncaught exceptions + Log errors, redacted)."""
+        return _json_of(self._call("browser_get_page_errors", {"clear": clear}))
 
     def compact_page(self, **options: Any) -> Any:
         """Compact page; pass since=<snapshot_id> for a diff."""

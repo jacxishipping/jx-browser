@@ -18,15 +18,84 @@ import { JXBrowser, JXError } from "../index.js";
 
 const CHROMIUM = process.env.JX_BROWSER_EXECUTABLE;
 
-const PAGE =
-  "<!doctype html><html><head><title>SDK E2E</title></head>" +
-  "<body><h1>SDK E2E</h1><a href='/more'>More</a></body></html>";
+const PAGE = `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>SDK E2E</title><style>
+#src{width:120px;height:60px;background:#cde;position:absolute;left:20px;top:420px}
+#dst{width:160px;height:80px;background:#dec;position:absolute;left:300px;top:420px}
+</style></head><body>
+<h1>SDK E2E</h1><a href='/more'>More</a>
+<input id="up" type="file" multiple style="display:none">
+<div id="files"></div>
+<button id="dbl" type="button">Double</button><div id="dblout">0</div>
+<input id="cb" type="checkbox">
+<select id="sel"><option value="a">Alpha</option><option value="b">Beta</option></select>
+<div id="src" draggable="true">drag me</div>
+<div id="dst">drop here</div><div id="dropout"></div>
+<div id="root">starting</div><div id="gone">temporary</div>
+<button id="confirm" type="button">Confirm</button>
+<button id="prompt" type="button">Prompt</button>
+<div id="dialogout"></div>
+<a id="dl" href="/file" download>download</a>
+<button id="fetch" type="button">Fetch</button><div id="fetchout"></div>
+<button id="boom" type="button">Boom</button>
+<div id="env"></div>
+<script>
+  document.getElementById('up').addEventListener('change', e => {
+    document.getElementById('files').innerText =
+      'up:' + Array.from(e.target.files).map(f => f.name + '=' + f.size).join(',');
+  });
+  let n = 0;
+  document.getElementById('dbl').addEventListener('dblclick', () => {
+    document.getElementById('dblout').innerText = String(++n);
+  });
+  const dst = document.getElementById('dst');
+  dst.addEventListener('dragover', e => e.preventDefault());
+  dst.addEventListener('drop', e => { e.preventDefault();
+    document.getElementById('dropout').innerText = 'dropped'; });
+  setTimeout(() => {
+    const b = document.createElement('button');
+    b.id = 'late'; b.textContent = 'Ready Now';
+    document.getElementById('root').appendChild(b);
+    document.getElementById('gone').remove();
+    history.pushState({}, '', '/done');
+  }, 300);
+  document.getElementById('confirm').addEventListener('click', () => {
+    document.getElementById('dialogout').innerText = 'confirm:' + confirm('sure?');
+  });
+  document.getElementById('prompt').addEventListener('click', () => {
+    document.getElementById('dialogout').innerText = 'prompt:' + prompt('name?', 'default-name');
+  });
+  document.getElementById('fetch').addEventListener('click', async () => {
+    try {
+      const r = await fetch('/api/data', { cache: 'no-store' });
+      document.getElementById('fetchout').innerText = 'fetch:' + r.status + ':' + (await r.text());
+    } catch (e) {
+      document.getElementById('fetchout').innerText = 'fetch-error';
+    }
+  });
+  document.getElementById('boom').addEventListener('click', () => {
+    setTimeout(() => { throw new Error('sdk e2e boom'); }, 10);
+  });
+  document.getElementById('env').innerText =
+    'env:' + window.innerWidth + ':' + navigator.language + ':' +
+    Intl.DateTimeFormat().resolvedOptions().timeZone + ':' + navigator.userAgent;
+</script></body></html>`;
 
 /** Serve PAGE on loopback and write a config allowlisting only that page. */
 async function localPage(): Promise<{ url: string; env: Record<string, string>; close: () => void }> {
-  const server: Server = createServer((_req, res) => {
-    res.writeHead(200, { "Content-Type": "text/html" });
-    res.end(PAGE);
+  const server: Server = createServer((req, res) => {
+    if (req.url === "/file") {
+      res.writeHead(200, {
+        "Content-Type": "text/plain",
+        "Content-Disposition": "attachment; filename=report.txt",
+      });
+      res.end("report-body");
+    } else if (req.url === "/api/data") {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("real-api");
+    } else {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end(PAGE);
+    }
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
@@ -131,3 +200,145 @@ test("permissions: INTERACT can navigate and click, but not inspect network", { 
 async function networkLogsWith(session: import("../index.js").Session) {
   return session.networkLogs();
 }
+
+test("actions, waits, dialogs, downloads, emulation, cookies, routes, page errors", { skip: !CHROMIUM && "set JX_BROWSER_EXECUTABLE" }, async () => {
+  const page = await localPage();
+  const browser = await JXBrowser.launch({ owner: "sdk-parity", permission: "ADMIN", env: page.env });
+  try {
+    // Emulation at launch: viewport + locale + user agent on first load.
+    const session = await browser.newSession({
+      permission: "ADMIN",
+      emulation: {
+        viewport: { width: 800, height: 600, device_scale_factor: 2, mobile: true, touch: true },
+        locale: "de-DE",
+        user_agent: "SdkTestAgent/1.0",
+      },
+    });
+    await session.goto(page.url);
+    await session.waitForLoadState("load");
+    let text = await session.text("#env");
+    assert.match(text, /env:800:de-DE:/);
+    assert.match(text, /SdkTestAgent\/1\.0/);
+
+    // Waits: delayed element, text, url, detached.
+    const waited = await session.waitForSelector("#late", { timeout_ms: 5000 });
+    assert.equal(waited.matched, true);
+    assert.equal(waited.tag, "button");
+    await session.waitForText("ready now", { timeout_ms: 5000 });
+    await session.waitForUrl("/done", { timeout_ms: 5000 });
+    await session.waitForSelector("#gone", { state: "detached", timeout_ms: 5000 });
+    await assert.rejects(
+      () => session.waitForSelector("#never", { timeout_ms: 300 }),
+      (err: unknown) => err instanceof JXError && err.kind === "timeout",
+    );
+
+    // Actions.
+    await session.doubleClick({ css: "#dbl" });
+    await session.waitForText("1", { selector: "#dblout" });
+    await session.check({ css: "#cb" });
+    await session.uncheck({ css: "#cb" });
+    const selected = await session.selectOption({ css: "#sel" }, "Beta");
+    assert.equal(selected.element.tag, "select");
+    const dir = mkdtempSync(join(tmpdir(), "jx-sdk-upload-"));
+    const f1 = join(dir, "alpha.txt");
+    const f2 = join(dir, "beta.txt");
+    writeFileSync(f1, "hello");
+    writeFileSync(f2, "world!");
+    try {
+      const up = await session.uploadFiles({ css: "#up" }, [f1, f2]);
+      assert.equal(up.files, 2);
+      await session.waitForText("up:alpha.txt=5,beta.txt=6", { selector: "#files" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const drag = await session.dragAndDrop({ css: "#src" }, { css: "#dst" });
+    assert.ok(drag.source.selector && drag.target.selector);
+    await session.waitForText("dropped", { selector: "#dropout" });
+
+    // Dialogs: default dismiss, then accept with prompt text.
+    await session.click({ css: "#confirm" });
+    await session.waitForText("confirm:false", { selector: "#dialogout" });
+    const policy = await session.setDialogPolicy("accept", "ada");
+    assert.equal(policy.policy, "accept");
+    assert.equal(policy.prompt_text_set, true);
+    await session.click({ css: "#prompt" });
+    await session.waitForText("prompt:ada", { selector: "#dialogout" });
+    const dialogs = await session.dialogs();
+    assert.equal(dialogs.policy, "accept");
+    assert.equal(dialogs.dialogs.length, 2);
+    assert.equal(dialogs.dialogs[0]?.action, "dismiss");
+    assert.equal(dialogs.dialogs[1]?.type, "prompt");
+    assert.ok(!JSON.stringify(dialogs).includes("ada"));
+
+    // Download + listing.
+    const dl = await session.download({ css: "#dl" });
+    assert.equal(dl.bytes, "report-body".length);
+    const downloads = await session.downloads();
+    assert.ok(
+      downloads.downloads.some((d) => d.filename === "report.txt" && d.state === "completed"),
+    );
+
+    // Emulation update merges and applies after reload.
+    const state = await session.setEmulation({ timezone: "Europe/Berlin" });
+    assert.equal(state.timezone, "Europe/Berlin");
+    assert.equal(state.locale, "de-DE");
+    await session.goto(page.url);
+    text = await session.text("#env");
+    assert.match(text, /Europe\/Berlin/);
+    const cleared = await session.setEmulation({ clear: true });
+    assert.equal(cleared.timezone, null);
+    assert.equal(cleared.viewport, null);
+
+    // Cookies + storage.
+    assert.equal(await session.setCookie({ name: "sdk_cookie", value: "v1", url: page.url }), "sdk_cookie");
+    let cookies = await session.cookies([page.url]);
+    assert.ok(cookies.cookies.some((c) => c.name === "sdk_cookie" && c.value === "v1"));
+    assert.equal(await session.deleteCookies("sdk_cookie", { url: page.url }), "sdk_cookie");
+    cookies = await session.cookies([page.url]);
+    assert.ok(!cookies.cookies.some((c) => c.name === "sdk_cookie"));
+    await session.setCookie({ name: "sdk_cookie2", value: "v2", url: page.url });
+    const clearedStorage = await session.clearStorage();
+    assert.match(clearedStorage.cleared_origin, /127\.0\.0\.1/);
+    cookies = await session.cookies([page.url]);
+    assert.ok(!cookies.cookies.some((c) => c.name === "sdk_cookie2"));
+
+    // Route rules: fulfill mocks the API, abort blocks it, clear restores.
+    const rule = await session.addRouteRule({
+      pattern: "*/api/data",
+      action: "fulfill",
+      status: 201,
+      content_type: "text/plain",
+      body: "mocked-api",
+    });
+    assert.equal(rule.action, "fulfill");
+    assert.equal(rule.body_bytes, "mocked-api".length);
+    await session.click({ css: "#fetch" });
+    await session.waitForText("fetch:201:mocked-api", { selector: "#fetchout" });
+    assert.equal((await session.listRouteRules()).length, 1);
+    const removed = await session.clearRouteRules(rule.id);
+    assert.equal(removed.removed, true);
+    await session.addRouteRule({ pattern: "*/api/data", action: "abort", error_reason: "BlockedByClient" });
+    await session.click({ css: "#fetch" });
+    await session.waitForText("fetch-error", { selector: "#fetchout" });
+    const clearedRules = await session.clearRouteRules();
+    assert.equal(clearedRules.removed, 1);
+    await session.click({ css: "#fetch" });
+    await session.waitForText("fetch:200:real-api", { selector: "#fetchout" });
+
+    // Page errors.
+    await session.click({ css: "#boom" });
+    let errors = await session.pageErrors();
+    for (let i = 0; i < 50 && !errors.errors.some((e) => e.message.includes("sdk e2e boom")); i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      await session.text(); // any call pumps CDP events into the ring
+      errors = await session.pageErrors();
+    }
+    assert.ok(errors.errors.some((e) => e.message.includes("sdk e2e boom")));
+    const clearedErrors = await session.pageErrors({ clear: true });
+    assert.ok(clearedErrors.errors.length >= 1);
+    assert.equal((await session.pageErrors()).errors.length, 0);
+  } finally {
+    await browser.close();
+    page.close();
+  }
+});

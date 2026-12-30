@@ -42,9 +42,18 @@ await browser.close();
 
 - `JXBrowser.launch(options)` / `newSession()` / `listSessions()` / `attach(id)` / `close()`
 - `Session`: `goto`, `back`, `forward`, `newPage`, `closePage`, `listTabs`,
-  `click`, `fill`, `type`, `hover`, `press`, `scroll`, `content`, `text`,
+  `click`, `doubleClick`, `fill`, `type`, `hover`, `press`, `scroll`,
+  `selectOption`, `check`, `uncheck`, `dragAndDrop`, `uploadFiles`,
+  `waitForSelector`, `waitForText`, `waitForUrl`, `waitForLoadState`,
+  `setDialogPolicy`, `dialogs`, `download`, `downloads`, `setEmulation`,
+  `cookies`, `setCookie`, `deleteCookies`, `clearStorage`, `content`, `text`,
   `accessibilityTree`, `interactiveElements`, `links`, `tables`, `screenshot`,
-  `fullPageScreenshot`, `networkLogs`, `consoleLogs`, `status`, `close`
+  `fullPageScreenshot`, `networkLogs`, `consoleLogs`, `addRouteRule`,
+  `listRouteRules`, `clearRouteRules`, `pageErrors`, `compactPage`,
+  `saveProfile`, `har`, `trace`, `status`, `close`
+- Launch options include `profile`, `isolation` and `emulation`
+  (viewport/locale/timezone/geolocation/user agent, also settable live
+  via `setEmulation`).
 - `McpClient`: lower-level access for tools the SDK does not wrap.
 
 Errors throw `JXError` with an optional machine-readable `kind`.

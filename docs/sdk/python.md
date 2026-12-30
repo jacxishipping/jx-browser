@@ -30,10 +30,20 @@ finally:
 
 - `JXBrowser.launch(...)`, `new_session(...)`, `list_sessions()`, `attach(id)`, `close()`
 - `Session`: `goto`/`navigate`, `back`, `forward`, `new_page`, `close_page`,
-  `list_tabs`, `click`, `fill`, `type`, `hover`, `press`, `scroll`, `content`,
-  `text`, `accessibility_tree`, `interactive_elements`, `links`, `tables`,
+  `list_tabs`, `click`, `double_click`, `fill`, `type`, `hover`, `press`,
+  `scroll`, `select_option`, `check`, `uncheck`, `drag_and_drop`,
+  `upload_files`, `wait_for_selector`, `wait_for_text`, `wait_for_url`,
+  `wait_for_load_state`, `set_dialog_policy`, `dialogs`, `download`,
+  `downloads`, `set_emulation`, `cookies`, `set_cookie`, `delete_cookies`,
+  `clear_storage`, `content`, `text`, `accessibility_tree`,
+  `interactive_elements`, `links`, `tables`,
   `screenshot` (returns `Screenshot(data, mime_type)`), `network_logs`,
-  `console_logs`, `status`, `close`
+  `console_logs`, `add_route_rule`, `list_route_rules`, `clear_route_rules`,
+  `page_errors`, `compact_page`, `save_profile`, `har`, `trace`, `status`,
+  `close`
+- Launch options include `profile`, `isolation` and `emulation`
+  (viewport/locale/timezone/geolocation/user_agent, also settable live
+  via `set_emulation`).
 - `McpClient` for raw MCP access; `JXError` with optional `.kind`.
 
 ## Tests

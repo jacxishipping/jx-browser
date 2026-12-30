@@ -21,3 +21,18 @@ await browser.close();
 Requires Node 20+ and the `jx-browser` binary on PATH (or pass its
 path/command to `launch`), plus a Chromium-compatible browser for the
 engine to drive (`jx-browser doctor` checks). Apache-2.0.
+
+## Session methods
+
+Navigation/tabs: `goto`, `back`, `forward`, `newPage`, `closePage`,
+`listTabs`. Actions: `click`, `doubleClick`, `fill`, `type`, `hover`,
+`press`, `scroll`, `selectOption`, `check`, `uncheck`, `dragAndDrop`,
+`uploadFiles`. Waits/dialogs/downloads: `waitForSelector`,
+`waitForText`, `waitForUrl`, `waitForLoadState`, `setDialogPolicy`,
+`dialogs`, `download`, `downloads`. Emulation/cookies: `setEmulation`
+(also a launch option), `cookies`, `setCookie`, `deleteCookies`,
+`clearStorage`. Inspection: `content`, `text`, `accessibilityTree`,
+`interactiveElements`, `links`, `tables`, `compactPage`, `screenshot`,
+`fullPageScreenshot`. Network: `networkLogs`, `consoleLogs`,
+`addRouteRule`, `listRouteRules`, `clearRouteRules`, `pageErrors`,
+`har`, `trace`. Plus `saveProfile`, `status`, `close`.
