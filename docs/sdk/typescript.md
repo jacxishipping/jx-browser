@@ -45,10 +45,10 @@ await browser.close();
   `click`, `doubleClick`, `fill`, `type`, `hover`, `press`, `scroll`,
   `selectOption`, `check`, `uncheck`, `dragAndDrop`, `uploadFiles`,
   `waitForSelector`, `waitForText`, `waitForUrl`, `waitForLoadState`,
-  `setDialogPolicy`, `dialogs`, `download`, `downloads`, `setEmulation`,
+  `setDialogPolicy`, `dialogs`, `download`, `downloads`, `setEmulation`, `getEmulation`,
   `cookies`, `setCookie`, `deleteCookies`, `clearStorage`, `content`, `text`,
   `accessibilityTree`, `interactiveElements`, `links`, `tables`, `screenshot`,
-  `fullPageScreenshot`, `networkLogs`, `consoleLogs`, `addRouteRule`,
+  `fullPageScreenshot`, `elementScreenshot`, `pdf`, `evaluate` (ADMIN), `networkLogs`, `consoleLogs`, `addRouteRule`,
   `listRouteRules`, `clearRouteRules`, `pageErrors`, `compactPage`,
   `saveProfile`, `har`, `trace`, `status`, `close`
 - Launch options include `profile`, `isolation` and `emulation`

@@ -9,8 +9,8 @@
 //! individual tool handlers.
 
 use jx_core::{
-    ElementType, InteractiveQuery, JxResult, Locator, Permission, ScreenshotFormat,
-    ScreenshotOptions,
+    BoundingBox, ElementType, InteractiveQuery, JxResult, Locator, PdfOptions, Permission,
+    ScreenshotFormat, ScreenshotOptions,
 };
 use jx_permission::guard::Operation;
 use jx_session::browser::Browser;
@@ -161,8 +161,31 @@ pub fn tools() -> Vec<ToolDef> {
                 "format": { "type": "string", "enum": ["png", "jpeg"] },
                 "quality": { "type": "integer", "minimum": 0, "maximum": 100 },
                 "full_page": { "type": "boolean" },
-                "element": { "type": "string", "description": "CSS selector to capture" }
+                "element": { "type": "string", "description": "CSS selector to capture" },
+                "locator": locator_schema(),
+                "clip": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "width": { "type": "number" }, "height": { "type": "number" } }, "required": ["x", "y", "width", "height"], "additionalProperties": false, "description": "Clip region in CSS pixels (bounded)" }
             }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_pdf",
+            description: "Render the page to PDF (headless modes only). Returns JSON {mime_type, bytes, data} with base64 data. Dimensions in inches; defaults US Letter, 0.4in margins, scale 1.",
+            input_schema: obj(json!({
+                "session_id": session_id_prop(),
+                "landscape": { "type": "boolean" },
+                "print_background": { "type": "boolean" },
+                "scale": { "type": "number", "minimum": 0.1, "maximum": 2 },
+                "paper_width": { "type": "number", "minimum": 1, "maximum": 100 },
+                "paper_height": { "type": "number", "minimum": 1, "maximum": 100 },
+                "margin_top": { "type": "number", "minimum": 0, "maximum": 10 },
+                "margin_bottom": { "type": "number", "minimum": 0, "maximum": 10 },
+                "margin_left": { "type": "number", "minimum": 0, "maximum": 10 },
+                "margin_right": { "type": "number", "minimum": 0, "maximum": 10 }
+            }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_evaluate",
+            description: "Evaluate a JavaScript expression in the page and return its JSON value. Arbitrary JS is full page control, so this requires ADMIN permission. Expression and result are size-bounded; the expression is never logged or traced (length only).",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "expression": { "type": "string", "maxLength": 65536 } }), &["session_id", "expression"]),
         },
         ToolDef {
             name: "browser_get_dom",
@@ -307,6 +330,11 @@ pub fn tools() -> Vec<ToolDef> {
             input_schema: obj(json!({ "session_id": session_id_prop(), "emulation": emulation_schema() }), &["session_id", "emulation"]),
         },
         ToolDef {
+            name: "browser_get_emulation",
+            description: "Current test-emulation state for the session (viewport/locale/timezone/geolocation/user agent overrides).",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
             name: "browser_get_cookies",
             description: "List the session's cookies (all, or only for the given urls). Cookie values are credentials — handle accordingly. Requires NETWORK permission.",
             input_schema: obj(json!({ "session_id": session_id_prop(), "urls": { "type": "array", "items": { "type": "string" }, "maxItems": 20 } }), &["session_id"]),
@@ -426,6 +454,25 @@ fn require_str<'a>(args: &'a Value, key: &str) -> JxResult<&'a str> {
     args.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| jx_core::JxError::invalid_argument(format!("missing string argument {key}")))
+}
+
+fn parse_clip(args: &Value) -> JxResult<Option<BoundingBox>> {
+    match args.get("clip") {
+        None => Ok(None),
+        Some(v) => {
+            let num = |k: &str| {
+                v.get(k).and_then(Value::as_f64).ok_or_else(|| {
+                    jx_core::JxError::invalid_argument(format!("clip.{k} must be a number"))
+                })
+            };
+            Ok(Some(BoundingBox {
+                x: num("x")?,
+                y: num("y")?,
+                width: num("width")?,
+                height: num("height")?,
+            }))
+        }
+    }
 }
 
 fn parse_locator(args: &Value) -> JxResult<Locator> {
@@ -738,7 +785,12 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
                     .get("element")
                     .and_then(Value::as_str)
                     .map(str::to_string),
-                clip: None,
+                clip: parse_clip(args)?,
+                locator: if args.get("locator").is_some() {
+                    Some(parse_locator(args)?)
+                } else {
+                    None
+                },
             };
             let handle = browser.get(&session_id, &agent, Operation::Screenshot)?;
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
@@ -746,6 +798,27 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             Ok(vec![
                 json!({ "type": "image", "data": encoded, "mimeType": mime }),
             ])
+        }
+        "browser_pdf" => {
+            let opts: PdfOptions = serde_json::from_value(args.clone()).map_err(|e| {
+                jx_core::JxError::invalid_argument(format!("invalid pdf options: {e}"))
+            })?;
+            let handle = browser.get(&session_id, &agent, Operation::Pdf)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let data = s.active()?.pdf_base64(&opts)?;
+            let padding = data.bytes().rev().take_while(|b| *b == b'=').count();
+            Ok(json_text(&json!({
+                "mime_type": "application/pdf",
+                "bytes": data.len() / 4 * 3 - padding,
+                "data": data,
+            })))
+        }
+        "browser_evaluate" => {
+            let expression = require_str(args, "expression")?.to_string();
+            let handle = browser.get(&session_id, &agent, Operation::Evaluate)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let value = s.active()?.evaluate_agent(&expression)?;
+            Ok(json_text(&json!({ "value": value })))
         }
         "browser_get_dom" => {
             let selector = args
@@ -1110,6 +1183,11 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let state = s.set_emulation(&update)?;
             Ok(json_text(&json!({ "emulation": state })))
+        }
+        "browser_get_emulation" => {
+            let handle = browser.get(&session_id, &agent, Operation::GetStatus)?;
+            let s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&json!({ "emulation": s.emulation_state() })))
         }
         "browser_get_cookies" => {
             let urls: Option<Vec<String>> = match args.get("urls") {

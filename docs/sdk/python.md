@@ -34,10 +34,10 @@ finally:
   `scroll`, `select_option`, `check`, `uncheck`, `drag_and_drop`,
   `upload_files`, `wait_for_selector`, `wait_for_text`, `wait_for_url`,
   `wait_for_load_state`, `set_dialog_policy`, `dialogs`, `download`,
-  `downloads`, `set_emulation`, `cookies`, `set_cookie`, `delete_cookies`,
+  `downloads`, `set_emulation`, `get_emulation`, `cookies`, `set_cookie`, `delete_cookies`,
   `clear_storage`, `content`, `text`, `accessibility_tree`,
   `interactive_elements`, `links`, `tables`,
-  `screenshot` (returns `Screenshot(data, mime_type)`), `network_logs`,
+  `screenshot`/`element_screenshot`, `pdf` (returns `Pdf(data, mime_type)`), `evaluate` (ADMIN), `network_logs`,
   `console_logs`, `add_route_rule`, `list_route_rules`, `clear_route_rules`,
   `page_errors`, `compact_page`, `save_profile`, `har`, `trace`, `status`,
   `close`

@@ -35,7 +35,7 @@ session unless the caller asks for less/more):
 | `INTERACT` | + navigation, click, type, fill, press, hover, scroll, select, check, tabs, test emulation (viewport/locale/timezone/geolocation/UA overrides for testing your own sites; not anti-detection) |
 | `DOWNLOAD` | + downloads (still subject to the download policy) |
 | `NETWORK` | + network logs, interception, cookie/storage read-write (values are credentials; returned to the caller, never logged or traced) |
-| `ADMIN` | + close/manage sessions, runtime configuration, permission management |
+| `ADMIN` | + close/manage sessions, runtime configuration, permission management, arbitrary page JavaScript (`evaluate` — full page control; expression/result bounded, expression never logged or traced) |
 
 Downloads are denied at the browser level by default. A caller with
 DOWNLOAD permission enables them for a single `browser_download` call;

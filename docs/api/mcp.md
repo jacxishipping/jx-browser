@@ -78,7 +78,9 @@ filename/bytes/state only, never paths.
 
 | Tool | Permission | Arguments |
 |---|---|---|
-| `browser_screenshot` | READ | `session_id`, `format?`, `quality?`, `full_page?`, `element?` |
+| `browser_screenshot` | READ | `session_id`, `format?`, `quality?`, `full_page?`, `element?` (CSS), `locator?` (element box, auto-waited), `clip?` (`{x,y,width,height}` CSS px, bounded) |
+| `browser_pdf` | READ | `session_id`, `landscape?`, `print_background?`, `scale?` (0.1–2), `paper_width?`/`paper_height?` (inches, default US Letter), `margin_*?` (inches); returns `{mime_type, bytes, data}` base64. Headless modes only — headed sessions get an explicit unsupported error |
+| `browser_evaluate` | ADMIN | `session_id`, `expression` (≤64 KiB; result ≤1 MiB serialized; expression never logged/traced). Arbitrary JS is full page control, hence ADMIN |
 | `browser_get_network_logs` | NETWORK | `session_id`, `clear?` |
 | `browser_add_route_rule` | NETWORK | `session_id`, `pattern`, `action` (`fulfill`/`abort`/`continue`), `status?`, `headers?`, `content_type?`, `body?`, `error_reason?` |
 | `browser_list_route_rules` | NETWORK | `session_id` (bodies not echoed, sensitive headers redacted) |
@@ -108,6 +110,7 @@ mechanism). It is not anti-detection/stealth tooling.
 | Tool | Permission | Arguments |
 |---|---|---|
 | `browser_set_emulation` | INTERACT | `session_id`, `emulation` (below) |
+| `browser_get_emulation` | READ | `session_id` |
 | `browser_get_cookies` | NETWORK | `session_id`, `urls?` (omit for all cookies) |
 | `browser_set_cookie` | NETWORK | `session_id`, `cookie` (`name`, `value`, `url?`/`domain?`, `path?`, `secure?`, `http_only?`, `same_site?`, `expires?`) |
 | `browser_delete_cookies` | NETWORK | `session_id`, `name`, `url?`, `domain?`, `path?` |

@@ -40,6 +40,7 @@ import type {
   Locator,
   LocatorOutcome,
   NetworkEvent,
+  PdfOptions,
   PageErrorsResult,
   Permission,
   RouteRule,
@@ -70,6 +71,12 @@ export class JXError extends Error {
 
 /** A screenshot returned as raw bytes plus mime type. */
 export interface Screenshot {
+  data: Buffer;
+  mimeType: string;
+}
+
+/** A generated PDF as raw bytes plus mime type. */
+export interface Pdf {
   data: Buffer;
   mimeType: string;
 }
@@ -524,6 +531,14 @@ export class Session {
     return r.emulation;
   }
 
+  /** Current test-emulation state. */
+  async getEmulation(): Promise<EmulationState> {
+    const r = jsonOf<{ emulation: EmulationState }>(
+      await this.call("browser_get_emulation"),
+    );
+    return r.emulation;
+  }
+
   /** Session cookies (all, or only those for `urls`). Values are credentials. */
   async cookies(urls?: string[]): Promise<CookiesResult> {
     return jsonOf(await this.call("browser_get_cookies", urls ? { urls } : {}));
@@ -590,6 +605,33 @@ export class Session {
   /** Alias for full-page capture. */
   async fullPageScreenshot(options: Omit<ScreenshotOptions, "full_page"> = {}): Promise<Screenshot> {
     return this.screenshot({ ...options, full_page: true });
+  }
+
+  /** Capture one element's bounding box by locator. */
+  async elementScreenshot(
+    locator: Locator,
+    options: Omit<ScreenshotOptions, "locator" | "full_page"> = {},
+  ): Promise<Screenshot> {
+    return this.screenshot({ ...options, locator });
+  }
+
+  /** Render the page to PDF (headless modes only) as raw bytes. */
+  async pdf(options: PdfOptions = {}): Promise<Pdf> {
+    const r = jsonOf<{ mime_type: string; bytes: number; data: string }>(
+      await this.call("browser_pdf", options),
+    );
+    return { data: Buffer.from(r.data, "base64"), mimeType: r.mime_type };
+  }
+
+  /**
+   * Evaluate a JavaScript expression in the page (ADMIN permission:
+   * arbitrary JS is full page control). Expression/result bounded.
+   */
+  async evaluate(expression: string): Promise<unknown> {
+    const r = jsonOf<{ value: unknown }>(
+      await this.call("browser_evaluate", { expression }),
+    );
+    return r.value;
   }
 
   // ----- Network -----

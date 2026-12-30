@@ -337,6 +337,20 @@ test("actions, waits, dialogs, downloads, emulation, cookies, routes, page error
     const clearedErrors = await session.pageErrors({ clear: true });
     assert.ok(clearedErrors.errors.length >= 1);
     assert.equal((await session.pageErrors()).errors.length, 0);
+
+    // Output: PDF, element/clip screenshot, evaluate, getEmulation.
+    const pdf = await session.pdf({ landscape: true, print_background: true });
+    assert.equal(pdf.mimeType, "application/pdf");
+    assert.equal(pdf.data.subarray(0, 5).toString(), "%PDF-");
+    const shot = await session.elementScreenshot({ css: "#fetch" });
+    assert.equal(shot.data[0], 0x89);
+    const clip = await session.screenshot({ clip: { x: 0, y: 0, width: 60, height: 45 } });
+    assert.equal(clip.data.readUInt32BE(16), 60);
+    assert.equal(clip.data.readUInt32BE(20), 45);
+    assert.equal(await session.evaluate("1 + 2"), 3);
+    const emu = await session.setEmulation({ locale: "fr-FR" });
+    assert.equal((await session.getEmulation()).locale, "fr-FR");
+    assert.equal(emu.locale, "fr-FR");
   } finally {
     await browser.close();
     page.close();

@@ -160,6 +160,19 @@ def _text_of(content: list[dict[str, Any]]) -> str:
 
 
 @dataclass
+class Pdf:
+    """Raw PDF bytes and their mime type."""
+
+    data: bytes
+    mime_type: str
+
+    def save(self, path: str) -> str:
+        with open(path, "wb") as fh:
+            fh.write(self.data)
+        return path
+
+
+@dataclass
 class Screenshot:
     """Raw screenshot bytes and their mime type."""
 
@@ -444,6 +457,10 @@ class Session:
             "emulation"
         ]
 
+    def get_emulation(self) -> dict[str, Any]:
+        """Current test-emulation state."""
+        return _json_of(self._call("browser_get_emulation"))["emulation"]
+
     def cookies(self, urls: Optional[list[str]] = None) -> dict[str, Any]:
         """Session cookies (all, or only those for urls). Values are credentials."""
         return _json_of(self._call("browser_get_cookies", {"urls": urls} if urls else {}))
@@ -498,14 +515,43 @@ class Session:
         quality: int = 80,
         full_page: bool = False,
         element: Optional[str] = None,
+        locator: Optional[dict[str, Any]] = None,
+        clip: Optional[dict[str, Any]] = None,
     ) -> Screenshot:
         args: dict[str, Any] = {"format": format, "quality": quality, "full_page": full_page}
         if element:
             args["element"] = element
+        if locator:
+            args["locator"] = locator
+        if clip:
+            args["clip"] = clip
         for block in self._call("browser_screenshot", args):
             if block.get("type") == "image":
                 return Screenshot(base64.b64decode(block["data"]), block["mimeType"])
         raise JXError("expected an image content block")
+
+    def element_screenshot(
+        self, locator: dict[str, Any], format: str = "png", quality: int = 80
+    ) -> Screenshot:
+        """Capture one element's bounding box by locator."""
+        return self.screenshot(format=format, quality=quality, locator=locator)
+
+    def pdf(self, **options: Any) -> Pdf:
+        """Render the page to PDF (headless modes only).
+
+        Options (inches): landscape, print_background, scale,
+        paper_width, paper_height, margin_top/bottom/left/right.
+        """
+        r = _json_of(self._call("browser_pdf", options))
+        return Pdf(base64.b64decode(r["data"]), r["mime_type"])
+
+    def evaluate(self, expression: str) -> Any:
+        """Evaluate JS in the page (ADMIN permission).
+
+        Arbitrary JS is full page control; expression and result
+        are size-bounded and the expression is never logged.
+        """
+        return _json_of(self._call("browser_evaluate", {"expression": expression}))["value"]
 
     # ----- Network -----
 

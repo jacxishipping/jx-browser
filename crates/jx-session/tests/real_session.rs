@@ -1881,3 +1881,138 @@ fn page_errors_are_captured_bounded_and_redacted() {
     drop(s);
     b.shutdown();
 }
+
+#[test]
+fn pdf_element_screenshot_evaluate_and_emulation_state() {
+    let Some(b) = browser("output") else { return };
+    let base = serve(&[(
+        "/doc",
+        r#"<!doctype html><html><head><title>Doc</title><style>
+        body{margin:0} #box{width:200px;height:100px;background:#36c;color:#fff}
+        .page{height:1400px}
+        </style></head><body>
+        <div id="box">boxed</div>
+        <div class="page">one</div><div class="page">two</div>
+        </body></html>"#,
+    )]);
+    {
+        let handle = b.new_session("agent-out").expect("session");
+        let mut s = handle.lock().unwrap();
+        // Emulation state getter reflects what was set.
+        let update = jx_session::emulation::EmulationOptions::from_json(
+            &serde_json::json!({ "locale": "fr-FR", "viewport": { "width": 800, "height": 600 } }),
+        )
+        .unwrap();
+        s.set_emulation(&update).unwrap();
+        let state = s.emulation_state();
+        assert_eq!(state["locale"], "fr-FR", "get_emulation state: {state}");
+        assert_eq!(state["viewport"]["width"], 800);
+
+        let page = s.active().expect("page");
+        page.goto(&format!("{base}/doc")).unwrap();
+
+        // PDF: magic bytes + at least one page object.
+        let b64 = page.pdf_base64(&jx_core::PdfOptions::default()).unwrap();
+        let pdf = jx_session::page::base64_decode(&b64).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"), "PDF magic");
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(
+            text.contains("/Type /Page") || text.contains("/Type/Page"),
+            "page object present"
+        );
+        // Landscape A4-ish with background also renders.
+        let b64 = page
+            .pdf_base64(&jx_core::PdfOptions {
+                landscape: true,
+                print_background: true,
+                paper_width: 8.27,
+                paper_height: 11.69,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(jx_session::page::base64_decode(&b64)
+            .unwrap()
+            .starts_with(b"%PDF-"));
+        // Invalid options fail before CDP.
+        assert!(page
+            .pdf_base64(&jx_core::PdfOptions {
+                scale: 99.0,
+                ..Default::default()
+            })
+            .is_err());
+        assert!(page
+            .pdf_base64(&jx_core::PdfOptions {
+                margin_left: 9.0,
+                ..Default::default()
+            })
+            .is_err());
+
+        // Element screenshot via locator: PNG dims match the box.
+        let (png, mime) = page
+            .screenshot(&ScreenshotOptions {
+                locator: Some(Locator::css("#box")),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(mime, "image/png");
+        let dim =
+            |b: &[u8], at: usize| u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+        assert_eq!(
+            (dim(&png, 16), dim(&png, 20)),
+            (200, 100),
+            "element PNG dims"
+        );
+        // Clip region screenshot.
+        let (png, _) = page
+            .screenshot(&ScreenshotOptions {
+                clip: Some(jx_core::BoundingBox {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 50.0,
+                    height: 40.0,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!((dim(&png, 16), dim(&png, 20)), (50, 40), "clip PNG dims");
+        // Bad clip + locator/full_page conflict rejected.
+        assert!(page
+            .screenshot(&ScreenshotOptions {
+                clip: Some(jx_core::BoundingBox {
+                    x: 0.0,
+                    y: 0.0,
+                    width: -1.0,
+                    height: 10.0
+                }),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(page
+            .screenshot(&ScreenshotOptions {
+                full_page: true,
+                locator: Some(Locator::css("#box")),
+                ..Default::default()
+            })
+            .is_err());
+
+        // Evaluate round-trip, error, bounds, trace hygiene.
+        assert_eq!(page.evaluate_agent("1 + 2").unwrap(), serde_json::json!(3));
+        assert_eq!(
+            page.evaluate_agent("document.title").unwrap(),
+            serde_json::json!("Doc")
+        );
+        assert!(page.evaluate_agent("throw new Error('boom')").is_err());
+        assert!(
+            page.evaluate_agent(&"1".repeat(70_000)).is_err(),
+            "expression cap"
+        );
+        assert!(
+            page.evaluate_agent("'x'.repeat(2000000)").is_err(),
+            "result cap"
+        );
+        let trace = serde_json::to_string(page.trace()).unwrap();
+        assert!(trace.contains("expression_bytes"), "trace has length only");
+        assert!(!trace.contains("document.title"), "expression never traced");
+    }
+    b.shutdown();
+}
