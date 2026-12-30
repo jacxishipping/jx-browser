@@ -68,10 +68,20 @@ try {
     $HostExe = (Get-Process -Id $PID).Path
     function Invoke-Install([string]$InstallDir) {
         $env:JX_RELEASE_BASE_URL = $Base
+        # Redirect to files, not 2>&1: merging a native command's stderr
+        # into the pipeline wraps lines in NativeCommandError records,
+        # which $ErrorActionPreference='Stop' turns terminating (the fake
+        # binary's --version probe writes to stderr and exits nonzero).
+        $outFile = Join-Path $Work 'install-out.txt'
+        $errFile = Join-Path $Work 'install-err.txt'
         try {
-            $output = & $HostExe -NoProfile -File (Join-Path $Root 'install.ps1') `
-                -Version $Tag -InstallDir $InstallDir 2>&1 | Out-String
-            return @{ Output = $output; ExitCode = $LASTEXITCODE }
+            & $HostExe -NoProfile -File (Join-Path $Root 'install.ps1') `
+                -Version $Tag -InstallDir $InstallDir > $outFile 2> $errFile
+            $code = $LASTEXITCODE
+            $output = ''
+            if (Test-Path $outFile) { $output += Get-Content $outFile -Raw }
+            if (Test-Path $errFile) { $output += Get-Content $errFile -Raw }
+            return @{ Output = $output; ExitCode = $code }
         } finally {
             Remove-Item Env:JX_RELEASE_BASE_URL -ErrorAction SilentlyContinue
         }
@@ -107,6 +117,10 @@ try {
 
     Write-Host "PASS: $Pass checks"
 } finally {
-    if ($Server -and -not $Server.HasExited) { Stop-Process -Id $Server.Id -Force }
+    if ($Server -and -not $Server.HasExited) {
+        Stop-Process -Id $Server.Id -Force -ErrorAction SilentlyContinue
+        # Wait for the handle on $Work\site to close before deleting.
+        $Server.WaitForExit(5000) | Out-Null
+    }
     Remove-Item -Recurse -Force $Work -ErrorAction SilentlyContinue
 }
