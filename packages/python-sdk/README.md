@@ -21,7 +21,7 @@ Chromium-compatible browser for the engine to drive
 ## Session methods
 
 Navigation/tabs: `goto`, `back`, `forward`, `new_page`, `close_page`,
-`list_tabs`, `focus_tab`, `list_popups`, `wait_for_popup`, `set_popup_policy`, `tab_events`, `set_permission` (ADMIN), `list_permissions`, `reset_permissions` (ADMIN). Actions: `click`, `double_click`, `fill`, `type`, `hover`,
+`list_tabs`, `focus_tab`, `list_popups`, `wait_for_popup`, `set_popup_policy`, `tab_events`, `set_permission` (ADMIN), `list_permissions`, `reset_permissions` (ADMIN), `request_human`/`wait_for_human`/`takeover_state` (human takeover; launch with `viewer_addr` so the operator can drive the page in the viewer). Actions: `click`, `double_click`, `fill`, `type`, `hover`,
 `press`, `scroll`, `select_option`, `check`, `uncheck`, `drag_and_drop`,
 `upload_files`. Waits/dialogs/downloads: `wait_for_selector`,
 `wait_for_text`, `wait_for_url`, `wait_for_load_state`, `list_frames`, `wait_for_frame`,

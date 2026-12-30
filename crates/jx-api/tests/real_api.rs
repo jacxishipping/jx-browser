@@ -893,3 +893,219 @@ fn rest_form_action_routes() {
     );
     assert_eq!(status, 200);
 }
+
+#[test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "session info CDP round trip hangs on Windows; see docs/troubleshooting/README.md"
+)]
+fn human_takeover_flow() {
+    let Some(b) = browser("takeover") else { return };
+    // Scoped INTERACT agent token: can request a human, must not be
+    // able to drive input or complete its own request.
+    let scoped = jx_core::ApiTokenConfig {
+        name: "agent-a".into(),
+        token_sha256: jx_api::auth::sha256_hex(b"agent-secret"),
+        permission: "INTERACT".into(),
+        max_sessions: Some(2),
+        allowed_domains: vec![],
+        session_ttl_seconds: Some(600),
+    };
+    let server = start_server_tokens(b, Some(TOKEN), vec![scoped]);
+    let addr = server.addr;
+    let agent = Some("agent-secret");
+    let operator = Some(TOKEN);
+
+    let (status, body) = request(
+        addr,
+        "POST",
+        "/v1/sessions",
+        agent,
+        Some(r#"{"permission":"INTERACT"}"#),
+    );
+    assert_eq!(status, 201, "{body}");
+    let sid = body
+        .split("\"id\":\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("session id")
+        .to_string();
+    let page = "data:text/html,<title>Login</title><button id='b' style='position:absolute;left:10px;top:10px;width:200px;height:80px' onclick=\"document.title='clicked'\">Verify</button>";
+    let payload = serde_json::json!({ "url": page }).to_string();
+    let (status, body) = request(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{sid}/navigate"),
+        agent,
+        Some(&payload),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    // Input before any request: rejected even for the operator.
+    let click = serde_json::json!({"event":{"type":"mousePressed","x":50,"y":40,"button":"left","clickCount":1}}).to_string();
+    let (status, _) = request(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{sid}/takeover/input"),
+        operator,
+        Some(&click),
+    );
+    assert_eq!(status, 403, "no active takeover, no input");
+
+    // Agent requests a human.
+    let (status, body) = request(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{sid}/takeover"),
+        agent,
+        Some(r#"{"reason":"captcha","message":"please solve","timeout_ms":60000}"#),
+    );
+    assert_eq!(status, 201, "{body}");
+    assert!(body.contains("\"awaiting_human\""), "{body}");
+    // Second concurrent request conflicts.
+    let (status, _) = request(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{sid}/takeover"),
+        agent,
+        Some(r#"{"reason":"login"}"#),
+    );
+    assert_eq!(status, 409);
+    // Session info shows the state.
+    let (status, body) = request(addr, "GET", &format!("/v1/sessions/{sid}"), agent, None);
+    assert_eq!(status, 200);
+    assert!(body.contains("\"awaiting_human\""), "{body}");
+
+    // The agent cannot self-approve or drive input; no token neither.
+    for (token, what) in [(agent, "agent complete"), (None, "anon complete")] {
+        let (status, _) = request(
+            addr,
+            "POST",
+            &format!("/v1/sessions/{sid}/takeover/complete"),
+            token,
+            Some(r#"{"outcome":"done"}"#),
+        );
+        assert_eq!(status, 403, "{what}");
+    }
+    let (status, _) = request(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{sid}/takeover/input"),
+        agent,
+        Some(&click),
+    );
+    assert_eq!(status, 403, "agent input");
+
+    // Agent waits in a thread; operator clicks the button and completes.
+    let waiter = {
+        let sid = sid.clone();
+        std::thread::spawn(move || {
+            request(
+                addr,
+                "POST",
+                &format!("/v1/sessions/{sid}/takeover/wait"),
+                agent,
+                Some(r#"{"timeout_ms":30000}"#),
+            )
+        })
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    for event in [
+        serde_json::json!({"event":{"type":"mousePressed","x":50,"y":40,"button":"left","clickCount":1}}),
+        serde_json::json!({"event":{"type":"mouseReleased","x":50,"y":40,"button":"left","clickCount":1}}),
+    ] {
+        let (status, body) = request(
+            addr,
+            "POST",
+            &format!("/v1/sessions/{sid}/takeover/input"),
+            operator,
+            Some(&event.to_string()),
+        );
+        assert_eq!(status, 200, "operator input: {body}");
+    }
+    // The click reached the page.
+    let (status, body) = request(
+        addr,
+        "GET",
+        &format!("/v1/sessions/{sid}/title"),
+        agent,
+        None,
+    );
+    assert_eq!(status, 200);
+    assert!(body.contains("clicked"), "human click landed: {body}");
+
+    let (status, body) = request(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{sid}/takeover/complete"),
+        operator,
+        Some(r#"{"outcome":"done","seq":1}"#),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"completed_by\":\"operator\""), "{body}");
+    let (status, body) = waiter.join().expect("waiter");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"done\""), "wait resumed: {body}");
+
+    // Audit + tab events carry who/reason, no input content.
+    let (status, body) = request(
+        addr,
+        "GET",
+        &format!("/v1/sessions/{sid}/takeover"),
+        operator,
+        None,
+    );
+    assert_eq!(status, 200);
+    assert!(
+        body.contains("\"audit\"") && body.contains("\"captcha\""),
+        "{body}"
+    );
+    assert!(body.contains("\"input_events\":2"), "{body}");
+    let (status, body) = request(
+        addr,
+        "GET",
+        &format!("/v1/sessions/{sid}/tab-events"),
+        agent,
+        None,
+    );
+    assert_eq!(status, 200);
+    assert!(body.contains("takeover_requested"), "{body}");
+    assert!(body.contains("takeover_completed"), "{body}");
+
+    // Timeout path: short request, wait returns timeout state.
+    let (status, _) = request(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{sid}/takeover"),
+        agent,
+        Some(r#"{"reason":"2fa","timeout_ms":300}"#),
+    );
+    assert_eq!(status, 201);
+    let (status, body) = request(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{sid}/takeover/wait"),
+        agent,
+        Some("{}"),
+    );
+    assert_eq!(status, 200);
+    assert!(body.contains("\"timeout\""), "{body}");
+    // Completing a timed-out request conflicts.
+    let (status, _) = request(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{sid}/takeover/complete"),
+        operator,
+        Some(r#"{"outcome":"done"}"#),
+    );
+    assert_eq!(status, 409);
+
+    let (status, _) = request(
+        addr,
+        "DELETE",
+        &format!("/v1/sessions/{sid}"),
+        operator,
+        None,
+    );
+    assert_eq!(status, 200);
+}

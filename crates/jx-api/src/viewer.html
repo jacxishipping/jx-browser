@@ -51,6 +51,12 @@
   .ok { color: #4ade80; } .err { color: #f87171; } .dim { color: #8b93a7; }
   #placeholder { color: #8b93a7; text-align: center; max-width: 480px; }
   #placeholder code { background: #171a21; padding: 2px 5px; border-radius: 4px; }
+  #takeover {
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+    padding: 10px 14px; background: #3a2a10; border-bottom: 1px solid #b45309; color: #fde68a;
+  }
+  #takeover .msg { flex: 1 1 280px; }
+  #stage.takeover-active { outline: 2px solid #b45309; cursor: crosshair; }
 </style>
 </head>
 <body>
@@ -85,6 +91,13 @@
   <button id="scrollUp" title="Scroll up">↑</button>
   <button id="scrollDown" title="Scroll down">↓</button>
 </div>
+<div id="takeover" hidden>
+  <strong>Human help requested</strong>
+  <span class="msg" id="takeoverMsg"></span>
+  <span id="takeoverMeta" class="dim"></span>
+  <button id="takeoverDone" class="primary">Done — resume agent</button>
+  <button id="takeoverCancel">Cancel</button>
+</div>
 <main>
   <div id="placeholder">
     Enter the API token, pick a session and press <code>Watch</code>.<br>
@@ -104,6 +117,8 @@
   const tokenEl = $("token"), sessionEl = $("session"), stage = $("stage");
   const statusEl = $("status"), framesEl = $("frames"), bytesEl = $("bytes"), fpsEl = $("fps");
   const placeholder = $("placeholder");
+  const takeoverEl = $("takeover"), takeoverMsg = $("takeoverMsg"), takeoverMeta = $("takeoverMeta");
+  let takeover = null; // active takeover info, or null
 
   let ws = null, frames = 0, bytes = 0, windowFrames = 0, windowStart = 0, objectUrl = null;
 
@@ -189,6 +204,70 @@
     };
   }
 
+  // ---- human takeover ----
+  // The agent pauses (captcha/login/2FA); the operator drives the page
+  // directly on the screencast and marks done. Input is forwarded only
+  // while a takeover is awaiting_human; the server enforces the same.
+  async function pollTakeover() {
+    const id = currentSession(), t = tokenEl.value.trim();
+    if (!id || !t) { takeover = null; renderTakeover(); return; }
+    try {
+      const res = await fetch(`/v1/sessions/${encodeURIComponent(id)}/takeover`, { headers: authHeaders() });
+      const data = await res.json().catch(() => ({}));
+      takeover = res.ok && data?.takeover?.status === "awaiting_human" ? data.takeover : null;
+    } catch { takeover = null; }
+    renderTakeover();
+  }
+  function renderTakeover() {
+    takeoverEl.hidden = !takeover;
+    stage.classList.toggle("takeover-active", !!takeover);
+    if (takeover) {
+      takeoverMsg.textContent = takeover.message || ("The agent needs help: " + takeover.reason);
+      const left = takeover.expires_at_ms ? Math.max(0, Math.round((takeover.expires_at_ms - Date.now()) / 1000)) : null;
+      takeoverMeta.textContent = takeover.reason + (left !== null ? ` · ${left}s left` : "") + " · click/type on the page";
+    }
+  }
+  setInterval(pollTakeover, 2000);
+
+  async function takeoverAct(path, body) {
+    const id = currentSession();
+    if (!id) return;
+    try {
+      const res = await fetch(`/v1/sessions/${encodeURIComponent(id)}/takeover/${path}`, {
+        method: "POST",
+        headers: { ...authHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify(body || {}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.error?.message || res.statusText);
+      if (path === "complete") { takeover = null; renderTakeover(); setStatus("takeover " + (body.outcome || "done"), "ok"); }
+    } catch (e) { setStatus("takeover " + path + " failed: " + e.message, "err"); }
+  }
+  $("takeoverDone").addEventListener("click", () => takeover && takeoverAct("complete", { outcome: "done", seq: takeover.seq }));
+  $("takeoverCancel").addEventListener("click", () => takeover && takeoverAct("complete", { outcome: "cancelled", seq: takeover.seq }));
+
+  function stageCoords(e) {
+    const r = stage.getBoundingClientRect();
+    if (!r.width || !r.height || !stage.naturalWidth) return null;
+    return {
+      x: Math.round((e.clientX - r.left) * stage.naturalWidth / r.width),
+      y: Math.round((e.clientY - r.top) * stage.naturalHeight / r.height),
+    };
+  }
+  const modifiers = (e) => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+  const sendInput = (event) => { if (takeover) takeoverAct("input", { event }); };
+  stage.addEventListener("mousedown", (e) => { const c = stageCoords(e); if (c && takeover) { e.preventDefault(); stage.focus(); sendInput({ type: "mousePressed", ...c, button: ["left","middle","right"][e.button] || "left", clickCount: e.detail || 1, modifiers: modifiers(e) }); } });
+  stage.addEventListener("mouseup", (e) => { const c = stageCoords(e); if (c && takeover) sendInput({ type: "mouseReleased", ...c, button: ["left","middle","right"][e.button] || "left", clickCount: e.detail || 1, modifiers: modifiers(e) }); });
+  stage.addEventListener("wheel", (e) => { const c = stageCoords(e); if (c && takeover) { e.preventDefault(); sendInput({ type: "mouseWheel", ...c, deltaX: e.deltaX, deltaY: e.deltaY, modifiers: modifiers(e) }); } }, { passive: false });
+  stage.tabIndex = 0;
+  stage.addEventListener("keydown", (e) => {
+    if (!takeover) return;
+    e.preventDefault();
+    sendInput({ type: "keyDown", key: e.key, code: e.code, modifiers: modifiers(e) });
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) sendInput({ type: "char", key: e.key, code: e.code, text: e.key, modifiers: modifiers(e) });
+  });
+  stage.addEventListener("keyup", (e) => { if (takeover) { e.preventDefault(); sendInput({ type: "keyUp", key: e.key, code: e.code, modifiers: modifiers(e) }); } });
+
   // ---- page controls ----
   const currentSession = () => sessionEl.value;
 
@@ -249,7 +328,7 @@
   $("press").addEventListener("click", () => act("press", { key: $("key").value.trim() || "Enter" }));
   $("scrollUp").addEventListener("click", () => act("scroll", { dy: -400 }));
   $("scrollDown").addEventListener("click", () => act("scroll", { dy: 400 }));
-  sessionEl.addEventListener("change", refreshUrl);
+  sessionEl.addEventListener("change", () => { refreshUrl(); pollTakeover(); });
 
   $("refresh").addEventListener("click", loadSessions);
   $("watch").addEventListener("click", watch);

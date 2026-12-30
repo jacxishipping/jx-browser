@@ -79,6 +79,11 @@ asks for the token itself and talks to the same API.
 | POST | `/v1/sessions/{id}/popups/wait` | `{"since_seq"?, "url_pattern"?, "timeout_ms"?}` — wait for and adopt the next popup |
 | POST | `/v1/sessions/{id}/popup-policy` | `{"policy": "allow\|auto_close"}` |
 | GET | `/v1/sessions/{id}/tab-events` | Bounded tab lifecycle event log |
+| POST | `/v1/sessions/{id}/takeover` | `{"reason": "captcha\|login\|2fa\|other", "message"?, "timeout_ms"?}` — agent requests a human (INTERACT); 409 while one is already awaiting |
+| GET | `/v1/sessions/{id}/takeover` | Takeover state + audit trail |
+| POST | `/v1/sessions/{id}/takeover/wait` | `{"timeout_ms"?}` — block until done/cancelled/timeout (bound returns awaiting state) |
+| POST | `/v1/sessions/{id}/takeover/input` | `{"event": {...}}` — human mouse/keyboard event; **operator token or ADMIN-ceiling scoped token only**, only while `awaiting_human` |
+| POST | `/v1/sessions/{id}/takeover/complete` | `{"outcome": "done\|cancelled", "seq"?}` — human marks finished; same operator/ADMIN rule |
 | GET | `/v1/sessions/{id}/permissions` | Browser permissions set in this session |
 | POST | `/v1/sessions/{id}/permissions` | `{"permission", "setting": "granted\|denied\|prompt", "origin"?}` (ADMIN) |
 | DELETE | `/v1/sessions/{id}/permissions` | Reset all DevTools-set permissions (ADMIN) |

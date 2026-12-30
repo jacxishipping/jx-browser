@@ -705,6 +705,95 @@ impl Api {
                 _ => Ok(method_not_allowed("GET")),
             },
 
+            // Human-in-the-loop takeover. Agent side: request + wait +
+            // state (owner rules). Human side: input + complete
+            // (operator/ADMIN-scoped only, see human_session).
+            ["v1", "sessions", id, "takeover"] => match req.method.as_str() {
+                "GET" => {
+                    let handle = if Self::is_human_principal(&principal) {
+                        self.human_session(id, &principal, &agent)?.0
+                    } else {
+                        self.session(id, Operation::GetTakeover, &agent)?
+                    };
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    Ok(Response::json(200, &s.takeover_state()))
+                }
+                "POST" => {
+                    let reason = required_str(&body, "reason")?;
+                    let message = body
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let timeout = jx_session::takeover::validate_timeout(
+                        body.get("timeout_ms").and_then(Value::as_u64),
+                    )?;
+                    let handle = self.session(id, Operation::RequestHuman, &agent)?;
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    let out = s.request_human(&reason, &message, timeout, &agent)?;
+                    self.events.publish(json!({
+                        "event": "takeover.requested", "session_id": id, "reason": reason,
+                    }));
+                    Ok(Response::json(201, &out))
+                }
+                _ => Ok(method_not_allowed("GET, POST")),
+            },
+
+            ["v1", "sessions", id, "takeover", "wait"] => {
+                if req.method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let wait = match body.get("timeout_ms").and_then(Value::as_u64) {
+                    Some(ms) => Some(jx_session::takeover::validate_timeout(Some(ms))?),
+                    None => None,
+                };
+                let handle = self.session(id, Operation::GetTakeover, &agent)?;
+                // Wait on the shared state, NOT holding the session
+                // lock: human input/completion need it meanwhile.
+                let takeover = {
+                    let s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    s.takeover_handle()
+                };
+                let (info, expired) = takeover.wait(wait)?;
+                {
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    s.note_takeover_wait(&info, expired);
+                }
+                Ok(Response::json(200, &json!({ "takeover": info })))
+            }
+
+            ["v1", "sessions", id, "takeover", "complete"] => {
+                if req.method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let outcome = body
+                    .get("outcome")
+                    .and_then(Value::as_str)
+                    .unwrap_or("done")
+                    .to_string();
+                let seq = body.get("seq").and_then(Value::as_u64);
+                let (handle, who) = self.human_session(id, &principal, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let out = s.complete_human(&outcome, &who, seq)?;
+                self.events.publish(json!({
+                    "event": "takeover.completed", "session_id": id, "outcome": outcome,
+                }));
+                Ok(Response::json(200, &out))
+            }
+
+            ["v1", "sessions", id, "takeover", "input"] => {
+                if req.method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let event = body
+                    .get("event")
+                    .cloned()
+                    .ok_or_else(|| JxError::invalid_argument("missing object field `event`"))?;
+                let (handle, _who) = self.human_session(id, &principal, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(Response::json(200, &s.human_input(&event)?))
+            }
+
             ["v1", "sessions", id, "click"] => {
                 let loc = parse_locator(&body)?;
                 let frame_id = body
@@ -1412,6 +1501,55 @@ impl Api {
         self.browser.get(&sid, agent, op)
     }
 
+    /// Human-operator surface (takeover input/completion): only the
+    /// operator token, or a scoped token whose ceiling is ADMIN, may
+    /// drive/complete a takeover. A scoped agent token below ADMIN
+    /// cannot self-approve its own request. Returns the audit name.
+    fn human_session(
+        &self,
+        id: &str,
+        principal: &Principal,
+        agent: &str,
+    ) -> JxResult<(SessionHandle, String)> {
+        let who = match principal {
+            Principal::Operator => {
+                if agent == "api-client" {
+                    "operator".to_string()
+                } else {
+                    agent.to_string()
+                }
+            }
+            Principal::Scoped(t) if principal.ceiling() == Permission::Admin => t.name.clone(),
+            Principal::Scoped(_) => {
+                return Err(JxError::permission_denied(
+                    "takeover input/completion requires the operator token or a scoped token with an ADMIN ceiling; an agent cannot approve its own takeover",
+                ));
+            }
+        };
+        let sid = parse_session_id(id)?;
+        Ok((self.browser.get_human(&sid)?, who))
+    }
+
+    pub(crate) fn principal_is_human(principal: &Principal) -> bool {
+        Self::is_human_principal(principal)
+    }
+
+    /// Viewer screencast: the operator (or ADMIN-scoped human) may
+    /// watch any session — that is the takeover surface — while an
+    /// agent principal stays under owner rules.
+    fn screencast_session(&self, id: &str, agent: &str, human: bool) -> JxResult<SessionHandle> {
+        if human {
+            let sid = parse_session_id(id)?;
+            self.browser.get_human(&sid)
+        } else {
+            self.session(id, Operation::Screenshot, agent)
+        }
+    }
+
+    fn is_human_principal(principal: &Principal) -> bool {
+        principal.is_operator() || principal.ceiling() == Permission::Admin
+    }
+
     fn ensure_cdp_enabled(&self) -> JxResult<()> {
         if self.cdp_enabled {
             Ok(())
@@ -1573,16 +1711,18 @@ impl Api {
     }
 
     /// Start a live screencast for a session's active page.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_screencast(
         &self,
         id: &str,
         agent: &str,
+        human: bool,
         format: &str,
         quality: u8,
         max_width: u32,
         max_height: u32,
     ) -> JxResult<()> {
-        let handle = self.session(id, Operation::Screenshot, agent)?;
+        let handle = self.screencast_session(id, agent, human)?;
         let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
         s.active()?
             .start_screencast(format, quality, max_width, max_height, 1)
@@ -1593,9 +1733,10 @@ impl Api {
         &self,
         id: &str,
         agent: &str,
+        human: bool,
         timeout: std::time::Duration,
     ) -> JxResult<Option<jx_session::page::ScreencastFrame>> {
-        let handle = self.session(id, Operation::Screenshot, agent)?;
+        let handle = self.screencast_session(id, agent, human)?;
         let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
         let page = s.active()?;
         match page.screencast_frame(timeout)? {
@@ -1608,8 +1749,8 @@ impl Api {
     }
 
     /// Stop a session's screencast.
-    pub(crate) fn stop_screencast(&self, id: &str, agent: &str) -> JxResult<()> {
-        let handle = self.session(id, Operation::Screenshot, agent)?;
+    pub(crate) fn stop_screencast(&self, id: &str, agent: &str, human: bool) -> JxResult<()> {
+        let handle = self.screencast_session(id, agent, human)?;
         let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
         s.active()?.stop_screencast()
     }

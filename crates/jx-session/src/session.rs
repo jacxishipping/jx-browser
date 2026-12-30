@@ -221,6 +221,9 @@ pub struct Session {
     pub tab_events_dropped: u64,
     /// DevTools-set browser permissions (see `crate::tabs`).
     pub permissions: crate::tabs::PermissionRecord,
+    /// Human-in-the-loop takeover state (shared so waiting does not
+    /// hold the session lock; see `crate::takeover`).
+    pub takeover: std::sync::Arc<crate::takeover::Takeover>,
 }
 
 /// Maximum tabs per session. Each tab is a renderer; uncapped tab
@@ -320,6 +323,7 @@ impl Session {
             tab_events: Vec::new(),
             tab_events_dropped: 0,
             permissions: Default::default(),
+            takeover: Default::default(),
         };
         session.new_page_with(&opts)?;
         session.start_tab_watcher();
@@ -412,6 +416,7 @@ impl Session {
             tab_events: Vec::new(),
             tab_events_dropped: 0,
             permissions: Default::default(),
+            takeover: Default::default(),
         };
         session.attach_target(&opts, &target_id)?;
         session.start_tab_watcher();
@@ -998,6 +1003,7 @@ impl Session {
                 .unwrap_or(0),
             tabs,
             suspended: self.suspended,
+            takeover: self.takeover.info().0,
         }
     }
 

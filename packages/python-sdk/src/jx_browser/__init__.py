@@ -203,11 +203,18 @@ class JXBrowser:
         profile: Optional[str] = None,
         isolation: Optional[str] = None,
         emulation: Optional[dict[str, Any]] = None,
+        viewer_addr: Optional[str] = None,
         command: str = "jx-browser",
         args: Optional[list[str]] = None,
         env: Optional[dict[str, str]] = None,
     ) -> "JXBrowser":
-        """Start the MCP server and open a first session."""
+        """Start the MCP server and open a first session.
+
+        viewer_addr also serves REST/viewer inside the MCP process
+        sharing the same sessions, so a human can take over
+        (captcha/login/2FA); token via env JX_API_TOKEN."""
+        if args is None and viewer_addr:
+            args = ["mcp", "start", "--viewer-addr", viewer_addr]
         client = McpClient(command, args, env)
         client.initialize()
         browser = cls(
@@ -334,6 +341,33 @@ class Session:
     def tab_events(self) -> dict[str, Any]:
         """Bounded tab lifecycle event log."""
         return _json_of(self._call("browser_tab_events"))
+
+    def request_human(
+        self,
+        reason: str,
+        message: Optional[str] = None,
+        timeout_ms: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Pause and ask a human to take over (captcha/login/2fa/other).
+        The operator drives the page in the authenticated viewer and
+        marks done; then wait_for_human(). Requires the viewer:
+        launch with viewer_addr, or use the serve process."""
+        args: dict[str, Any] = {"reason": reason}
+        if message is not None:
+            args["message"] = message
+        if timeout_ms is not None:
+            args["timeout_ms"] = timeout_ms
+        return _json_of(self._call("browser_request_human", args))
+
+    def wait_for_human(self, timeout_ms: Optional[int] = None) -> dict[str, Any]:
+        """Block until the human completes/cancels or the request
+        times out. timeout_ms bounds this wait only."""
+        args = {"timeout_ms": timeout_ms} if timeout_ms else {}
+        return _json_of(self._call("browser_wait_for_human", args))
+
+    def takeover_state(self) -> dict[str, Any]:
+        """Takeover state + audit trail (never input content)."""
+        return _json_of(self._call("browser_get_takeover"))
 
     def set_permission(
         self, permission: str, setting: str, origin: Optional[str] = None

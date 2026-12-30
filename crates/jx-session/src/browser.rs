@@ -132,6 +132,22 @@ pub struct Browser {
     closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Cloning shares the session registry (all state is behind Arcs):
+/// the MCP server uses this to run the REST/viewer surface in the
+/// same process, so a human can take over MCP-launched sessions.
+impl Clone for Browser {
+    fn clone(&self) -> Self {
+        Self {
+            handle: self.handle.clone(),
+            registry: Arc::clone(&self.registry),
+            warm: Arc::clone(&self.warm),
+            shared: Arc::clone(&self.shared),
+            controller: self.controller.clone(),
+            closed: Arc::clone(&self.closed),
+        }
+    }
+}
+
 impl std::fmt::Debug for Browser {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Browser")
@@ -740,6 +756,31 @@ impl Browser {
                 op,
             };
             guard.authorize(&req, &grant, id.as_str())?;
+            session.touch();
+        }
+        Ok(handle)
+    }
+
+    /// Fetch a session for the human operator surface (takeover
+    /// input/completion). Bypasses owner/grant checks: the caller
+    /// (API layer) must already have authenticated an operator token
+    /// or a scoped token with an ADMIN ceiling. Never expose this to
+    /// agent surfaces — an agent must not approve its own takeover.
+    pub fn get_human(&self, id: &SessionId) -> JxResult<SessionHandle> {
+        let handle = self
+            .handle_of(id)
+            .ok_or_else(|| jx_core::JxError::not_found(format!("no session {id}")))?;
+        {
+            let mut session = lock(&handle);
+            if !session.process.is_alive() {
+                drop(session);
+                lock(&self.registry).sessions.remove(id);
+                return Err(jx_core::JxError::new(
+                    jx_core::ErrorKind::BrowserUnavailable,
+                    format!("session {id} browser process has exited; launch a new session"),
+                ));
+            }
+            session.resume()?;
             session.touch();
         }
         Ok(handle)

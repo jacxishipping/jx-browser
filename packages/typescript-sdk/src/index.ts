@@ -64,6 +64,10 @@ import type {
   ScreenshotOptions,
   SessionInfo,
   TabEventsResult,
+  RequestHumanOptions,
+  TakeoverReason,
+  TakeoverResult,
+  TakeoverStateResult,
   TabInfo,
   UploadOutcome,
   WaitForSelectorOptions,
@@ -134,6 +138,10 @@ export interface LaunchOptions {
   isolation?: "process" | "context";
   /** Test emulation applied at launch (viewport/locale/timezone/geolocation/user agent). */
   emulation?: EmulationOptions;
+  /** Also serve REST/viewer on this address inside the MCP process,
+   * sharing the same sessions, so a human can take over (captcha/
+   * login/2FA). Token via env JX_API_TOKEN. E.g. "127.0.0.1:8080". */
+  viewerAddr?: string;
   /** Override the command that starts the MCP server. */
   command?: string;
   args?: string[];
@@ -296,7 +304,7 @@ export class JXBrowser {
    * `command` defaults to `jx-browser` with `mcp start`.
    */
   static async launch(options: LaunchOptions = {}): Promise<JXBrowser> {
-    const client = new McpClient(options.command ?? "jx-browser", options.args ?? ["mcp", "start"], options.env);
+    const client = new McpClient(options.command ?? "jx-browser", options.args ?? ["mcp", "start", ...(options.viewerAddr ? ["--viewer-addr", options.viewerAddr] : [])], options.env);
     await client.initialize();
     const browser = new JXBrowser(client, {
       ...(options.mode ? { mode: options.mode } : {}),
@@ -445,6 +453,25 @@ export class Session {
   /** Bounded tab lifecycle event log. */
   async tabEvents(): Promise<TabEventsResult> {
     return jsonOf(await this.call("browser_tab_events"));
+  }
+
+  /** Pause and ask a human to take over (captcha/login/2FA/other).
+   * The operator drives the page in the authenticated viewer and
+   * marks done; then await waitForHuman(). Requires the viewer:
+   * launch with viewerAddr, or use the serve process. */
+  async requestHuman(reason: TakeoverReason, options: RequestHumanOptions = {}): Promise<TakeoverResult> {
+    return jsonOf(await this.call("browser_request_human", { reason, ...options }));
+  }
+
+  /** Block until the human completes/cancels or the request times
+   * out. timeout_ms bounds this wait only (returns awaiting state). */
+  async waitForHuman(timeoutMs?: number): Promise<TakeoverResult> {
+    return jsonOf(await this.call("browser_wait_for_human", timeoutMs ? { timeout_ms: timeoutMs } : {}));
+  }
+
+  /** Takeover state + audit trail (never input content). */
+  async takeoverState(): Promise<TakeoverStateResult> {
+    return jsonOf(await this.call("browser_get_takeover"));
   }
 
   /** Grant/deny/prompt a browser permission (geolocation,

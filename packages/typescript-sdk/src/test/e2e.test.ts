@@ -447,6 +447,14 @@ test("actions, waits, dialogs, downloads, emulation, cookies, routes, page error
     );
     await session.resetPermissions();
     assert.deepEqual((await session.listPermissions()).permissions, []);
+
+    // Human takeover (agent side): request, bounded wait, timeout.
+    const req = await session.requestHuman("captcha", { message: "solve", timeout_ms: 400 });
+    assert.equal(req.takeover.status, "awaiting_human");
+    assert.equal((await session.takeoverState()).takeover.reason, "captcha");
+    assert.equal((await session.waitForHuman(50)).takeover.status, "awaiting_human");
+    assert.equal((await session.waitForHuman()).takeover.status, "timeout");
+    assert.equal((await session.takeoverState()).audit.length, 1);
   } finally {
     await browser.close();
     page.close();

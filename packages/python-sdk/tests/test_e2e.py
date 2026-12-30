@@ -430,3 +430,11 @@ def test_actions_waits_dialogs_downloads_emulation_cookies_routes_errors(
     )
     session.reset_permissions()
     assert session.list_permissions()["permissions"] == []
+
+    # Human takeover (agent side): request, bounded wait, timeout.
+    req = session.request_human("captcha", message="solve", timeout_ms=400)
+    assert req["takeover"]["status"] == "awaiting_human", req
+    assert session.takeover_state()["takeover"]["reason"] == "captcha"
+    assert session.wait_for_human(50)["takeover"]["status"] == "awaiting_human"
+    assert session.wait_for_human()["takeover"]["status"] == "timeout"
+    assert len(session.takeover_state()["audit"]) == 1

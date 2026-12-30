@@ -234,12 +234,13 @@ fn handle_screencast_socket(
     api: Arc<Api>,
     session_id: String,
 ) -> JxResult<()> {
-    {
-        if let Err(e) = api.authorize(&req) {
+    let human = match api.authorize(&req) {
+        Ok(principal) => crate::router::Api::principal_is_human(&principal),
+        Err(e) => {
             let _ = crate::http::Response::from_jx(&e).write(&mut writer, false, false);
             return Ok(());
         }
-    }
+    };
     let resp = match ws::upgrade_response(&req) {
         Ok(resp) => resp,
         Err(e) => {
@@ -257,7 +258,7 @@ fn handle_screencast_socket(
 
     // Start the stream; report a failure as a text frame and close.
     {
-        if let Err(e) = api.start_screencast(&session_id, &agent, "jpeg", 60, 1280, 800) {
+        if let Err(e) = api.start_screencast(&session_id, &agent, human, "jpeg", 60, 1280, 800) {
             let _ = ws::write_text(
                 &mut writer,
                 &json!({ "event": "error", "message": e.to_string() }).to_string(),
@@ -285,7 +286,7 @@ fn handle_screencast_socket(
             }
 
             let frame = api
-                .next_screencast_frame(&session_id, &agent, Duration::from_millis(150))
+                .next_screencast_frame(&session_id, &agent, human, Duration::from_millis(150))
                 .unwrap_or(None);
             if let Some(frame) = frame {
                 let bytes = jx_session::page::base64_decode(&frame.data)?;
@@ -294,7 +295,7 @@ fn handle_screencast_socket(
         }
     })();
 
-    let _ = api.stop_screencast(&session_id, &agent);
+    let _ = api.stop_screencast(&session_id, &agent, human);
     let _ = ws::write_close(&mut writer);
     result
 }

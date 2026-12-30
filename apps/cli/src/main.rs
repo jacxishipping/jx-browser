@@ -26,7 +26,11 @@ COMMANDS:
   extract <url> [--text|--links|--interactive]
                             Navigate and print text (default), links or interactive elements
   benchmark [--json <file>] Run the local benchmark suite against this host's Chromium
-  mcp start                 Serve the MCP tool server over stdio
+  mcp start [--viewer-addr <ip:port>]
+                            Serve the MCP tool server over stdio; with
+                            --viewer-addr also serve REST/viewer on that
+                            address sharing the same sessions (human
+                            takeover; token via JX_API_TOKEN)
   serve [--addr <ip:port>]   Serve the REST/WebSocket API (token via --token or
                             JX_API_TOKEN; loopback without a token)
   config                    Print the effective configuration
@@ -197,13 +201,45 @@ fn run(args: &[String]) -> JxResult<ExitCode> {
         "serve" => serve(&args[1..]),
         "mcp" => match args.get(1).map(String::as_str) {
             Some("start") => {
+                validate_flags(&args[2..], &["--viewer-addr"], &[])?;
                 // Before any spawn: SIGTERM (container/systemd stop) must
                 // shut Chromium down, not orphan it.
                 install_shutdown_handlers();
-                mcp::serve_stdio().map(|_| ExitCode::SUCCESS)
+                let viewer = match option(&args[2..], "--viewer-addr") {
+                    Some(addr_text) => {
+                        let addr: std::net::SocketAddr = addr_text.parse().map_err(|_| {
+                            jx_core::JxError::invalid_argument(format!(
+                                "invalid --viewer-addr {addr_text}; expected ip:port"
+                            ))
+                        })?;
+                        let token = std::env::var("JX_API_TOKEN")
+                            .ok()
+                            .filter(|t| !t.trim().is_empty());
+                        if token.is_none() && !addr.ip().is_loopback() {
+                            return Err(jx_core::JxError::invalid_argument(
+                                "refusing to serve the viewer on a non-loopback address without a token; set JX_API_TOKEN",
+                            ));
+                        }
+                        if token.is_none() {
+                            jx_core::log::warn(
+                                "jx-browser",
+                                "viewer without JX_API_TOKEN: any local process is the operator and can take over sessions; set JX_API_TOKEN",
+                            );
+                        }
+                        let cfg = load_config()?;
+                        Some(mcp::ViewerConfig {
+                            addr,
+                            token,
+                            api_tokens: cfg.api_tokens.clone(),
+                            cdp_endpoint_enabled: cfg.cdp_endpoint_enabled,
+                        })
+                    }
+                    None => None,
+                };
+                mcp::serve_stdio(viewer).map(|_| ExitCode::SUCCESS)
             }
             _ => Err(jx_core::JxError::invalid_argument(
-                "usage: jx-browser mcp start",
+                "usage: jx-browser mcp start [--viewer-addr <ip:port>]",
             )),
         },
         other => Err(jx_core::JxError::invalid_argument(format!(
