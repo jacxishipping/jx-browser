@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Payment Frame</title></head>
+<body>
+<h2>Payment details</h2>
+<label for="card">Card number</label>
+<input id="card" placeholder="4242 4242 4242 4242">
+<button id="pay">Pay now</button>
+<div id="frame-status" role="status"></div>
+<script>
+document.getElementById('pay').addEventListener('click', () => {
+  document.getElementById('frame-status').textContent =
+    'paid:' + document.getElementById('card').value;
+});
+</script>
+</body></html>

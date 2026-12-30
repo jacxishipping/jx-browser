@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Corpus Heavy DOM</title>
+<style>li{padding:2px}.meta{color:#666}</style></head>
+<body>
+<header><nav>
+  <a href="#a">Alpha</a> <a href="#b">Beta</a> <a href="#c">Gamma</a>
+  <label for="filter">Filter products</label>
+  <input id="filter" placeholder="Filter…">
+</nav></header>
+<h1>Product catalogue</h1>
+<ul id="products"></ul>
+<div id="status" role="status"></div>
+<script>
+// 2500 rows x (link + button) = 5000 interactive elements plus
+// non-interactive spans: past the 2000-element snapshot cap, with
+// long same-tag sibling lists (the cssPath worst case). No ids or
+// testids on rows, like a server-rendered catalogue.
+const ul = document.getElementById('products');
+const frag = document.createDocumentFragment();
+for (let i = 0; i < 2500; i++) {
+  const li = document.createElement('li');
+  li.innerHTML =
+    `<a href="#p${i}">Product ${i}</a> <span class="meta">SKU-${10000 + i} in stock</span> ` +
+    `<button class="add" data-i="${i}">Add product ${i} to cart</button>`;
+  frag.appendChild(li);
+}
+ul.appendChild(frag);
+ul.addEventListener('click', (e) => {
+  if (e.target.classList.contains('add')) {
+    document.getElementById('status').textContent = 'added:' + e.target.dataset.i;
+  }
+});
+</script>
+</body></html>
