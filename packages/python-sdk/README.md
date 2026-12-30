@@ -2,8 +2,10 @@
 
 Python SDK for [JX Browser](https://github.com/jacxishipping/jx-browser),
 the agent-native Chromium runtime. The SDK spawns `jx-browser mcp start`
-(or a command you provide) and speaks MCP over stdio; all browser logic
-runs in the Rust engine.
+and speaks MCP over stdio, or connects to a running server's remote
+MCP endpoint (`JXBrowser.connect("http://127.0.0.1:8080/mcp", token=...)`,
+Streamable HTTP, REST bearer auth); all browser logic runs in the
+Rust engine.
 
 ```python
 from jx_browser import JXBrowser
@@ -14,9 +16,10 @@ with JXBrowser.launch(owner="my-agent", permission="NETWORK") as browser:
     print(session.text())
 ```
 
-Requires Python 3.10+ and the `jx-browser` binary on PATH, plus a
-Chromium-compatible browser for the engine to drive
-(`jx-browser doctor` checks). Apache-2.0.
+Requires Python 3.10+ and, for `launch`, the `jx-browser` binary on
+PATH, plus a Chromium-compatible browser for the engine to drive
+(`jx-browser doctor` checks). `connect` needs only a running
+server. Apache-2.0.
 
 ## Session methods
 

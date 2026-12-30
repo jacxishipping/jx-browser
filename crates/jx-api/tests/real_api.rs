@@ -1572,3 +1572,399 @@ fn hardening_rate_limit_audit_and_live_revocation() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Remote MCP (Streamable HTTP) against real Chromium: lifecycle,
+/// session ids, scoped confinement identical to REST, origin/auth
+/// rejection, SSE answer shape, rate limiting, disabled flag.
+#[test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "session info CDP round trip hangs on Windows"
+)]
+fn remote_mcp_streamable_http() {
+    let Some(b) = browser("remote-mcp") else {
+        return;
+    };
+    let scoped = jx_core::ApiTokenConfig {
+        name: "agent-a".into(),
+        token_sha256: jx_api::auth::sha256_hex(b"scoped-secret"),
+        permission: "READ".into(),
+        max_sessions: Some(1),
+        allowed_domains: vec![],
+        session_ttl_seconds: Some(600),
+        max_actions_per_session: None,
+        max_snapshot_bytes_per_session: None,
+        rate_limit_per_minute: None,
+        rate_limit_burst: None,
+    };
+    let server = start_server_tokens(b, Some(TOKEN), vec![scoped]);
+    let addr = server.addr;
+
+    // One MCP POST; returns (status, raw response).
+    let mcp = |token: Option<&str>, session: Option<&str>, extra: &str, body: &str| {
+        let mut headers = String::from("Accept: application/json, text/event-stream\r\n");
+        if let Some(s) = session {
+            headers.push_str(&format!("Mcp-Session-Id: {s}\r\n"));
+            headers.push_str("MCP-Protocol-Version: 2025-06-18\r\n");
+        }
+        headers.push_str(extra);
+        request_headers(addr, "POST", "/mcp", token, &headers, Some(body))
+    };
+    let body_of = |raw: &str| {
+        raw.split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default()
+    };
+    let session_of = |raw: &str| {
+        raw.lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("mcp-session-id:"))
+            .and_then(|l| l.split_once(':'))
+            .map(|(_, v)| v.trim().to_string())
+            .expect("Mcp-Session-Id header")
+    };
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#;
+    let initialized = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+
+    // Unauthenticated: 401 + bearer challenge (not REST's 403).
+    let (status, raw) = mcp(None, None, "", init);
+    assert_eq!(status, 401, "{raw}");
+    assert!(
+        raw.to_ascii_lowercase()
+            .contains("www-authenticate: bearer"),
+        "{raw}"
+    );
+    let (status, _) = mcp(Some("wrong"), None, "", init);
+    assert_eq!(status, 401);
+
+    // DNS-rebinding protection: a foreign Origin is refused.
+    let (status, raw) = mcp(Some(TOKEN), None, "Origin: https://evil.example\r\n", init);
+    assert_eq!(status, 403, "{raw}");
+
+    // Operator initialize issues a session id.
+    let (status, raw) = mcp(Some(TOKEN), None, "", init);
+    assert_eq!(status, 200, "{raw}");
+    assert!(
+        body_of(&raw).contains("\"protocolVersion\":\"2025-06-18\""),
+        "{raw}"
+    );
+    let op_session = session_of(&raw);
+
+    // Requests before notifications/initialized are refused; ping is not.
+    let (status, _) = mcp(
+        Some(TOKEN),
+        Some(&op_session),
+        "",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+    );
+    assert_eq!(status, 400);
+    let (status, raw) = mcp(
+        Some(TOKEN),
+        Some(&op_session),
+        "",
+        r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+    );
+    assert_eq!(status, 200, "{raw}");
+
+    let (status, _) = mcp(Some(TOKEN), Some(&op_session), "", initialized);
+    assert_eq!(status, 202);
+
+    // tools/list: the full catalog.
+    let (status, raw) = mcp(
+        Some(TOKEN),
+        Some(&op_session),
+        "",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+    );
+    assert_eq!(status, 200, "{raw}");
+    let listed: serde_json::Value = serde_json::from_str(&body_of(&raw)).unwrap();
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 97);
+
+    // Batching was removed in 2025-06-18.
+    let (status, raw) = mcp(Some(TOKEN), Some(&op_session), "", "[]");
+    assert_eq!(status, 400, "{raw}");
+    assert!(body_of(&raw).contains("batching"), "{raw}");
+
+    // Unsupported protocol-version header.
+    let (status, _) = request_headers(
+        addr,
+        "POST",
+        "/mcp",
+        Some(TOKEN),
+        &format!("Mcp-Session-Id: {op_session}\r\nMCP-Protocol-Version: 1999-01-01\r\n"),
+        Some(r#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#),
+    );
+    assert_eq!(status, 400);
+
+    // No standalone SSE stream is offered.
+    let (status, _) = request_headers(
+        addr,
+        "GET",
+        "/mcp",
+        Some(TOKEN),
+        "Accept: text/event-stream\r\n",
+        None,
+    );
+    assert_eq!(status, 405);
+
+    // SSE-only Accept gets a single-event stream answer.
+    let (status, raw) = request_headers(
+        addr,
+        "POST",
+        "/mcp",
+        Some(TOKEN),
+        &format!(
+            "Accept: text/event-stream\r\nMcp-Session-Id: {op_session}\r\nMCP-Protocol-Version: 2025-06-18\r\n"
+        ),
+        Some(r#"{"jsonrpc":"2.0","id":5,"method":"ping"}"#),
+    );
+    assert_eq!(status, 200, "{raw}");
+    assert!(raw.contains("text/event-stream"), "{raw}");
+    assert!(body_of(&raw).starts_with("event: message\ndata: "), "{raw}");
+
+    // Full tool flow: launch, navigate, snapshot, close.
+    let call = |token: &str, session: &str, id: u64, name: &str, args: serde_json::Value| {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": name, "arguments": args },
+        })
+        .to_string();
+        let (status, raw) = mcp(Some(token), Some(session), "", &body);
+        assert_eq!(status, 200, "{name}: {raw}");
+        serde_json::from_str::<serde_json::Value>(&body_of(&raw)).unwrap()
+    };
+    let text_of = |v: &serde_json::Value| {
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let launched = call(
+        TOKEN,
+        &op_session,
+        6,
+        "browser_launch",
+        serde_json::json!({ "permission": "ADMIN" }),
+    );
+    let sid: serde_json::Value = serde_json::from_str(&text_of(&launched)).unwrap();
+    let sid = sid["session_id"].as_str().unwrap().to_string();
+    let nav = call(
+        TOKEN,
+        &op_session,
+        7,
+        "browser_navigate",
+        serde_json::json!({ "session_id": sid, "url": "data:text/html,<title>Remote</title><h1>Hello remote</h1><button>Go</button>" }),
+    );
+    assert!(text_of(&nav).contains("Remote"), "{nav}");
+    let snap = call(
+        TOKEN,
+        &op_session,
+        8,
+        "browser_get_compact_page",
+        serde_json::json!({ "session_id": sid }),
+    );
+    assert!(text_of(&snap).contains("Go"), "{snap}");
+    let closed = call(
+        TOKEN,
+        &op_session,
+        9,
+        "browser_close",
+        serde_json::json!({ "session_id": sid }),
+    );
+    assert_eq!(closed["result"]["isError"], false, "{closed}");
+
+    // DELETE terminates; reuse answers 404 (re-initialize).
+    let (status, _) = request_headers(
+        addr,
+        "DELETE",
+        "/mcp",
+        Some(TOKEN),
+        &format!("Mcp-Session-Id: {op_session}\r\n"),
+        None,
+    );
+    assert_eq!(status, 204);
+    let (status, _) = mcp(
+        Some(TOKEN),
+        Some(&op_session),
+        "",
+        r#"{"jsonrpc":"2.0","id":10,"method":"ping"}"#,
+    );
+    assert_eq!(status, 404);
+
+    // Scoped token: same confinement as REST.
+    let (status, raw) = mcp(Some("scoped-secret"), None, "", init);
+    assert_eq!(status, 200, "{raw}");
+    let scoped_session = session_of(&raw);
+    let (status, _) = mcp(
+        Some("scoped-secret"),
+        Some(&scoped_session),
+        "",
+        initialized,
+    );
+    assert_eq!(status, 202);
+    // Ceiling: READ token cannot launch ADMIN.
+    let denied = call(
+        "scoped-secret",
+        &scoped_session,
+        11,
+        "browser_launch",
+        serde_json::json!({ "permission": "ADMIN" }),
+    );
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert!(text_of(&denied).contains("ceiling"), "{denied}");
+    // Owner forcing: cannot launch for another owner.
+    let denied = call(
+        "scoped-secret",
+        &scoped_session,
+        12,
+        "browser_launch",
+        serde_json::json!({ "owner": "agent-b", "permission": "READ" }),
+    );
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    // Admin tools are gated like REST /v1/admin/*.
+    let denied = call(
+        "scoped-secret",
+        &scoped_session,
+        13,
+        "browser_get_audit_log",
+        serde_json::json!({}),
+    );
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    // Within scope: READ session, owned by the token name.
+    let launched = call(
+        "scoped-secret",
+        &scoped_session,
+        14,
+        "browser_launch",
+        serde_json::json!({ "permission": "READ" }),
+    );
+    assert_eq!(launched["result"]["isError"], false, "{launched}");
+    let scoped_sid: serde_json::Value = serde_json::from_str(&text_of(&launched)).unwrap();
+    let scoped_sid = scoped_sid["session_id"].as_str().unwrap().to_string();
+    // Session quota: max_sessions=1.
+    let denied = call(
+        "scoped-secret",
+        &scoped_session,
+        15,
+        "browser_launch",
+        serde_json::json!({ "permission": "READ" }),
+    );
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert!(text_of(&denied).contains("quota"), "{denied}");
+    // Status lists only its own sessions.
+    let status_all = call(
+        "scoped-secret",
+        &scoped_session,
+        16,
+        "browser_get_status",
+        serde_json::json!({}),
+    );
+    let listed: serde_json::Value = serde_json::from_str(&text_of(&status_all)).unwrap();
+    let owners: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["owner"].as_str())
+        .collect();
+    assert_eq!(owners, vec!["agent-a"], "{listed}");
+    // Another principal cannot ride this MCP session id.
+    let (status, _) = mcp(
+        Some(TOKEN),
+        Some(&scoped_session),
+        "",
+        r#"{"jsonrpc":"2.0","id":17,"method":"ping"}"#,
+    );
+    assert_eq!(status, 404);
+    // Close needs ManageSession (ADMIN); a READ session cannot close
+    // itself — the operator closes it, as over REST.
+    let (status, _) = request(
+        addr,
+        "DELETE",
+        &format!("/v1/sessions/{scoped_sid}"),
+        Some(TOKEN),
+        None,
+    );
+    assert_eq!(status, 200);
+
+    // Audit covers the remote surface, content-free.
+    let (status, body) = request(addr, "GET", "/v1/admin/audit?limit=200", Some(TOKEN), None);
+    assert_eq!(status, 200);
+    assert!(body.contains("mcp-http"), "{body}");
+    assert!(body.contains("browser_launch"), "{body}");
+    assert!(!body.contains("scoped-secret"), "no credential in audit");
+    drop(server);
+
+    // Rate limiting: a scoped token with burst 2 is refused on the
+    // third MCP request, exactly like REST.
+    let Some(b) = browser("remote-mcp-rate") else {
+        return;
+    };
+    let limited = jx_core::ApiTokenConfig {
+        name: "agent-limited".into(),
+        token_sha256: jx_api::auth::sha256_hex(b"limited-secret"),
+        permission: "READ".into(),
+        max_sessions: None,
+        allowed_domains: vec![],
+        session_ttl_seconds: None,
+        max_actions_per_session: None,
+        max_snapshot_bytes_per_session: None,
+        rate_limit_per_minute: Some(60),
+        rate_limit_burst: Some(2),
+    };
+    let server = start_server_tokens(b, Some(TOKEN), vec![limited]);
+    let addr = server.addr;
+    let (status, raw) = request_headers(
+        addr,
+        "POST",
+        "/mcp",
+        Some("limited-secret"),
+        "Accept: application/json, text/event-stream\r\n",
+        Some(init),
+    );
+    assert_eq!(status, 200, "{raw}");
+    let limited_session = session_of(&raw);
+    let (status, _) = request_headers(
+        addr,
+        "POST",
+        "/mcp",
+        Some("limited-secret"),
+        &format!("Mcp-Session-Id: {limited_session}\r\n"),
+        Some(initialized),
+    );
+    assert_eq!(status, 202);
+    let (status, raw) = request_headers(
+        addr,
+        "POST",
+        "/mcp",
+        Some("limited-secret"),
+        &format!("Mcp-Session-Id: {limited_session}\r\n"),
+        Some(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#),
+    );
+    assert_eq!(status, 429, "{raw}");
+    assert!(raw.to_ascii_lowercase().contains("retry-after"), "{raw}");
+    drop(server);
+
+    // Disabled in config: the endpoint is gone (404 after auth).
+    let Some(b) = browser("remote-mcp-off") else {
+        return;
+    };
+    let cfg = jx_core::BrowserConfig {
+        mcp_http_enabled: false,
+        ..Default::default()
+    };
+    let server = start_server_config(
+        b,
+        Some(TOKEN),
+        cfg,
+        std::env::temp_dir().join("jx-remote-mcp-off.json"),
+    );
+    let (status, raw) = request_headers(
+        server.addr,
+        "POST",
+        "/mcp",
+        Some(TOKEN),
+        "Accept: application/json, text/event-stream\r\n",
+        Some(init),
+    );
+    assert_eq!(status, 404, "{raw}");
+    assert!(body_of(&raw).contains("mcp_http_enabled"), "{raw}");
+}

@@ -15,6 +15,7 @@ dependencies = [
  "jx-cdp",
  "jx-compress",
  "jx-core",
+ "jx-mcp",
  "jx-network",
  "jx-permission",
  "jx-platform",
@@ -31,6 +32,7 @@ dependencies = [
  "jx-compress",
  "jx-core",
  "jx-dom",
+ "jx-mcp",
  "jx-network",
  "jx-permission",
  "jx-platform",
@@ -84,6 +86,20 @@ dependencies = [
 name = "jx-integration"
 version = "0.6.0"
 dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "jx-mcp"
+version = "0.6.0"
+dependencies = [
+ "jx-compress",
+ "jx-core",
+ "jx-dom",
+ "jx-network",
+ "jx-permission",
+ "jx-platform",
+ "jx-session",
  "serde_json",
 ]
 

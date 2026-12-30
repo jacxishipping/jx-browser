@@ -1,0 +1,22 @@
+[package]
+name = "jx-mcp"
+description = "MCP tool catalog and JSON-RPC dispatch shared by the stdio and Streamable HTTP transports"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+jx-compress = { workspace = true }
+jx-core = { workspace = true }
+jx-dom = { workspace = true }
+jx-network = { workspace = true }
+jx-permission = { workspace = true }
+jx-session = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+jx-platform = { workspace = true }
+jx-network = { workspace = true }

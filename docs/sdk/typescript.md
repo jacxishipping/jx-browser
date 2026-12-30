@@ -1,7 +1,8 @@
 # TypeScript SDK (`@jx-browser/sdk`)
 
-Client for the JX Browser MCP server. It spawns `jx-browser mcp start` (or a
-command you provide), speaks MCP over stdio, and exposes typed async methods.
+Client for the JX Browser MCP server. It spawns `jx-browser mcp start`
+and speaks MCP over stdio, or connects to a running server's remote
+MCP endpoint (Streamable HTTP), and exposes typed async methods.
 All browser behavior is implemented by the Rust engine.
 
 ## Install and build
@@ -38,9 +39,20 @@ await session.close();
 await browser.close();
 ```
 
+Remote (server already running via `jx-browser serve`; the bearer
+credential is the REST one — a scoped credential is confined
+exactly as over REST):
+
+```ts
+const browser = await JXBrowser.connect("http://127.0.0.1:8080/mcp", {
+  token: process.env.JX_API_TOKEN,
+  permission: "NETWORK",
+});
+```
+
 ## API
 
-- `JXBrowser.launch(options)` / `newSession()` / `listSessions()` / `attach(id)` / `listCheckpoints()` / `restoreCheckpoint(id)` / `deleteCheckpoint(id)` / `close()`
+- `JXBrowser.launch(options)` / `JXBrowser.connect(url, options)` (remote MCP) / `newSession()` / `listSessions()` / `attach(id)` / `listCheckpoints()` / `restoreCheckpoint(id)` / `deleteCheckpoint(id)` / `close()`
 - `Session`: `goto`, `back`, `forward`, `newPage`, `closePage`, `listTabs`, `focusTab`, `listPopups`, `waitForPopup`, `setPopupPolicy`, `tabEvents`, `startWatch`/`listWatches`/`waitForChange`/`stopWatch` (page-change watching; start/stop NETWORK, webhook hosts operator-allowlisted), `setPermission` (ADMIN), `listPermissions`, `resetPermissions` (ADMIN),
   `click`, `doubleClick`, `fill`, `type`, `hover`, `press`, `scroll`,
   `selectOption`, `check`, `uncheck`, `dragAndDrop`, `uploadFiles`,

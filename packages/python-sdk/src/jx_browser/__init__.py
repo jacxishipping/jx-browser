@@ -1,9 +1,10 @@
 """jx-browser: Python SDK for the JX Browser MCP server.
 
-The SDK spawns ``jx-browser mcp start`` (or a command you provide), speaks
-MCP over stdio, and exposes the browser operations as typed Python methods.
-All browser behavior is implemented by the Rust engine; this package only
-speaks the protocol.
+The SDK spawns ``jx-browser mcp start`` and speaks MCP over stdio, or
+connects to a running server's remote MCP endpoint (Streamable HTTP,
+``JXBrowser.connect``), and exposes the browser operations as typed
+Python methods. All browser behavior is implemented by the Rust
+engine; this package only speaks the protocol.
 
 Usage::
 
@@ -24,6 +25,8 @@ import os
 import shutil
 import subprocess
 import threading
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -142,6 +145,140 @@ class McpClient:
             self._proc.kill()
 
 
+class HttpMcpClient:
+    """Low-level remote MCP client: Streamable HTTP (MCP 2025-06-18)
+    against a running ``jx-browser serve`` (or the MCP viewer's HTTP
+    surface). The URL is the ``/mcp`` endpoint, e.g.
+    ``http://127.0.0.1:8080/mcp``. Auth is the REST bearer token:
+    operator, or a scoped token confined exactly as over REST.
+    Same surface as :class:`McpClient`."""
+
+    def __init__(
+        self,
+        url: str,
+        token: Optional[str] = None,
+        headers: Optional[dict[str, str]] = None,
+        timeout: float = 120.0,
+    ) -> None:
+        self._url = url
+        self._token = token
+        self._headers = headers or {}
+        self._timeout = timeout
+        self._next_id = 1
+        self._session_id: Optional[str] = None
+        self._closed = False
+
+    def _post(self, payload: dict[str, Any]) -> Optional[dict[str, Any]]:
+        if self._closed:
+            raise JXError("MCP client is closed")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            **self._headers,
+        }
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+        if self._session_id:
+            headers["Mcp-Session-Id"] = self._session_id
+            headers["MCP-Protocol-Version"] = PROTOCOL_VERSION
+        req = urllib.request.Request(
+            self._url,
+            data=json.dumps(payload).encode(),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                status = resp.status
+                issued = resp.headers.get("Mcp-Session-Id")
+                text = resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            issued = exc.headers.get("Mcp-Session-Id") if exc.headers else None
+            text = exc.read().decode("utf-8", "replace")
+        if issued:
+            self._session_id = issued
+        if status == 202:
+            return None
+        # JSON body, or a single SSE event carrying the reply.
+        data = "\n".join(
+            line[5:].strip() for line in text.splitlines() if line.startswith("data:")
+        )
+        msg = None
+        try:
+            msg = json.loads(data or text)
+        except json.JSONDecodeError:
+            msg = None
+        if status >= 400:
+            detail = (msg or {}).get("error", {}).get("message") or text[:200]
+            raise JXError(f"remote MCP HTTP {status}: {detail}")
+        return msg
+
+    def request(self, method: str, params: Any = None) -> Any:
+        req_id = self._next_id
+        self._next_id += 1
+        msg: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            msg["params"] = params
+        resp = self._post(msg)
+        if resp is None:
+            raise JXError(f"no response to {method}")
+        if "error" in resp:
+            raise JXError(resp["error"].get("message", "unknown error"))
+        return resp.get("result")
+
+    def notify(self, method: str, params: Any = None) -> None:
+        msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        self._post(msg)
+
+    def initialize(self) -> None:
+        self.request(
+            "initialize",
+            {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "jx-browser-python", "version": "0.6.0"},
+            },
+        )
+        self.notify("notifications/initialized")
+
+    def list_tools(self) -> list[dict[str, Any]]:
+        result = self.request("tools/list")
+        return list(result.get("tools", []))
+
+    def call_tool(self, name: str, arguments: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
+        result = self.request("tools/call", {"name": name, "arguments": arguments or {}})
+        content = list(result.get("content", []))
+        if result.get("isError"):
+            message = "\n".join(c.get("text", "") for c in content if c.get("type") == "text")
+            kind = None
+            if message.startswith("[") and "]" in message:
+                kind = message[1 : message.index("]")]
+            raise JXError(message, kind)
+        return content
+
+    def close(self) -> None:
+        """Terminate the MCP session (DELETE). Browser sessions
+        created through it belong to the principal and are closed
+        by JXBrowser.close() first."""
+        if self._closed:
+            return
+        self._closed = True
+        if not self._session_id:
+            return
+        headers = {**self._headers, "Mcp-Session-Id": self._session_id}
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+        req = urllib.request.Request(self._url, headers=headers, method="DELETE")
+        try:
+            urllib.request.urlopen(req, timeout=self._timeout).read()
+        except Exception:
+            pass
+        self._session_id = None
+
+
 def _json_of(content: list[dict[str, Any]]) -> Any:
     for block in content:
         if block.get("type") == "text":
@@ -220,6 +357,47 @@ class JXBrowser:
         client.initialize()
         browser = cls(
             client,
+            {
+                k: v
+                for k, v in {
+                    "owner": owner,
+                    "permission": permission,
+                    "mode": mode,
+                    "profile": profile,
+                    "storage_state": storage_state,
+                    "isolation": isolation,
+                    "emulation": emulation,
+                }.items()
+                if v is not None
+            },
+        )
+        browser.new_session()
+        return browser
+
+    @classmethod
+    def connect(
+        cls,
+        url: str,
+        token: Optional[str] = None,
+        owner: Optional[str] = None,
+        permission: Optional[str] = None,
+        mode: Optional[str] = None,
+        profile: Optional[str] = None,
+        storage_state: Optional[dict[str, Any]] = None,
+        isolation: Optional[str] = None,
+        emulation: Optional[dict[str, Any]] = None,
+        headers: Optional[dict[str, str]] = None,
+    ) -> "JXBrowser":
+        """Connect to a running server's remote MCP endpoint
+        (Streamable HTTP) and open a first session. ``url`` is the
+        ``/mcp`` endpoint, e.g. ``http://127.0.0.1:8080/mcp``;
+        ``token`` is the REST bearer token (operator or scoped — a
+        scoped token is confined exactly as over REST, so owner/
+        permission beyond its scope fail)."""
+        client = HttpMcpClient(url, token=token, headers=headers)
+        client.initialize()
+        browser = cls(
+            client,  # type: ignore[arg-type]
             {
                 k: v
                 for k, v in {

@@ -28,11 +28,12 @@ COMMANDS:
   benchmark [--json <file>] Run the local benchmark suite against this host's Chromium
   mcp start [--viewer-addr <ip:port>]
                             Serve the MCP tool server over stdio; with
-                            --viewer-addr also serve REST/viewer on that
-                            address sharing the same sessions (human
-                            takeover; token via JX_API_TOKEN)
-  serve [--addr <ip:port>]   Serve the REST/WebSocket API (token via --token or
-                            JX_API_TOKEN; loopback without a token)
+                            --viewer-addr also serve REST/viewer/remote
+                            MCP on that address sharing the same sessions
+                            (human takeover; credential via JX_API_TOKEN)
+  serve [--addr <ip:port>]   Serve the REST/WebSocket API and remote MCP
+                            (Streamable HTTP at POST /mcp; credential via
+                            --token or JX_API_TOKEN; loopback without one)
   config                    Print the effective configuration
   config validate <file>    Validate a JSON configuration file
 

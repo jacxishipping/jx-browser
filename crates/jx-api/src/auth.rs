@@ -5,32 +5,11 @@
 //! no crypto dependency for one digest. This is the standard FIPS 180-4
 //! SHA-256, verified against known vectors in tests.
 
-use jx_core::{ApiTokenConfig, Permission};
+use jx_core::ApiTokenConfig;
 
-/// An authenticated principal. The legacy single token (and no-token
-/// loopback mode) is the unrestricted operator; a scoped token is
-/// confined to its name, ceiling, quota, domains and TTL.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Principal {
-    Operator,
-    Scoped(ApiTokenConfig),
-}
-
-impl Principal {
-    pub fn is_operator(&self) -> bool {
-        matches!(self, Principal::Operator)
-    }
-
-    /// Permission ceiling for sessions this principal creates.
-    pub fn ceiling(&self) -> Permission {
-        match self {
-            Principal::Operator => Permission::Admin,
-            Principal::Scoped(t) => {
-                Permission::parse(&t.permission).unwrap_or(Permission::Interact)
-            }
-        }
-    }
-}
+/// The authenticated principal type lives in jx-core so the MCP
+/// dispatch crate can enforce the same confinement as REST.
+pub use jx_core::Principal;
 
 /// Match a presented token against scoped token digests. Comparison is
 /// over the digest, constant-time per entry.
@@ -105,7 +84,7 @@ mod tests {
         assert!(match_scoped(&tokens, "wrong").is_none());
         assert_eq!(
             Principal::Scoped(tokens[0].clone()).ceiling(),
-            Permission::Read
+            jx_core::Permission::Read
         );
     }
 }

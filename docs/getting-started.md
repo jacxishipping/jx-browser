@@ -1,7 +1,7 @@
 # Getting started
 
 Install the binary, give it a Chromium, then connect your agent over
-MCP (stdio) or use an SDK. JX Browser drives your Chromium — it
+MCP (stdio or remote Streamable HTTP) or use an SDK. JX Browser drives your Chromium — it
 bundles none, and discovery never downloads one implicitly.
 
 ## 1. Install the binary
@@ -143,6 +143,54 @@ Then ask the agent to launch a session (`browser_launch` with an
 `owner` and a `permission` level: READ, INTERACT, DOWNLOAD, NETWORK,
 or ADMIN) and navigate. The full tool list is in `docs/api/mcp.md`.
 
+### Remote MCP (Streamable HTTP)
+
+A running server also serves the same 97 tools over MCP's
+Streamable HTTP transport (revision 2025-06-18) at `POST /mcp` —
+no local binary needed on the client machine:
+
+```bash
+JX_API_TOKEN=<long-random-token> jx-browser serve --addr 127.0.0.1:8080
+```
+
+Auth is the REST bearer token: the operator token, or a scoped
+per-agent token from config (`api_tokens`), which is confined over
+remote MCP exactly as over REST (owner forced to the token name,
+permission ceiling, session quota, domain allowlist, TTL, rate
+limits, audit). Unauthenticated access exists only in the no-token
+loopback mode. Disable the endpoint with `"mcp_http_enabled": false`
+in config (live-reloadable). For non-loopback exposure terminate
+TLS at a reverse proxy (see `docs/deployment/linux.md`) — bearer
+tokens over plain HTTP are visible on the wire.
+
+Claude Code:
+
+```bash
+claude mcp add --transport http jx-browser http://127.0.0.1:8080/mcp \
+  --header "Authorization: Bearer $JX_API_TOKEN"
+```
+
+Cursor (`~/.cursor/mcp.json`) and generic Streamable HTTP clients:
+
+```json
+{
+  "mcpServers": {
+    "jx-browser": {
+      "url": "http://127.0.0.1:8080/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
+    }
+  }
+}
+```
+
+The endpoint is stateful per MCP session: `initialize` returns an
+`Mcp-Session-Id` header the client sends on later requests (plus
+`MCP-Protocol-Version: 2025-06-18`); `DELETE /mcp` terminates the
+session, and an expired/unknown id answers `404` so the client
+re-initializes. There is no standalone SSE stream (`GET /mcp`
+answers `405`) because the server never initiates messages; POST
+replies are JSON, or a single SSE event for SSE-only clients.
+
 ### Human takeover viewer
 
 To let a human solve a captcha/login/2FA in the page, also serve
@@ -161,7 +209,9 @@ token. Alternatively run the standalone API server:
 
 ## 4. Or use an SDK
 
-The TypeScript and Python SDKs spawn `jx-browser mcp start` for you.
+The TypeScript and Python SDKs spawn `jx-browser mcp start` for you,
+or connect to a running server's remote MCP endpoint
+(`JXBrowser.connect(url, { token })` / `JXBrowser.connect(url, token=...)`).
 They ship as artifacts on each GitHub release (npm tarball, Python
 wheel/sdist); from a repo checkout:
 
@@ -177,7 +227,7 @@ in [`examples/`](../examples/README.md). SDK references:
 
 ## Next steps
 
-- `docs/api/mcp.md` — the 91 MCP tools and permission levels
+- `docs/api/mcp.md` — the 97 MCP tools and permission levels
 - `docs/api/rest.md` — REST/WebSocket API and the live viewer
 - `docs/security/security-model.md` — SSRF policy, isolation, tokens
 - `docs/deployment/linux.md` — serving, Docker, reverse-proxy TLS

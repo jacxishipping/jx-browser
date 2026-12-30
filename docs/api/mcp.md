@@ -1,10 +1,38 @@
 # MCP API
 
-The MCP server runs as `jx-browser mcp start` and speaks JSON-RPC 2.0 over
-stdio, one JSON message per line.
+The MCP server speaks JSON-RPC 2.0 over two transports sharing one
+tool dispatch (protocol revision 2025-06-18):
+
+- **stdio**: `jx-browser mcp start`, one JSON message per line. The
+  caller is the local operator (full trust boundary).
+- **Remote Streamable HTTP**: `POST /mcp` on `jx-browser serve`
+  (and on the MCP viewer's HTTP surface). Auth is the REST bearer
+  token — operator, or a scoped token confined exactly as over REST
+  (owner forced to the token name, ceiling, session quota, domain
+  allowlist, TTL, usage quota, rate limits, audit; admin tools
+  require operator/ADMIN; status lists only the caller's sessions).
+  Unauthenticated only in the no-token loopback mode. Disable with
+  `"mcp_http_enabled": false` (default on, live-reloadable).
 
 Implemented methods: `initialize`, `ping`, `tools/list`, `tools/call`.
 Notifications (no `id`) are never answered.
+
+Remote transport semantics: `initialize` issues an
+`Mcp-Session-Id` header (128-bit random, bound to the
+authenticated principal, max 256 live, 30-minute idle expiry);
+later requests must carry it plus `MCP-Protocol-Version:
+2025-06-18` (the 2025-03-26 header value is also accepted).
+Requests before `notifications/initialized` are refused (`ping`
+excepted). Notifications/responses answer `202`; `DELETE /mcp`
+terminates the session (`204`), an unknown/expired id answers
+`404` (re-initialize), and `GET /mcp` answers `405` — no standalone
+SSE stream is offered because the server never initiates messages.
+POST replies are `application/json`, or a single
+`text/event-stream` event when the client accepts only SSE.
+JSON-RPC batching was removed in 2025-06-18 and is refused (`400`).
+Auth failures answer `401` with `WWW-Authenticate: Bearer`;
+a cross-origin `Origin` header is rejected (DNS-rebinding
+protection), and `Content-Type` must be `application/json`.
 
 ## Tool catalog
 

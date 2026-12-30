@@ -183,6 +183,66 @@ fn default_ceiling() -> String {
     "INTERACT".into()
 }
 
+/// An authenticated principal on the network surfaces (REST and
+/// remote MCP). The legacy single token (and no-token loopback mode)
+/// is the unrestricted operator; a scoped token is confined to its
+/// name, ceiling, quota, domains and TTL on every surface — remote
+/// MCP must not exceed REST privileges.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Principal {
+    Operator,
+    Scoped(ApiTokenConfig),
+}
+
+impl Principal {
+    pub fn is_operator(&self) -> bool {
+        matches!(self, Principal::Operator)
+    }
+
+    /// Audit/owner name: `operator` or the scoped token's name.
+    pub fn name(&self) -> &str {
+        match self {
+            Principal::Operator => "operator",
+            Principal::Scoped(t) => &t.name,
+        }
+    }
+
+    /// Permission ceiling for sessions this principal creates.
+    pub fn ceiling(&self) -> crate::Permission {
+        match self {
+            Principal::Operator => crate::Permission::Admin,
+            Principal::Scoped(t) => {
+                crate::Permission::parse(&t.permission).unwrap_or(crate::Permission::Interact)
+            }
+        }
+    }
+
+    /// Operator token, or a scoped token with an ADMIN ceiling: the
+    /// admin/human surface (audit log, config reload, takeover
+    /// input/completion).
+    pub fn is_admin(&self) -> bool {
+        self.is_operator() || self.ceiling() == crate::Permission::Admin
+    }
+}
+
+/// Owner/agent names end up in listings, the viewer and path
+/// components; keep them to a boring charset and length so they can
+/// never carry markup, log injection or path traversal, whatever
+/// the client sends.
+pub fn validate_owner(owner: &str) -> crate::JxResult<()> {
+    if owner.is_empty()
+        || owner.len() > 64
+        || !owner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+    {
+        return Err(crate::JxError::invalid_argument(
+            "owner must be 1-64 chars of [A-Za-z0-9._@-]",
+        ));
+    }
+    Ok(())
+}
+
 /// REST rate limiting (token buckets). Defaults are flood brakes,
 /// not tight quotas: a busy agent loop stays well under them, while
 /// a runaway client or credential-stuffing source hits an explicit
@@ -407,6 +467,14 @@ pub struct BrowserConfig {
     /// Unix-only, incompatible with `cdp_endpoint_enabled`).
     #[serde(default)]
     pub cdp_transport: CdpTransport,
+    /// Serve remote MCP (Streamable HTTP) at `POST /mcp` on the
+    /// REST server (`serve`, and the MCP viewer's HTTP surface).
+    /// Default on: the endpoint is behind exactly the REST auth
+    /// (operator/scoped bearer tokens, rate limits, audit), and a
+    /// scoped token gets no more privilege over MCP than over REST.
+    /// Set false to expose REST only. Live-reloadable.
+    #[serde(default = "default_true")]
+    pub mcp_http_enabled: bool,
     /// Scoped per-agent API tokens for `serve`. When non-empty, a token
     /// matching one of these authenticates as that principal (owner
     /// forced to its name, ceiling/quota/domains/TTL enforced); the
@@ -460,6 +528,7 @@ impl Default for BrowserConfig {
             extra_args: Vec::new(),
             cdp_endpoint_enabled: false,
             cdp_transport: CdpTransport::Tcp,
+            mcp_http_enabled: true,
             api_tokens: Vec::new(),
             max_actions_per_session: None,
             max_snapshot_bytes_per_session: None,

@@ -26,9 +26,19 @@ finally:
     browser.close()
 ```
 
+Remote (server already running via `jx-browser serve`; the bearer
+credential is the REST one — a scoped credential is confined
+exactly as over REST):
+
+```python
+browser = JXBrowser.connect(
+    "http://127.0.0.1:8080/mcp", token="...", permission="NETWORK"
+)
+```
+
 ## API
 
-- `JXBrowser.launch(...)`, `new_session(...)`, `list_sessions()`, `attach(id)`, `list_checkpoints()` / `restore_checkpoint(id)` / `delete_checkpoint(id)`, `list_baselines()` / `delete_baseline(name)`, `close()`
+- `JXBrowser.launch(...)`, `JXBrowser.connect(url, token=...)` (remote MCP), `new_session(...)`, `list_sessions()`, `attach(id)`, `list_checkpoints()` / `restore_checkpoint(id)` / `delete_checkpoint(id)`, `list_baselines()` / `delete_baseline(name)`, `close()`
 - `Session`: `goto`/`navigate`, `back`, `forward`, `new_page`, `close_page`,
   `list_tabs`, `focus_tab`, `list_popups`, `wait_for_popup`, `set_popup_policy`, `tab_events`, `start_watch`/`list_watches`/`wait_for_change`/`stop_watch` (page-change watching; start/stop NETWORK, webhook hosts operator-allowlisted), `set_permission` (ADMIN), `list_permissions`, `reset_permissions` (ADMIN), `click`, `double_click`, `fill`, `type`, `hover`, `press`,
   `scroll`, `select_option`, `check`, `uncheck`, `drag_and_drop`,

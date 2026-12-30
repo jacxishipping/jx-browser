@@ -31,7 +31,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The API application: one browser plus auth and events.
 pub struct Api {
-    browser: Browser,
+    pub(crate) browser: Browser,
+    /// Live remote-MCP sessions (`/mcp`), keyed by Mcp-Session-Id.
+    pub(crate) mcp_sessions: crate::mcp_http::McpSessions,
     /// Raw CDP proxy endpoints enabled (operator opt-in; see config).
     cdp_enabled: bool,
     /// Sessions created by `/json/version` that close when their CDP
@@ -56,6 +58,7 @@ impl Api {
     pub fn new(browser: Browser, token: Option<String>, cdp_enabled: bool) -> Self {
         Self {
             browser,
+            mcp_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             cdp_enabled,
             ephemeral_cdp: Mutex::new(HashSet::new()),
             token,
@@ -105,7 +108,7 @@ impl Api {
                 }
             }
         };
-        if req.path.starts_with("/v1/") {
+        if req.path.starts_with("/v1/") || req.path == "/mcp" {
             use std::sync::atomic::Ordering::Relaxed;
             self.metrics.requests.fetch_add(1, Relaxed);
             if resp.status >= 400 {
@@ -183,6 +186,7 @@ impl Api {
         let live = self.browser.live_auth();
         let path = req.path.trim_end_matches('/');
         let surface = match auth {
+            GateAuth::Route if path == "/mcp" => "mcp-http",
             GateAuth::Route => "rest",
             GateAuth::Ws(s) => s,
         };
@@ -258,7 +262,7 @@ impl Api {
         }
         let auth_result = match auth {
             GateAuth::Route => {
-                if path == "/metrics" || path.starts_with("/v1") {
+                if path == "/metrics" || path == "/mcp" || path.starts_with("/v1") {
                     self.authorize(req)
                 } else if path.starts_with("/json") || path == "/cdp" {
                     self.authorize_cdp(req)
@@ -289,7 +293,13 @@ impl Api {
                         }
                     }
                 }
-                gate.early = Some(Response::from_jx(&e));
+                // MCP clients key their auth flow off 401 +
+                // WWW-Authenticate; REST keeps its historical 403.
+                gate.early = Some(if path == "/mcp" {
+                    crate::mcp_http::unauthorized(&e)
+                } else {
+                    Response::from_jx(&e)
+                });
                 return gate;
             }
         };
@@ -632,6 +642,11 @@ impl Api {
                 "text/plain; version=0.0.4; charset=utf-8",
                 body.into_bytes(),
             ));
+        }
+
+        // Remote MCP (Streamable HTTP), same auth/gate as REST.
+        if segs.as_slice() == ["mcp"] {
+            return self.mcp_http(req);
         }
 
         if segs.first() != Some(&"v1") {
@@ -2226,7 +2241,7 @@ impl Api {
     /// way, a cross-origin `Origin` (host differs from `Host`) is
     /// rejected — legitimate API clients send no Origin, and the
     /// built-in viewer is same-origin.
-    fn check_host_origin(&self, req: &Request) -> JxResult<()> {
+    pub(crate) fn check_host_origin(&self, req: &Request) -> JxResult<()> {
         let host = req.header("host").unwrap_or("");
         let host_name = host
             .rsplit_once(':')
@@ -2650,22 +2665,9 @@ fn require_admin(principal: &Principal) -> JxResult<()> {
     }
 }
 
-/// Owner/agent names end up in listings and the viewer; keep them to a
-/// boring charset and length so they can never carry markup or log
-/// injection, whatever the client sends.
-pub fn validate_owner(owner: &str) -> JxResult<()> {
-    if owner.is_empty()
-        || owner.len() > 64
-        || !owner
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
-    {
-        return Err(JxError::invalid_argument(
-            "owner must be 1-64 chars of [A-Za-z0-9._@-]",
-        ));
-    }
-    Ok(())
-}
+/// Owner/agent name validation lives in jx-core (shared with the
+/// MCP dispatch crate); re-exported for existing callers.
+pub use jx_core::validate_owner;
 
 fn parse_session_id(id: &str) -> JxResult<SessionId> {
     SessionId::parse(id).ok_or_else(|| JxError::invalid_argument("invalid session id"))

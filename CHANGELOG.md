@@ -7,6 +7,28 @@ workspace and both SDKs; bump them together (workspace `Cargo.toml`,
 
 ## [Unreleased]
 
+Remote MCP (Streamable HTTP):
+
+- `POST /mcp` on `serve` (and the MCP viewer's HTTP surface)
+  serves the same 97 tools as stdio, MCP revision 2025-06-18:
+  `initialize` issues a principal-bound `Mcp-Session-Id`
+  (256 live max, 30-minute idle expiry, `DELETE` terminates,
+  expired = `404`), `MCP-Protocol-Version` validated, batching
+  refused (removed in this revision), notifications `202`,
+  `GET` `405` (no server-initiated messages, so no standalone
+  SSE stream), SSE single-event replies for SSE-only clients.
+  Auth is the REST bearer model end to end — operator/scoped
+  credentials, rate limits, failed-auth brake, Origin
+  validation, audit — and scoped confinement in the shared
+  dispatch (`crates/jx-mcp`, extracted from the CLI) mirrors REST
+  exactly: owner forcing, ceiling, session quota, domains, TTL,
+  usage quota, admin-tool gating, status filtering.
+  `"mcp_http_enabled": false` disables it (default on,
+  live-reloadable). SDKs gain `HttpMcpClient` +
+  `JXBrowser.connect(url, credential)`.
+  Residuals: no OAuth flow (bearer credentials only, as REST),
+  no resumable SSE stream, MCP sessions are in-memory per process.
+
 Wave-7 agent feature pass (four parallel branches, MCP tools 91 → 97):
 
 - Examples + onboarding: runnable TypeScript/Python examples
