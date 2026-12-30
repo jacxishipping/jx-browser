@@ -1205,9 +1205,15 @@ impl Session {
             serde_json::to_string(text)?
         );
         let result = page.evaluate(&expr)?;
-        let mut method = "async";
-        if result.get("ok").and_then(Value::as_bool) != Some(true) {
-            method = "fallback";
+        // Always run the fallback copy too: on macOS headless,
+        // writeText can report success without landing anything
+        // (verified CI), and the fallback is idempotent.
+        let method = if result.get("ok").and_then(Value::as_bool) == Some(true) {
+            "async+fallback"
+        } else {
+            "fallback"
+        };
+        {
             // Headless Chromium throws NotAllowedError from
             // writeText even with the permission granted and the
             // document focused (verified Chrome 159): it wants
