@@ -28,5 +28,21 @@
   "cdp_transport": "tcp",
   "max_actions_per_session": null,
   "max_snapshot_bytes_per_session": null,
-  "api_tokens": []
+  "api_tokens": [],
+  "rate_limit": {
+    "requests_per_minute": 3000,
+    "burst": 300,
+    "per_ip_requests_per_minute": 6000,
+    "per_ip_burst": 600,
+    "auth_failures_per_minute": 30,
+    "auth_failure_burst": 10
+  },
+  "audit": {
+    "enabled": true,
+    "capacity": 1000,
+    "file": null,
+    "file_max_bytes": 16777216
+  },
+  "trusted_proxies": [],
+  "require_forwarded_https": false
 }

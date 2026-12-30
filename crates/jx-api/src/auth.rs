@@ -161,6 +161,8 @@ mod tests {
             session_ttl_seconds: None,
             max_actions_per_session: None,
             max_snapshot_bytes_per_session: None,
+            rate_limit_per_minute: None,
+            rate_limit_burst: None,
         }];
         assert_eq!(
             match_scoped(&tokens, "s3cret").map(|t| t.name.as_str()),

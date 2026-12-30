@@ -134,6 +134,11 @@ pub struct Browser {
     /// Global per-session usage quota (config); scoped-token quotas
     /// intersect with it at session creation.
     default_quota: Arc<Mutex<UsageQuota>>,
+    /// Content-free audit trail shared by REST and MCP surfaces.
+    audit: Arc<jx_core::AuditLog>,
+    /// Live auth/hardening state (tokens, rate limits, trusted
+    /// proxies) shared by REST and MCP; reloadable without restart.
+    live_auth: Arc<jx_core::LiveAuth>,
 }
 
 /// Cloning shares the session registry (all state is behind Arcs):
@@ -149,6 +154,8 @@ impl Clone for Browser {
             controller: self.controller.clone(),
             closed: Arc::clone(&self.closed),
             default_quota: Arc::clone(&self.default_quota),
+            audit: Arc::clone(&self.audit),
+            live_auth: Arc::clone(&self.live_auth),
         }
     }
 }
@@ -194,6 +201,8 @@ impl Browser {
             controller,
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             default_quota: Arc::new(Mutex::new(UsageQuota::default())),
+            audit: Arc::new(jx_core::AuditLog::default()),
+            live_auth: Arc::new(jx_core::LiveAuth::uninstalled()),
         };
         browser.ensure_warm_pool();
         browser.start_reaper();
@@ -231,6 +240,80 @@ impl Browser {
 
     pub fn default_quota(&self) -> UsageQuota {
         *lock(&self.default_quota)
+    }
+
+    /// The shared audit log (REST + MCP record into the same ring).
+    pub fn audit(&self) -> &Arc<jx_core::AuditLog> {
+        &self.audit
+    }
+
+    /// Apply audit settings from config (startup and live reload).
+    pub fn set_audit_config(&self, cfg: jx_core::AuditConfig) {
+        self.audit.reconfigure(cfg);
+    }
+
+    /// Shared live auth/hardening state.
+    pub fn live_auth(&self) -> &Arc<jx_core::LiveAuth> {
+        &self.live_auth
+    }
+
+    /// Replace the live auth state. Call once at startup, before
+    /// sharing the Browser with server threads.
+    pub fn set_live_auth(&mut self, cfg: &jx_core::BrowserConfig, path: Option<PathBuf>) {
+        self.live_auth = Arc::new(jx_core::LiveAuth::new(cfg, path));
+        self.set_audit_config(cfg.audit.clone());
+        self.set_default_quota(cfg.usage_quota());
+    }
+
+    /// Live config reload: re-read the startup config file, swap
+    /// tokens/rate-limits/trusted-proxies atomically, apply audit
+    /// and quota settings, and close revoked principals' sessions.
+    /// A broken edit changes nothing.
+    pub fn reload_config(&self) -> JxResult<jx_core::ReloadReport> {
+        let (mut report, cfg) = self
+            .live_auth
+            .reload()
+            .map_err(|e| jx_core::JxError::new(jx_core::ErrorKind::Conflict, e))?;
+        self.set_audit_config(cfg.audit.clone());
+        self.set_default_quota(cfg.usage_quota());
+        let mut closed = 0;
+        for name in &report.revoked {
+            closed += self.close_sessions_for_owner(name);
+        }
+        report.sessions_closed = closed;
+        Ok(report)
+    }
+
+    /// Close every live session owned by `owner`; returns how many
+    /// were closed. Live token revocation uses this so a revoked
+    /// principal's browsers die with its credential instead of
+    /// lingering until TTL/idle eviction. Checkpoints and auth
+    /// profiles on disk are untouched (operator data; a re-issued
+    /// token with the same name can use them again).
+    pub fn close_sessions_for_owner(&self, owner: &str) -> usize {
+        let ids: Vec<SessionId> = {
+            let handles: Vec<(SessionId, SessionHandle)> = lock(&self.registry)
+                .sessions
+                .iter()
+                .map(|(id, h)| (id.clone(), Arc::clone(h)))
+                .collect();
+            handles
+                .into_iter()
+                .filter(|(_, h)| {
+                    lock_with_timeout(h, Duration::from_secs(2))
+                        .map(|s| s.owner == owner)
+                        .unwrap_or(false)
+                })
+                .map(|(id, _)| id)
+                .collect()
+        };
+        let mut closed = 0;
+        for id in ids {
+            if self.close_session(&id, Duration::from_secs(5)).is_ok() {
+                closed += 1;
+            }
+        }
+        closed
     }
 
     /// Number of live sessions (excluding ones still spawning).
@@ -1114,6 +1197,8 @@ impl Browser {
         let closed = Arc::clone(&self.closed);
         let handle = self.handle.clone();
         let controller = self.controller.clone();
+        let audit = Arc::clone(&self.audit);
+        let live_auth = Arc::clone(&self.live_auth);
         std::thread::spawn(move || {
             // A lightweight Browser view over the same shared state.
             let view = Browser {
@@ -1128,6 +1213,8 @@ impl Browser {
                 controller,
                 closed: Arc::clone(&closed),
                 default_quota: Arc::new(Mutex::new(UsageQuota::default())),
+                audit,
+                live_auth,
             };
             while !closed.load(std::sync::atomic::Ordering::Relaxed) {
                 // Sleep in slices so shutdown is noticed promptly.

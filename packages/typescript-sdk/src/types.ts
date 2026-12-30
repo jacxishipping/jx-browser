@@ -761,3 +761,45 @@ export interface CheckpointRestoreReport {
   /** Parts not restored exactly (dropped fulfill bodies, refused URLs). */
   warnings: string[];
 }
+
+/** One content-free audit record (browser_get_audit_log /
+ * GET /v1/admin/audit): who/what/when/outcome only — never bodies,
+ * headers, tokens, typed text, or raw URLs. */
+export interface AuditEntry {
+  seq: number;
+  at_unix_ms: number;
+  /** "rest" | "mcp" | "cdp" | "events" | "screencast" */
+  surface: string;
+  /** "operator", a scoped-token name, or "anonymous". */
+  principal: string;
+  /** HTTP method or MCP tool name. */
+  action: string;
+  /** Route template with ids replaced, or the tool name. */
+  route: string;
+  status: number;
+  outcome: "ok" | "denied" | "rate_limited" | "error";
+  session_id?: string;
+  remote_ip?: string;
+  duration_ms: number;
+}
+
+export interface AuditLogPage {
+  entries: AuditEntry[];
+  held: number;
+  dropped: number;
+  file_errors: number;
+  next_seq: number;
+}
+
+/** Result of a live config reload (browser_reload_config /
+ * POST /v1/admin/reload-config). Names only, never digests. */
+export interface ReloadReport {
+  applied: string[];
+  tokens_before: number;
+  tokens_after: number;
+  revoked: string[];
+  rotated: string[];
+  added: string[];
+  sessions_closed: number;
+  requires_restart: string[];
+}

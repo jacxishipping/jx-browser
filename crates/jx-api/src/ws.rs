@@ -322,6 +322,7 @@ mod tests {
             .into_iter()
             .collect(),
             body: Vec::new(),
+            remote: None,
         };
         let resp = upgrade_response(&req).unwrap();
         let mut out = Vec::new();

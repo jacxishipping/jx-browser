@@ -24,6 +24,8 @@ import type {
   BodyCaptureState,
   CaptureFramesOptions,
   CheckpointList,
+  AuditLogPage,
+  ReloadReport,
   CheckpointMeta,
   CheckpointOptions,
   CheckpointRestoreReport,
@@ -398,6 +400,28 @@ export class JXBrowser {
       ...(owner ?? this.launchArgs.owner ? { owner: owner ?? this.launchArgs.owner } : {}),
     };
     return jsonOf(await this.client.callTool("browser_delete_checkpoint", args));
+  }
+
+  /**
+   * Content-free audit log (operator surface): who/what/when/
+   * outcome for REST and MCP calls. `sinceSeq` pages forward.
+   */
+  async auditLog(limit = 100, sinceSeq = 0): Promise<AuditLogPage> {
+    return jsonOf(
+      await this.client.callTool("browser_get_audit_log", {
+        limit,
+        since_seq: sinceSeq,
+      }),
+    );
+  }
+
+  /**
+   * Live-reload the startup config file without restarting:
+   * token rotation/revocation (revoked principals' sessions
+   * close), rate limits, trusted proxies, audit, quotas.
+   */
+  async reloadConfig(): Promise<ReloadReport> {
+    return jsonOf(await this.client.callTool("browser_reload_config", {}));
   }
 
   /** The raw MCP client, for tools not wrapped by the SDK. */

@@ -111,6 +111,50 @@ docker run --rm -p 8080:8080 \
   the command: `docker run -i --rm jx-browser mcp start` (stdio; the
   token/sandbox notes above still apply to spawned sessions).
 
+## TLS via reverse proxy (recommended off-host)
+
+JX Browser deliberately ships no native TLS. Terminate HTTPS at a
+reverse proxy on the same host/network, bind `serve` to loopback,
+and tell it which proxies to believe:
+
+```json
+{
+  "trusted_proxies": ["127.0.0.1"],
+  "require_forwarded_https": true
+}
+```
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name browser.example.com;
+    ssl_certificate     /etc/ssl/browser.example.com.crt;
+    ssl_certificate_key /etc/ssl/browser.example.com.key;
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+Notes that matter:
+
+- The proxy must **overwrite** `X-Forwarded-For` (as above), not
+  append client-supplied values; only peers in `trusted_proxies`
+  are believed, and the client IP is the first untrusted hop.
+- Keep `JX_API_TOKEN` set even behind the proxy; the proxy is not
+  the auth boundary. Query-string tokens on WebSocket upgrades can
+  land in proxy logs — prefer the `Authorization` header, and
+  scrub `token=` from proxy access logs if you use them.
+- Rate limits, the failed-auth brake, audit logging and live token
+  rotation/revocation (`POST /v1/admin/reload-config`) are built
+  in; see docs/api/rest.md.
+
 ## Data directories
 
 `$XDG_DATA_HOME/jx-browser` (default `~/.local/share/jx-browser`), or

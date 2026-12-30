@@ -470,3 +470,13 @@ def test_actions_waits_dialogs_downloads_emulation_cookies_routes_errors(
     assert session.wait_for_human(50)["takeover"]["status"] == "awaiting_human"
     assert session.wait_for_human()["takeover"]["status"] == "timeout"
     assert len(session.takeover_state()["audit"]) == 1
+    # Audit log + live config reload (operator surface).
+    audit = browser.audit_log(1000)
+    assert any(
+        e["action"] == "browser_navigate" and e["surface"] == "mcp"
+        for e in audit["entries"]
+    ), audit
+    assert all(e["principal"] == "operator" for e in audit["entries"])
+    reload = browser.reload_config()
+    assert "api_tokens" in reload["applied"], reload
+    assert reload["revoked"] == [], reload

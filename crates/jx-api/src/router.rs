@@ -39,8 +39,6 @@ pub struct Api {
     ephemeral_cdp: Mutex<HashSet<String>>,
     /// Required bearer token; `None` disables auth (loopback dev only).
     token: Option<String>,
-    /// Scoped per-agent tokens (multi-tenancy); see `auth::Principal`.
-    api_tokens: Vec<jx_core::ApiTokenConfig>,
     events: EventBus,
     started: Instant,
     /// Request counters by status class for /metrics.
@@ -56,21 +54,11 @@ struct Metrics {
 
 impl Api {
     pub fn new(browser: Browser, token: Option<String>, cdp_enabled: bool) -> Self {
-        Self::with_tokens(browser, token, cdp_enabled, Vec::new())
-    }
-
-    pub fn with_tokens(
-        browser: Browser,
-        token: Option<String>,
-        cdp_enabled: bool,
-        api_tokens: Vec<jx_core::ApiTokenConfig>,
-    ) -> Self {
         Self {
             browser,
             cdp_enabled,
             ephemeral_cdp: Mutex::new(HashSet::new()),
             token,
-            api_tokens,
             events: EventBus::new(),
             started: Instant::now(),
             metrics: Metrics::default(),
@@ -90,20 +78,31 @@ impl Api {
     }
 
     /// Handle one request. Never panics; errors become JSON responses.
+    ///
+    /// Hardening gate first (trusted-proxy client IP, per-IP and
+    /// per-principal token buckets, failed-auth brake), then routing,
+    /// then a content-free audit entry. `/health`, `/ready` and the
+    /// static viewer are exempt from the gate (load balancers and
+    /// the page shell); everything else is gated and audited.
     pub fn handle(&self, req: &Request) -> Response {
         let started = Instant::now();
-        // A panic in one request must not kill the connection thread or
-        // poison shared state for everyone else.
-        let resp = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.route(req)))
-        {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => Response::from_jx(&e),
-            Err(_) => {
-                jx_core::log::error(
-                    "jx-api",
-                    &format!("panic handling {} {}", req.method, req.path),
-                );
-                Response::error(500, "internal", "internal error")
+        let mut gate = self.gate(req, GateAuth::Route);
+        let resp = match gate.early.take() {
+            Some(resp) => resp,
+            None => {
+                // A panic in one request must not kill the connection
+                // thread or poison shared state for everyone else.
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.route(req))) {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => Response::from_jx(&e),
+                    Err(_) => {
+                        jx_core::log::error(
+                            "jx-api",
+                            &format!("panic handling {} {}", req.method, req.path),
+                        );
+                        Response::error(500, "internal", "internal error")
+                    }
+                }
             }
         };
         if req.path.starts_with("/v1/") {
@@ -127,6 +126,9 @@ impl Api {
         // for session routes. Action counting/quota gating happens
         // in Browser::get. Sizes only, never content.
         self.account_result(req, &resp);
+        if gate.audit {
+            self.audit(req, &gate, resp.status, started.elapsed());
+        }
         if req.path.starts_with("/v1/") {
             self.events.publish(json!({
                 "event": "request",
@@ -139,6 +141,188 @@ impl Api {
         resp
     }
 
+    /// Record one content-free audit entry for a gated request.
+    fn audit(&self, req: &Request, gate: &Gate, status: u16, duration: std::time::Duration) {
+        let outcome = if status == 429 {
+            "rate_limited"
+        } else if status == 401 || status == 403 {
+            "denied"
+        } else if status >= 400 {
+            "error"
+        } else {
+            "ok"
+        };
+        let session_id = session_id_in_path(&req.path);
+        self.browser.audit().record(
+            gate.surface,
+            &gate.principal,
+            &req.method,
+            &jx_core::hardening::route_template(&req.path),
+            status,
+            outcome,
+            session_id.as_deref(),
+            gate.client_ip,
+            duration,
+        );
+    }
+
+    /// Hardening gate for WebSocket upgrades (events/screencast/CDP),
+    /// which bypass `handle`. Returns the gate outcome; the caller
+    /// audits the upgrade result with `audit_ws`.
+    pub(crate) fn gate_ws(&self, req: &Request, surface: &'static str) -> Gate {
+        self.gate(req, GateAuth::Ws(surface))
+    }
+
+    pub(crate) fn audit_ws(&self, req: &Request, gate: &Gate, status: u16) {
+        if gate.audit {
+            self.audit(req, gate, status, std::time::Duration::ZERO);
+        }
+    }
+
+    fn gate(&self, req: &Request, auth: GateAuth) -> Gate {
+        let live = self.browser.live_auth();
+        let path = req.path.trim_end_matches('/');
+        let surface = match auth {
+            GateAuth::Route => "rest",
+            GateAuth::Ws(s) => s,
+        };
+        // Exempt: liveness/readiness and the static viewer shell.
+        if matches!(path, "/health" | "/ready" | "" | "/viewer") && matches!(auth, GateAuth::Route)
+        {
+            return Gate {
+                principal: "anonymous".into(),
+                principal_obj: None,
+                client_ip: None,
+                surface,
+                audit: false,
+                early: None,
+            };
+        }
+        let peer = req.remote.map(|a| a.ip());
+        let trusted = live.trusted_proxies();
+        let client_ip =
+            peer.map(|p| jx_core::hardening::client_ip(p, req.header("x-forwarded-for"), &trusted));
+        let mut gate = Gate {
+            principal: "anonymous".into(),
+            principal_obj: None,
+            client_ip,
+            surface,
+            audit: true,
+            early: None,
+        };
+        let limits = live.rate_limit();
+        use std::sync::atomic::Ordering::Relaxed;
+
+        // TLS termination guard: only a trusted proxy's word counts.
+        if live.require_forwarded_https() {
+            if let Some(p) = peer {
+                if let Some(proto) = jx_core::hardening::forwarded_proto(
+                    p,
+                    req.header("x-forwarded-proto"),
+                    &trusted,
+                ) {
+                    if !proto.eq_ignore_ascii_case("https") {
+                        gate.early = Some(Response::error(
+                            403,
+                            "permission_denied",
+                            "HTTPS required: request arrived via a trusted proxy without X-Forwarded-Proto: https",
+                        ));
+                        return gate;
+                    }
+                }
+            }
+        }
+
+        // Per-IP flood brake (before auth, so credential stuffing
+        // also consumes it).
+        if limits.per_ip_requests_per_minute > 0 {
+            if let Some(ip) = client_ip {
+                if let Err(retry) = live.ip_limiter.check(
+                    &ip.to_string(),
+                    limits.per_ip_requests_per_minute,
+                    limits.per_ip_burst,
+                ) {
+                    live.rate_limited_ip.fetch_add(1, Relaxed);
+                    gate.early = Some(rate_limited(retry, "per-IP"));
+                    return gate;
+                }
+            }
+        }
+
+        // Authenticate once here to name the principal for its
+        // bucket and the audit log. Routing re-checks (cheap) and
+        // remains the authority on route-specific rules.
+        if let Err(e) = self.check_host_origin(req) {
+            gate.early = Some(Response::from_jx(&e));
+            return gate;
+        }
+        let auth_result = match auth {
+            GateAuth::Route => {
+                if path == "/metrics" || path.starts_with("/v1") {
+                    self.authorize(req)
+                } else if path.starts_with("/json") || path == "/cdp" {
+                    self.authorize_cdp(req)
+                } else {
+                    // Unknown route: no auth to check; routing 404s.
+                    return gate;
+                }
+            }
+            GateAuth::Ws("cdp") => self.authorize_cdp(req),
+            GateAuth::Ws(_) => self.authorize(req),
+        };
+        let principal = match auth_result {
+            Ok(p) => p,
+            Err(e) => {
+                // Failed-auth brake: after the burst, failures answer
+                // 429 instead of 403 so guessing slows to the refill.
+                live.auth_failures.fetch_add(1, Relaxed);
+                if limits.auth_failures_per_minute > 0 {
+                    if let Some(ip) = client_ip {
+                        if let Err(retry) = live.auth_failure_limiter.check(
+                            &ip.to_string(),
+                            limits.auth_failures_per_minute,
+                            limits.auth_failure_burst,
+                        ) {
+                            live.rate_limited_auth.fetch_add(1, Relaxed);
+                            gate.early = Some(rate_limited(retry, "failed-auth"));
+                            return gate;
+                        }
+                    }
+                }
+                gate.early = Some(Response::from_jx(&e));
+                return gate;
+            }
+        };
+        gate.principal_obj = Some(principal.clone());
+        gate.principal = match &principal {
+            Principal::Operator => "operator".to_string(),
+            Principal::Scoped(t) => t.name.clone(),
+        };
+
+        // Per-principal bucket; a scoped token's own limits
+        // intersect with the global ones (stricter wins).
+        if limits.requests_per_minute > 0 {
+            let (mut per_minute, mut burst) = (limits.requests_per_minute, limits.burst);
+            if let Principal::Scoped(t) = &principal {
+                if let Some(v) = t.rate_limit_per_minute {
+                    per_minute = per_minute.min(v);
+                }
+                if let Some(v) = t.rate_limit_burst {
+                    burst = burst.min(v);
+                }
+            }
+            if let Err(retry) = live
+                .principal_limiter
+                .check(&gate.principal, per_minute, burst)
+            {
+                live.rate_limited_principal.fetch_add(1, Relaxed);
+                gate.early = Some(rate_limited(retry, "per-principal"));
+                return gate;
+            }
+        }
+        gate
+    }
+
     /// Per-owner usage aggregates for /metrics. Cardinality is
     /// bounded: one owner label per live session owner, and live
     /// sessions are capped by max_concurrent_sessions (<= 256).
@@ -146,6 +330,46 @@ impl Api {
     /// session closes — hence gauges, not counters. Owners are
     /// validated to a safe charset at session creation; label
     /// values are still escaped.
+    /// Rate-limit / auth / audit / reload counters for /metrics.
+    /// Label values are fixed strings (bounded cardinality).
+    fn hardening_metrics(&self) -> String {
+        use std::sync::atomic::Ordering::Relaxed;
+        let live = self.browser.live_auth();
+        let (audit_entries, audit_dropped, audit_file_errors, _) = self.browser.audit().stats();
+        format!(
+            "# HELP jx_rate_limited_total Requests refused by a rate-limit bucket\n\
+             # TYPE jx_rate_limited_total counter\n\
+             jx_rate_limited_total{{scope=\"principal\"}} {}\n\
+             jx_rate_limited_total{{scope=\"ip\"}} {}\n\
+             jx_rate_limited_total{{scope=\"auth\"}} {}\n\
+             # HELP jx_auth_failures_total Failed authentication attempts\n\
+             # TYPE jx_auth_failures_total counter\n\
+             jx_auth_failures_total {}\n\
+             # HELP jx_config_reloads_total Live config reload attempts\n\
+             # TYPE jx_config_reloads_total counter\n\
+             jx_config_reloads_total{{result=\"ok\"}} {}\n\
+             jx_config_reloads_total{{result=\"failed\"}} {}\n\
+             # HELP jx_audit_entries Audit entries held in the ring\n\
+             # TYPE jx_audit_entries gauge\n\
+             jx_audit_entries {}\n\
+             # HELP jx_audit_dropped_total Audit entries rotated out of the ring\n\
+             # TYPE jx_audit_dropped_total counter\n\
+             jx_audit_dropped_total {}\n\
+             # HELP jx_audit_file_errors_total Audit file append failures\n\
+             # TYPE jx_audit_file_errors_total counter\n\
+             jx_audit_file_errors_total {}\n",
+            live.rate_limited_principal.load(Relaxed),
+            live.rate_limited_ip.load(Relaxed),
+            live.rate_limited_auth.load(Relaxed),
+            live.auth_failures.load(Relaxed),
+            live.reloads_ok.load(Relaxed),
+            live.reloads_failed.load(Relaxed),
+            audit_entries,
+            audit_dropped,
+            audit_file_errors,
+        )
+    }
+
     fn owner_metrics(&self) -> String {
         fn esc(v: &str) -> String {
             v.replace('\\', "\\\\")
@@ -391,7 +615,7 @@ impl Api {
                 self.browser.session_count(),
                 self.browser.warm_count(),
                 self.started.elapsed().as_secs(),
-                self.owner_metrics(),
+                self.hardening_metrics() + &self.owner_metrics(),
             );
             return Ok(Response::new(
                 200,
@@ -429,6 +653,43 @@ impl Api {
                     }),
                 )),
                 _ => Ok(method_not_allowed("GET")),
+            },
+
+            ["v1", "admin", "audit"] => match req.method.as_str() {
+                "GET" => {
+                    require_admin(&principal)?;
+                    let limit = req
+                        .query("limit")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(100)
+                        .clamp(1, 1000);
+                    let since = req
+                        .query("since_seq")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let entries = self.browser.audit().entries(since, limit);
+                    let (held, dropped, file_errors, next_seq) = self.browser.audit().stats();
+                    Ok(Response::json(
+                        200,
+                        &json!({
+                            "entries": entries,
+                            "held": held,
+                            "dropped": dropped,
+                            "file_errors": file_errors,
+                            "next_seq": next_seq,
+                        }),
+                    ))
+                }
+                _ => Ok(method_not_allowed("GET")),
+            },
+
+            ["v1", "admin", "reload-config"] => match req.method.as_str() {
+                "POST" => {
+                    require_admin(&principal)?;
+                    let report = self.browser.reload_config()?;
+                    Ok(Response::json(200, &json!(report)))
+                }
+                _ => Ok(method_not_allowed("POST")),
             },
 
             ["v1", "sessions"] => match req.method.as_str() {
@@ -1674,7 +1935,7 @@ impl Api {
             .unwrap_or(host)
             .trim_matches(['[', ']'])
             .to_ascii_lowercase();
-        if self.token.is_none() && self.api_tokens.is_empty() {
+        if self.token.is_none() && !self.browser.live_auth().has_scoped_tokens() {
             let loopback = host_name == "localhost"
                 || host_name == "::1"
                 || host_name
@@ -1728,7 +1989,7 @@ impl Api {
     }
 
     fn authorize_inner(&self, req: &Request, allow_query: bool) -> JxResult<Principal> {
-        if self.token.is_none() && self.api_tokens.is_empty() {
+        if self.token.is_none() && !self.browser.live_auth().has_scoped_tokens() {
             return Ok(Principal::Operator);
         }
         // Header first. A query parameter is accepted only on WebSocket
@@ -1752,7 +2013,7 @@ impl Api {
             {
                 Ok(Principal::Operator)
             }
-            Some(t) => match match_scoped(&self.api_tokens, t) {
+            Some(t) => match match_scoped(&self.browser.live_auth().api_tokens(), t) {
                 Some(scoped) => Ok(Principal::Scoped(scoped.clone())),
                 None => Err(JxError::permission_denied("invalid API token")),
             },
@@ -2030,6 +2291,63 @@ pub(crate) struct CdpAttach {
     pub addr: SocketAddr,
     pub path: String,
     pub close_on_disconnect: bool,
+}
+
+/// Which auth rule the gate applies.
+#[derive(Clone, Copy)]
+enum GateAuth {
+    Route,
+    Ws(&'static str),
+}
+
+/// Result of the hardening gate for one request.
+pub(crate) struct Gate {
+    pub principal: String,
+    pub principal_obj: Option<Principal>,
+    pub client_ip: Option<std::net::IpAddr>,
+    surface: &'static str,
+    audit: bool,
+    pub early: Option<Response>,
+}
+
+/// Explicit 429 with `Retry-After` (seconds) and `retry_after_ms`.
+fn rate_limited(retry_after_ms: u64, scope: &str) -> Response {
+    let mut resp = Response::json(
+        429,
+        &json!({
+            "error": {
+                "kind": "resource_exhausted",
+                "message": format!("rate limit exceeded ({scope}); retry after {retry_after_ms} ms"),
+                "retry_after_ms": retry_after_ms,
+            }
+        }),
+    );
+    resp.headers.push((
+        "Retry-After".to_string(),
+        retry_after_ms.div_ceil(1000).max(1).to_string(),
+    ));
+    resp
+}
+
+/// Session id segment of `/v1/sessions/{id}/...`, if present.
+fn session_id_in_path(path: &str) -> Option<String> {
+    let mut segs = path.split('/').filter(|s| !s.is_empty());
+    match (segs.next(), segs.next(), segs.next()) {
+        (Some("v1"), Some("sessions"), Some(id)) => Some(id.to_string()),
+        _ => None,
+    }
+}
+
+/// Admin surface (audit log, config reload): operator token or a
+/// scoped token with an ADMIN ceiling only.
+fn require_admin(principal: &Principal) -> JxResult<()> {
+    if principal.is_operator() || principal.ceiling() == Permission::Admin {
+        Ok(())
+    } else {
+        Err(JxError::permission_denied(
+            "admin surface requires the operator token or a scoped token with an ADMIN ceiling",
+        ))
+    }
 }
 
 /// Owner/agent names end up in listings and the viewer; keep them to a
