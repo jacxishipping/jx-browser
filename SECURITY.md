@@ -23,11 +23,14 @@ session listings. The full model, including known residuals, is in
 
 - Serve the REST API on loopback, or behind a TLS-terminating proxy
   with a long random `JX_API_TOKEN`. The API itself is plaintext HTTP.
-- Run on a host where local users are trusted: Chromium's DevTools
-  endpoint listens on loopback without authentication, so any local
-  process that finds the port controls that session. Profile
-  directories are `0700`, but same-user processes are inside the trust
-  boundary.
+- Run on a host where local users are trusted: by default Chromium's
+  DevTools endpoint listens on loopback without authentication, so
+  any local process that finds the port controls that session. Set
+  `"cdp_transport": "pipe"` in config to spawn Chromium with
+  `--remote-debugging-pipe` instead — no DevTools listener exists
+  (Unix only; incompatible with the raw CDP endpoint). Profile
+  directories are `0700`, but same-user processes remain inside the
+  trust boundary for files and process access either way.
 - Keep Chromium updated; JX Browser drives your installed browser and
   does not patch it. `--no-sandbox` removes Chromium's sandbox — only
   use it in containers that provide equivalent isolation.

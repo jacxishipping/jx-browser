@@ -14,7 +14,9 @@
 //! which is what CDP on one connection requires anyway.
 
 use jx_core::OptimizationConfig;
-use jx_core::{BrowserMode, JxResult, LaunchOptions, Permission, SessionId, SessionInfo};
+use jx_core::{
+    BrowserMode, CdpTransport, JxResult, LaunchOptions, Permission, SessionId, SessionInfo,
+};
 use jx_network::policy::NavigationPolicy;
 use jx_permission::guard::Operation;
 use jx_platform::chromium::ChromiumBinary;
@@ -81,6 +83,9 @@ pub struct BrowserHandle {
     pub headless_shell: Option<PathBuf>,
     /// Extra Chromium command-line arguments from configuration.
     pub extra_args: Vec<String>,
+    /// CDP transport for every spawned Chromium (`tcp` default, or
+    /// `pipe` for `--remote-debugging-pipe` with no TCP listener).
+    pub transport: CdpTransport,
 }
 
 /// Pre-spawned spare sessions (see `OptimizationConfig::warm_pool_size`).
@@ -192,6 +197,7 @@ impl Browser {
             default_mode: opts.mode,
             headless_shell: None,
             extra_args: Vec::new(),
+            transport: CdpTransport::Tcp,
         }
     }
 
@@ -242,6 +248,7 @@ impl Browser {
             opts.policy = handle.policy.clone();
             opts.headless_shell = handle.headless_shell.clone();
             opts.extra_args = spawn_args(&handle);
+            opts.transport = handle.transport;
             opts.download_dir = Some(handle.paths.downloads.join(id.as_str()));
             let spawned = Session::open(opts);
             let mut pool = lock(&warm);
@@ -519,6 +526,7 @@ impl Browser {
         opts.policy = self.handle.policy.with_allowed_domains(allowed_domains);
         opts.headless_shell = self.handle.headless_shell.clone();
         opts.extra_args = spawn_args(&self.handle);
+        opts.transport = self.handle.transport;
         opts.download_dir = Some(self.handle.paths.downloads.join(id.as_str()));
         opts.auth_profile = auth_profile;
         opts.ttl_seconds = ttl_seconds;
@@ -585,6 +593,7 @@ impl Browser {
         opts.policy = self.handle.policy.with_allowed_domains(allowed_domains);
         opts.headless_shell = self.handle.headless_shell.clone();
         opts.extra_args = spawn_args(&self.handle);
+        opts.transport = self.handle.transport;
         opts.download_dir = Some(self.handle.paths.downloads.join(id.as_str()));
         opts.auth_profile = auth_profile;
         opts.ttl_seconds = ttl_seconds;
@@ -662,6 +671,7 @@ impl Browser {
         proc_opts.headless = mode.headless() && !is_shell;
         proc_opts.no_sandbox = self.handle.no_sandbox;
         proc_opts.extra_args = spawn_args(&self.handle);
+        proc_opts.transport = self.handle.transport;
         let process = jx_process::BrowserProcess::spawn(&proc_opts)?;
         let process = Arc::new(Mutex::new(process));
         lock(&self.shared).push(SharedBrowser {

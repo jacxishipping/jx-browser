@@ -10,7 +10,9 @@
 
 pub mod cdp;
 pub mod http;
+pub mod pipe;
 pub mod ws;
 
 pub use cdp::{CdpConnection, CdpEvent, CdpTarget, InterceptorCommand};
+pub use pipe::{PipeEndpoint, PipeHub};
 pub use ws::{Frame, Opcode};

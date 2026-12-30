@@ -165,6 +165,40 @@ fn default_ceiling() -> String {
     "INTERACT".into()
 }
 
+/// How JX Browser talks CDP to Chromium.
+///
+/// `tcp` (default): Chromium listens on an unauthenticated loopback
+/// DevTools port; any same-user local process that finds the port
+/// controls the session. `pipe`: Chromium is spawned with
+/// `--remote-debugging-pipe` and CDP runs over inherited file
+/// descriptors 3/4 — no listening socket at all, so there is no port
+/// for another local process to connect to. Pipe mode is Unix-only
+/// and incompatible with the raw CDP endpoint (which proxies the TCP
+/// DevTools socket to external Puppeteer/Playwright clients).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CdpTransport {
+    #[default]
+    Tcp,
+    Pipe,
+}
+
+impl CdpTransport {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CdpTransport::Tcp => "tcp",
+            CdpTransport::Pipe => "pipe",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "tcp" => Some(CdpTransport::Tcp),
+            "pipe" => Some(CdpTransport::Pipe),
+            _ => None,
+        }
+    }
+}
+
 /// Top-level configuration, serializable to `jx-browser.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -196,6 +230,11 @@ pub struct BrowserConfig {
     /// trusted Puppeteer/Playwright clients.
     #[serde(default)]
     pub cdp_endpoint_enabled: bool,
+    /// CDP transport: `tcp` (default, loopback DevTools port) or
+    /// `pipe` (`--remote-debugging-pipe`, no listening socket;
+    /// Unix-only, incompatible with `cdp_endpoint_enabled`).
+    #[serde(default)]
+    pub cdp_transport: CdpTransport,
     /// Scoped per-agent API tokens for `serve`. When non-empty, a token
     /// matching one of these authenticates as that principal (owner
     /// forced to its name, ceiling/quota/domains/TTL enforced); the
@@ -217,6 +256,7 @@ impl Default for BrowserConfig {
             data_dir: None,
             extra_args: Vec::new(),
             cdp_endpoint_enabled: false,
+            cdp_transport: CdpTransport::Tcp,
             api_tokens: Vec::new(),
         }
     }
@@ -240,6 +280,12 @@ impl BrowserConfig {
         }
         if o.image_loading != "enabled" && o.image_loading != "disabled" {
             return Err("optimization.image_loading must be \"enabled\" or \"disabled\"".into());
+        }
+        if self.cdp_transport == CdpTransport::Pipe && self.cdp_endpoint_enabled {
+            return Err(
+                "cdp_transport=pipe is incompatible with cdp_endpoint_enabled: the raw CDP endpoint proxies Chromium's TCP DevTools socket, which pipe mode removes"
+                    .into(),
+            );
         }
         if self.navigation_timeout_ms == 0 || self.action_timeout_ms == 0 {
             return Err("timeouts must be > 0".into());
@@ -404,6 +450,18 @@ mod tests {
         );
         assert!(BrowserConfig::from_json(r#"{"optimization":{"image_loading":"maybe"}}"#).is_err());
         assert!(BrowserConfig::from_json(r#"{"unknown_field":1}"#).is_err());
+    }
+
+    #[test]
+    fn cdp_transport_defaults_tcp_and_pipe_conflicts_with_raw_endpoint() {
+        assert_eq!(BrowserConfig::default().cdp_transport, CdpTransport::Tcp);
+        let c = BrowserConfig::from_json(r#"{"cdp_transport":"pipe"}"#).unwrap();
+        assert_eq!(c.cdp_transport, CdpTransport::Pipe);
+        assert!(BrowserConfig::from_json(
+            r#"{"cdp_transport":"pipe","cdp_endpoint_enabled":true}"#
+        )
+        .is_err());
+        assert!(BrowserConfig::from_json(r#"{"cdp_transport":"carrier-pigeon"}"#).is_err());
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! Not `Send`-shared: use one connection per thread (the process manager runs
 //! one browser thread per session).
 
+use crate::pipe::PipeEndpoint;
 use crate::ws::WebSocket;
 use jx_core::{ErrorKind, JxError, JxResult};
 use serde_json::{json, Value};
@@ -79,6 +80,41 @@ pub type EventInterceptor = Box<dyn FnMut(&CdpEvent) -> Vec<InterceptorCommand> 
 /// spawning workers without bound must not grow this set forever;
 /// children past the cap are not tracked (their events are dropped in
 /// flat mode, and the interceptor still sees the attach event).
+/// Wire transport under a connection: WebSocket to the loopback
+/// DevTools port (default), or one endpoint of the
+/// `--remote-debugging-pipe` multiplexer (no listening socket).
+enum Transport {
+    Ws(WebSocket),
+    Pipe(PipeEndpoint),
+}
+
+impl Transport {
+    fn send_text(&mut self, text: &str) -> JxResult<()> {
+        match self {
+            Transport::Ws(ws) => ws.send_text(text),
+            Transport::Pipe(ep) => ep.send_text(text),
+        }
+    }
+    fn read_text(&mut self) -> JxResult<Option<String>> {
+        match self {
+            Transport::Ws(ws) => ws.read_text(),
+            Transport::Pipe(ep) => ep.read_text(),
+        }
+    }
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> JxResult<()> {
+        match self {
+            Transport::Ws(ws) => ws.set_read_timeout(timeout),
+            Transport::Pipe(ep) => ep.set_read_timeout(timeout),
+        }
+    }
+    fn close(&mut self) {
+        match self {
+            Transport::Ws(ws) => ws.close(),
+            Transport::Pipe(ep) => ep.close(),
+        }
+    }
+}
+
 const MAX_CHILD_SESSIONS: usize = 128;
 
 /// Buffered events are capped: a page flooding console/network events
@@ -89,7 +125,7 @@ const MAX_BUFFERED_EVENTS: usize = 4096;
 
 /// A live CDP connection.
 pub struct CdpConnection {
-    ws: WebSocket,
+    transport: Transport,
     next_id: u64,
     events: VecDeque<CdpEvent>,
     interceptor: Option<EventInterceptor>,
@@ -118,7 +154,7 @@ impl CdpConnection {
     pub fn connect(addr: SocketAddr, path: &str, timeout: Duration) -> JxResult<Self> {
         let ws = WebSocket::connect(addr, path, timeout)?;
         Ok(Self {
-            ws,
+            transport: Transport::Ws(ws),
             next_id: 1,
             events: VecDeque::new(),
             interceptor: None,
@@ -144,6 +180,27 @@ impl CdpConnection {
         Self::connect(addr, path, timeout)
     }
 
+    /// Wrap one endpoint of a `--remote-debugging-pipe` hub. The
+    /// endpoint starts at browser level; `attach_flat` routes it to a
+    /// target session like a context-mode page connection.
+    pub fn from_pipe(endpoint: PipeEndpoint) -> Self {
+        Self {
+            transport: Transport::Pipe(endpoint),
+            next_id: 1,
+            events: VecDeque::new(),
+            interceptor: None,
+            dropped_events: 0,
+            session_id: None,
+            child_sessions: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Whether this connection runs over the debugging pipe (no
+    /// DevTools TCP listener exists for its browser).
+    pub fn is_pipe(&self) -> bool {
+        matches!(self.transport, Transport::Pipe(_))
+    }
+
     /// Attach this (browser-level) connection to a target in flat mode
     /// and route all further commands/events through that session.
     pub fn attach_flat(&mut self, target_id: &str) -> JxResult<String> {
@@ -156,6 +213,9 @@ impl CdpConnection {
             .and_then(Value::as_str)
             .ok_or_else(|| JxError::protocol("attachToTarget returned no sessionId"))?
             .to_string();
+        if let Transport::Pipe(ep) = &self.transport {
+            ep.register_session(&session_id);
+        }
         self.session_id = Some(session_id.clone());
         Ok(session_id)
     }
@@ -190,10 +250,10 @@ impl CdpConnection {
         let id = self.next_id;
         self.next_id += 1;
         let msg = self.envelope_to(id, method, &params, session_id);
-        self.ws.send_text(&msg)?;
+        self.transport.send_text(&msg)?;
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
-            let text = match self.ws.read_text() {
+            let text = match self.transport.read_text() {
                 Ok(Some(text)) => text,
                 Ok(None) => {
                     return Err(JxError::new(
@@ -236,7 +296,7 @@ impl CdpConnection {
         let id = self.next_id;
         self.next_id += 1;
         let msg = self.envelope_to(id, method, &params, session_id);
-        self.ws.send_text(&msg)
+        self.transport.send_text(&msg)
     }
 
     /// Send a CDP command and wait for its response.
@@ -261,7 +321,7 @@ impl CdpConnection {
             let id = self.next_id;
             self.next_id += 1;
             let msg = self.envelope(id, method, params);
-            self.ws.send_text(&msg)?;
+            self.transport.send_text(&msg)?;
             pending.insert(id, (idx, method));
         }
         let mut results: Vec<Value> = vec![Value::Null; commands.len()];
@@ -271,7 +331,7 @@ impl CdpConnection {
         // coming. Keep waiting until a real deadline instead of failing.
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         while !pending.is_empty() {
-            let text = match self.ws.read_text() {
+            let text = match self.transport.read_text() {
                 Ok(Some(text)) => text,
                 Ok(None) => {
                     return Err(JxError::new(
@@ -322,7 +382,13 @@ impl CdpConnection {
         let id = self.next_id;
         self.next_id += 1;
         let msg = self.envelope(id, method, &params);
-        self.ws.send_text(&msg)
+        self.transport.send_text(&msg)
+    }
+
+    /// Bound each transport read (call loops still enforce their
+    /// own overall deadline). Used for pipe startup probing.
+    pub fn set_read_timeout(&mut self, timeout: Duration) -> JxResult<()> {
+        self.transport.set_read_timeout(Some(timeout))
     }
 
     /// Install the event interceptor (see [`EventInterceptor`]). Events it
@@ -385,7 +451,7 @@ impl CdpConnection {
                 let id = self.next_id;
                 self.next_id += 1;
                 let msg = self.envelope_to(id, &cmd.method, &cmd.params, cmd.session_id.as_deref());
-                let _ = self.ws.send_text(&msg);
+                let _ = self.transport.send_text(&msg);
             }
         }
         if self.events.len() >= MAX_BUFFERED_EVENTS {
@@ -401,10 +467,11 @@ impl CdpConnection {
         if let Some(ev) = self.events.pop_front() {
             return Ok(Some(ev));
         }
-        self.ws.set_read_timeout(Some(timeout))?;
-        let read = self.ws.read_text();
+        self.transport.set_read_timeout(Some(timeout))?;
+        let read = self.transport.read_text();
         // Restore a generous default for subsequent calls.
-        self.ws.set_read_timeout(Some(Duration::from_secs(60)))?;
+        self.transport
+            .set_read_timeout(Some(Duration::from_secs(60)))?;
         match read {
             Ok(Some(text)) => {
                 let value: Value = serde_json::from_str(&text)?;
@@ -462,6 +529,6 @@ impl CdpConnection {
 
     /// Close the socket.
     pub fn close(&mut self) {
-        self.ws.close();
+        self.transport.close();
     }
 }

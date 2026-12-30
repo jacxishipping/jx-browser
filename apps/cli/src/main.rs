@@ -745,6 +745,7 @@ fn make_browser(cfg: &BrowserConfig) -> JxResult<jx_session::Browser> {
         headless_shell: None,
         // Configured Chromium flags actually reach the spawn.
         extra_args: cfg.extra_args.clone(),
+        transport: cfg.cdp_transport,
     };
     jx_session::Browser::new(handle)
 }
@@ -859,10 +860,16 @@ fn launch(args: &[String]) -> JxResult<ExitCode> {
     let addr = session.process.addr();
     let version = session.process.browser_version().to_string();
     drop(session);
-    println!(
-        "launched: session={id} mode={} cdp=http://{addr} ({version})",
-        mode.as_str()
-    );
+    match addr {
+        Some(addr) => println!(
+            "launched: session={id} mode={} cdp=http://{addr} ({version})",
+            mode.as_str()
+        ),
+        None => println!(
+            "launched: session={id} mode={} cdp=pipe (no DevTools listener) ({version})",
+            mode.as_str()
+        ),
+    }
     println!("press Ctrl-C to stop");
     // Wait until a shutdown signal arrives; Drop then stops Chromium.
     while !jx_api::shutdown_requested() {

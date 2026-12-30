@@ -1,7 +1,7 @@
 //! Chromium process: spawn with an isolated profile, wait for the DevTools
 //! endpoint, expose its address, and shut down cleanly (or force-kill).
 
-use jx_core::{ErrorKind, JxError, JxResult};
+use jx_core::{CdpTransport, ErrorKind, JxError, JxResult};
 use jx_platform::process_control::wait_group_gone;
 use jx_platform::{kill_tree, Platform};
 use std::net::SocketAddr;
@@ -26,6 +26,10 @@ pub struct BrowserProcessOptions {
     pub extra_args: Vec<String>,
     /// How long to wait for the DevTools endpoint.
     pub startup_timeout: Duration,
+    /// CDP transport. `Pipe` spawns Chromium with
+    /// `--remote-debugging-pipe` (fds 3/4, no TCP listener; Unix
+    /// only). `Tcp` is the default loopback DevTools port.
+    pub transport: CdpTransport,
 }
 
 impl BrowserProcessOptions {
@@ -38,6 +42,7 @@ impl BrowserProcessOptions {
             no_sandbox: false,
             extra_args: Vec::new(),
             startup_timeout: Duration::from_secs(30),
+            transport: CdpTransport::Tcp,
         }
     }
 }
@@ -47,7 +52,10 @@ impl BrowserProcessOptions {
 pub struct BrowserProcess {
     child: Option<Child>,
     pid: u32,
-    addr: SocketAddr,
+    /// DevTools TCP address; `None` in pipe mode (no listener).
+    addr: Option<SocketAddr>,
+    /// Pipe multiplexer; `Some` only in pipe mode.
+    pipe: Option<std::sync::Arc<jx_cdp::PipeHub>>,
     user_data_dir: PathBuf,
     version: jx_cdp::http::DevToolsVersion,
     started: Instant,
@@ -227,6 +235,35 @@ fn wait_for_devtools_port(
     }
 }
 
+/// `Browser.getVersion` over the pipe, bounded by the startup
+/// deadline. Maps the result onto the `/json/version` shape so the
+/// rest of the runtime does not care which transport answered.
+fn pipe_version(
+    hub: &std::sync::Arc<jx_cdp::PipeHub>,
+    deadline: Instant,
+) -> JxResult<jx_cdp::http::DevToolsVersion> {
+    let mut conn = jx_cdp::CdpConnection::from_pipe(hub.endpoint()?);
+    // The call loop's own deadline is 60 s; the endpoint read timeout
+    // is what bounds each wait, so set it to the startup budget.
+    conn.set_read_timeout(deadline.saturating_duration_since(Instant::now()))?;
+    let result = conn.call("Browser.getVersion", serde_json::json!({}))?;
+    let get = |k: &str| {
+        result
+            .get(k)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    Ok(jx_cdp::http::DevToolsVersion {
+        browser: get("product"),
+        protocol_version: get("protocolVersion"),
+        user_agent: get("userAgent"),
+        v8_version: get("jsVersion"),
+        webkit_version: String::new(),
+        web_socket_debugger_url: None,
+    })
+}
+
 impl BrowserProcess {
     /// Spawn Chromium and wait until its DevTools endpoint answers.
     pub fn spawn(opts: &BrowserProcessOptions) -> JxResult<Self> {
@@ -245,9 +282,49 @@ impl BrowserProcess {
         let requested_port = opts.port;
         let port_arg = requested_port.unwrap_or(0);
 
+        // Pipe transport: two os pipes whose child ends become fds
+        // 3 (commands in) and 4 (messages out) via pre_exec dup2.
+        // All ends are CLOEXEC; dup2 clears it on 3/4 in the child,
+        // and the parent closes its copies of the child ends after
+        // spawn so EOF means Chromium really exited.
+        #[cfg(unix)]
+        let pipe_fds: Option<(i32, i32, i32, i32)> = if opts.transport == CdpTransport::Pipe {
+            // (parent_write, child_read, parent_read, child_write)
+            let mut cmd_pipe = [0i32; 2];
+            let mut msg_pipe = [0i32; 2];
+            let ok = unsafe {
+                libc::pipe2(cmd_pipe.as_mut_ptr(), libc::O_CLOEXEC) == 0
+                    && libc::pipe2(msg_pipe.as_mut_ptr(), libc::O_CLOEXEC) == 0
+            };
+            if !ok {
+                return Err(JxError::new(
+                    ErrorKind::BrowserUnavailable,
+                    format!(
+                        "failed to create CDP pipe: {}",
+                        std::io::Error::last_os_error()
+                    ),
+                ));
+            }
+            Some((cmd_pipe[1], cmd_pipe[0], msg_pipe[0], msg_pipe[1]))
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        if opts.transport == CdpTransport::Pipe {
+            return Err(JxError::new(
+                ErrorKind::BrowserUnavailable,
+                "cdp_transport=pipe is only supported on Unix (inherited fds 3/4); use tcp on this platform",
+            ));
+        }
+
         let mut cmd = Command::new(&opts.binary);
-        cmd.arg(format!("--remote-debugging-port={port_arg}"))
-            .arg("--remote-debugging-address=127.0.0.1")
+        if opts.transport == CdpTransport::Pipe {
+            cmd.arg("--remote-debugging-pipe");
+        } else {
+            cmd.arg(format!("--remote-debugging-port={port_arg}"))
+                .arg("--remote-debugging-address=127.0.0.1");
+        }
+        cmd
             .arg(format!("--user-data-dir={}", opts.user_data_dir.display()))
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
@@ -295,6 +372,39 @@ impl BrowserProcess {
             use std::os::unix::process::CommandExt;
             // Own process group, so shutdown can signal the whole tree.
             cmd.process_group(0);
+            if let Some((parent_write, child_read, parent_read, child_write)) = pipe_fds {
+                // SAFETY: pre_exec runs in the forked child before
+                // exec; only async-signal-safe libc calls here.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if libc::dup2(child_read, 3) < 0 || libc::dup2(child_write, 4) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        // dup2 onto itself is a no-op that keeps
+                        // FD_CLOEXEC: when the pipes landed on fds
+                        // 3/4 already, exec would close them and
+                        // Chromium would see EOF and exit. Clear
+                        // CLOEXEC explicitly on both.
+                        for fd in [3, 4] {
+                            let flags = libc::fcntl(fd, libc::F_GETFD);
+                            if flags < 0
+                                || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+                            {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                        }
+                        // Close the originals (unless they already
+                        // were 3/4) and the parent ends, so the child
+                        // holds exactly fds 3 and 4 for the pipe.
+                        for fd in [child_read, child_write, parent_write, parent_read] {
+                            if fd > 4 {
+                                libc::close(fd);
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+            }
         }
 
         let mut child = cmd.spawn().map_err(|e| {
@@ -309,6 +419,56 @@ impl BrowserProcess {
         }
 
         let deadline = Instant::now() + opts.startup_timeout;
+        #[cfg(unix)]
+        let pipe = match pipe_fds {
+            Some((parent_write, child_read, parent_read, child_write)) => {
+                use std::os::unix::io::FromRawFd;
+                // Parent closes the child ends: EOF on our read end
+                // then means Chromium (and only Chromium) is gone.
+                unsafe {
+                    libc::close(child_read);
+                    libc::close(child_write);
+                    Some(jx_cdp::PipeHub::new(
+                        std::fs::File::from_raw_fd(parent_read),
+                        std::fs::File::from_raw_fd(parent_write),
+                    ))
+                }
+            }
+            None => None,
+        };
+        #[cfg(not(unix))]
+        let pipe: Option<std::sync::Arc<jx_cdp::PipeHub>> = None;
+        if let Some(hub) = &pipe {
+            // Readiness + version over the pipe itself: there is no
+            // /json/version to poll. Browser.getVersion answers at
+            // browser level once DevTools is up; a dead child closes
+            // the pipe and the call fails fast.
+            let version = match pipe_version(hub, deadline) {
+                Ok(v) => v,
+                Err(e) => {
+                    terminate_startup_child(&mut child, pid);
+                    let tail = read_log_tail(&log_path, 2048);
+                    let tail = tail.trim();
+                    return Err(JxError::new(
+                        e.kind,
+                        if tail.is_empty() {
+                            format!("Chromium CDP pipe did not come up: {}", e.message)
+                        } else {
+                            format!("Chromium CDP pipe did not come up: {}: {tail}", e.message)
+                        },
+                    ));
+                }
+            };
+            return Ok(Self {
+                child: Some(child),
+                pid,
+                addr: None,
+                pipe: Some(std::sync::Arc::clone(hub)),
+                user_data_dir: opts.user_data_dir.clone(),
+                version,
+                started: Instant::now(),
+            });
+        }
         let port = match requested_port {
             Some(p) => p,
             None => {
@@ -360,16 +520,32 @@ impl BrowserProcess {
         Ok(Self {
             child: Some(child),
             pid,
-            addr,
+            addr: Some(addr),
+            pipe: None,
             user_data_dir: opts.user_data_dir.clone(),
             version,
             started: Instant::now(),
         })
     }
 
-    /// Loopback address of the DevTools HTTP endpoint.
-    pub fn addr(&self) -> SocketAddr {
+    /// Loopback address of the DevTools HTTP endpoint; `None` in
+    /// pipe mode, where no DevTools socket exists.
+    pub fn addr(&self) -> Option<SocketAddr> {
         self.addr
+    }
+
+    /// CDP transport this process was spawned with.
+    pub fn transport(&self) -> CdpTransport {
+        if self.pipe.is_some() {
+            CdpTransport::Pipe
+        } else {
+            CdpTransport::Tcp
+        }
+    }
+
+    /// Pipe multiplexer for minting CDP endpoints; `None` in TCP mode.
+    pub fn pipe_hub(&self) -> Option<std::sync::Arc<jx_cdp::PipeHub>> {
+        self.pipe.clone()
     }
 
     pub fn pid(&self) -> u32 {

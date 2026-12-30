@@ -13,7 +13,7 @@ JX Browser treats every page as hostile and every agent as partially trusted.
 | Network attacker / SSRF | Redirects a browser to internal services | Private/loopback/link-local/metadata blocking on **every request** (Fetch-domain interception: redirects, subresources, form posts, page `fetch()`), DNS-rebinding check |
 | Credential theft | Reads cookies or headers from logs | Header/URL/fragment redaction by default; profiles are per-session and never logged |
 | Local attacker (other user) | Reads profile directories | Data/profile/download dirs forced to `0700` on Unix |
-| Local attacker (same user) | Connects to Chromium's DevTools port | **Residual:** DevTools is unauthenticated loopback; same-user processes are inside the trust boundary. Run one service user per tenant |
+| Local attacker (same user) | Connects to Chromium's DevTools port | Default `tcp` transport: **residual** — DevTools is unauthenticated loopback, same-user processes are inside the trust boundary. Opt-in `pipe` transport removes the listener entirely (see below); still run one service user per tenant |
 | Hostile website | DNS-rebinding / CSRF against loopback REST | Loopback `Host` required without a credential; cross-origin `Origin` rejected; query credentials only on WS upgrades |
 | Prompt-injected agent | Floods sessions/tabs/downloads, exfiltrates via page requests | Session/tab/connection/message caps, download denial by default, per-request SSRF policy, permission levels |
 
@@ -156,6 +156,31 @@ identify agents *within* that tenant for ownership checks and
 coordination, and permission levels are granted by the operator's
 client at launch. Do not share one server between mutually distrustful
 tenants — run one process (and OS user) per tenant.
+
+## CDP transport: TCP (default) vs pipe
+
+`cdp_transport` in config selects how JX Browser itself talks CDP to
+Chromium. It is operator-level: every session the process spawns
+(process-per-session, context mode, warm pool) uses it, and session
+listings report it as `transport`.
+
+- `"tcp"` (default): Chromium listens on an unauthenticated loopback
+  DevTools port. Any same-user local process that finds the port
+  controls that session — the long-standing residual above.
+- `"pipe"`: Chromium is spawned with `--remote-debugging-pipe` and
+  CDP runs over inherited file descriptors 3/4, multiplexed by JX
+  Browser onto per-tab logical connections. **No DevTools socket
+  exists**, so there is no port for another local process to connect
+  to; that specific residual is closed. Unix only.
+
+What pipe mode does not change: a same-user attacker who can read the
+profile directory, ptrace the browser, or call the REST/MCP API with
+a valid credential is unaffected — pipe mode removes the listening
+socket, not the same-user trust boundary around files and processes.
+The raw CDP endpoint below proxies the TCP DevTools socket, so it is
+incompatible with pipe mode: config validation rejects
+`cdp_transport: "pipe"` together with `cdp_endpoint_enabled: true`,
+and the endpoint refuses pipe sessions explicitly.
 
 ## Raw CDP endpoint (opt-in)
 

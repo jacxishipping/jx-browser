@@ -149,6 +149,7 @@ pub fn run(args: &[String]) -> JxResult<ExitCode> {
                 default_mode: mode,
                 headless_shell: None,
                 extra_args: Vec::new(),
+                transport: jx_core::CdpTransport::Tcp,
             };
             let browser = Browser::new(handle)?;
             let _session = browser.new_session("bench")?;
@@ -194,6 +195,7 @@ pub fn run(args: &[String]) -> JxResult<ExitCode> {
             default_mode: jx_core::BrowserMode::Lightweight,
             headless_shell: None,
             extra_args: Vec::new(),
+            transport: jx_core::CdpTransport::Tcp,
         };
         let browser = Browser::new(handle)?;
         let _session = browser.new_session("bench")?;
@@ -233,6 +235,7 @@ pub fn run(args: &[String]) -> JxResult<ExitCode> {
         default_mode: jx_core::BrowserMode::Lightweight,
         headless_shell: None,
         extra_args: Vec::new(),
+        transport: jx_core::CdpTransport::Tcp,
     };
     let browser = Browser::new(handle)?;
     let mut nav = Vec::new();

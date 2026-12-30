@@ -490,6 +490,10 @@ pub struct SessionInfo {
     /// `process` (dedicated Chromium) or `context` (shared process).
     #[serde(default = "default_isolation")]
     pub isolation: String,
+    /// `tcp` (loopback DevTools port) or `pipe`
+    /// (`--remote-debugging-pipe`, no listening socket).
+    #[serde(default = "default_transport")]
+    pub transport: String,
     pub created_at_ms: u64,
     pub tabs: Vec<TabInfo>,
     pub suspended: bool,
@@ -497,6 +501,10 @@ pub struct SessionInfo {
 
 fn default_isolation() -> String {
     "process".into()
+}
+
+fn default_transport() -> String {
+    "tcp".into()
 }
 
 /// One network event captured by the network engine.

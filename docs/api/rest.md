@@ -203,6 +203,10 @@ curl -s -H "Authorization: Bearer $JX_API_TOKEN" \
 ## Raw CDP endpoint (Browserless-compatible)
 
 Opt-in via `"cdp_endpoint_enabled": true` in config (default off).
+Requires the default `"cdp_transport": "tcp"`: with
+`"cdp_transport": "pipe"` Chromium has no DevTools socket to proxy,
+config validation rejects the combination, and this endpoint
+refuses pipe sessions. Session listings report `transport`.
 Existing Puppeteer/Playwright code then works against `serve` by
 changing only the endpoint:
 
