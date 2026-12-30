@@ -577,6 +577,32 @@ test("actions, waits, dialogs, downloads, emulation, cookies, routes, page error
       ),
     );
 
+    // Visual baselines: capture, identical diff, change, mask, delete.
+    const baseline = await session.captureBaseline("sdk-home");
+    assert.equal(baseline.name, "sdk-home");
+    assert.ok(baseline.width > 0 && baseline.png_bytes > 0);
+    const sameDiff = await session.visualDiff("sdk-home", { max_diff_ratio: 0.01 });
+    assert.equal(sameDiff.passed, true, JSON.stringify(sameDiff.regions));
+    await session.evaluate("document.querySelector('h1').style.background = '#cc2222'; 'ok'");
+    const changedDiff = await session.visualDiff("sdk-home", { include_diff_image: true });
+    assert.ok(changedDiff.changed_pixels > 0, JSON.stringify(changedDiff));
+    assert.ok(changedDiff.regions.length >= 1);
+    assert.ok((changedDiff.diff_image_base64 ?? "").length > 100);
+    const maskedDiff = await session.visualDiff("sdk-home", { mask_selectors: ["h1"] });
+    assert.ok(maskedDiff.masked_pixels > 0, JSON.stringify(maskedDiff));
+    assert.ok(
+      maskedDiff.changed_pixels < changedDiff.changed_pixels,
+      JSON.stringify(maskedDiff),
+    );
+    assert.ok(
+      (await browser.listBaselines()).baselines.some((b) => b.name === "sdk-home"),
+    );
+    assert.equal((await browser.listBaselines("someone-else")).baselines.length, 0);
+    await browser.deleteBaseline("sdk-home");
+    assert.ok(
+      !(await browser.listBaselines()).baselines.some((b) => b.name === "sdk-home"),
+    );
+
     // Browser permissions (ADMIN session): grant/list/reset.
     await session.setPermission("geolocation", "granted");
     assert.equal(

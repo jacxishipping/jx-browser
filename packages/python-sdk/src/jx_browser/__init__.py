@@ -297,6 +297,24 @@ class JXBrowser:
             args["owner"] = owner
         return _json_of(self._client.call_tool("browser_delete_checkpoint", args))
 
+    def list_baselines(self, owner: Optional[str] = None) -> dict[str, Any]:
+        """List the owner's visual baselines (metadata only)."""
+        args = {}
+        owner = owner or self._launch_args.get("owner")
+        if owner:
+            args["owner"] = owner
+        return _json_of(self._client.call_tool("browser_list_baselines", args))
+
+    def delete_baseline(
+        self, name: str, owner: Optional[str] = None
+    ) -> dict[str, Any]:
+        """Delete one of the owner's visual baselines."""
+        args: dict[str, Any] = {"name": name}
+        owner = owner or self._launch_args.get("owner")
+        if owner:
+            args["owner"] = owner
+        return _json_of(self._client.call_tool("browser_delete_baseline", args))
+
     def audit_log(self, limit: int = 100, since_seq: int = 0) -> dict[str, Any]:
         """Content-free audit log (operator surface): who/what/when/
         outcome for REST and MCP calls. ``since_seq`` pages forward."""
@@ -984,6 +1002,19 @@ class Session:
         if options.get("format") == "markdown":
             return _text_of(blocks)
         return _json_of(blocks)
+
+    def capture_baseline(self, name: str) -> dict[str, Any]:
+        """Capture the viewport as a named visual baseline for this
+        session's owner (INTERACT; overwrites the same name)."""
+        return _json_of(self._call("browser_capture_baseline", {"name": name}))
+
+    def visual_diff(self, name: str, **options: Any) -> dict[str, Any]:
+        """Pixel-diff the current viewport against a named baseline.
+        Options: threshold, max_diff_ratio, mask_selectors,
+        include_diff_image."""
+        return _json_of(
+            self._call("browser_visual_diff", {"name": name, **options})
+        )
 
     def checkpoint(
         self, name: Optional[str] = None, ttl_seconds: Optional[int] = None

@@ -238,6 +238,33 @@ pub fn tools() -> Vec<ToolDef> {
             }), &["session_id"]),
         },
         ToolDef {
+            name: "browser_capture_baseline",
+            description: "Capture the active tab's viewport PNG as a named visual baseline for the session owner (INTERACT; overwrites same name). Stored owner-scoped in the data dir (0600, max 64 per owner, PNG max 16MiB, max 16M pixels). Viewport only, so later diffs have a stable coordinate space. Returns baseline metadata (dimensions, redacted URL), never image data.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "name": { "type": "string", "description": "Baseline name [A-Za-z0-9._@-]{1,64}" } }), &["session_id", "name"]),
+        },
+        ToolDef {
+            name: "browser_visual_diff",
+            description: "Compare the active tab's current viewport against a named baseline (READ). Pixel diff runs in-page on a canvas (Chromium decodes both PNGs; no image leaves the machine). A pixel is changed when any RGBA channel differs by more than threshold (0-255, default 16). mask_selectors (CSS, open shadow pierced, max 32) exclude element rects from numerator and denominator; unmatched selectors are reported in mask_not_found. Returns changed/compared/masked pixels, diff_ratio, identical, changed-region boxes (32px grid cells merged, largest first, max 20), and passed when max_diff_ratio is given. Dimension mismatch fails explicitly. include_diff_image adds a bounded PNG (changed pixels red over dimmed current; dropped with diff_image_dropped past 8MiB base64).",
+            input_schema: obj(json!({
+                "session_id": session_id_prop(),
+                "name": { "type": "string" },
+                "threshold": { "type": "integer", "minimum": 0, "maximum": 255 },
+                "max_diff_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+                "mask_selectors": { "type": "array", "items": { "type": "string" }, "maxItems": 32 },
+                "include_diff_image": { "type": "boolean" }
+            }), &["session_id", "name"]),
+        },
+        ToolDef {
+            name: "browser_list_baselines",
+            description: "List an owner's visual baselines (metadata only, never image data; corrupt entries flagged). Owner defaults to mcp-agent; baselines are per-owner and unreachable across owners.",
+            input_schema: obj(json!({ "owner": { "type": "string" } }), &[]),
+        },
+        ToolDef {
+            name: "browser_delete_baseline",
+            description: "Delete one of an owner's visual baselines. Owner defaults to mcp-agent.",
+            input_schema: obj(json!({ "name": { "type": "string" }, "owner": { "type": "string" } }), &["name"]),
+        },
+        ToolDef {
             name: "browser_pdf",
             description: "Render the page to PDF (headless modes only). Returns JSON {mime_type, bytes, data} with base64 data. Dimensions in inches; defaults US Letter, 0.4in margins, scale 1.",
             input_schema: obj(json!({
@@ -844,6 +871,19 @@ fn returned_bytes(name: &str, content: &[Value]) -> (Option<&'static str>, u64) 
                 .sum();
             (Some("screenshot"), bytes)
         }
+        "browser_visual_diff" => {
+            let bytes = content
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .filter_map(|t| serde_json::from_str::<Value>(t).ok())
+                .filter_map(|v| {
+                    v.get("diff_image_base64")
+                        .and_then(Value::as_str)
+                        .map(b64_len)
+                })
+                .sum();
+            (Some("screenshot"), bytes)
+        }
         "browser_pdf" => {
             let bytes = content
                 .iter()
@@ -1057,6 +1097,22 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
                 )?;
                 Ok(json_text(&report))
             }
+        };
+    }
+
+    // Baseline list/delete need no live session (files in the data
+    // dir, owner-scoped like checkpoints).
+    if matches!(name, "browser_list_baselines" | "browser_delete_baseline") {
+        let owner = args
+            .get("owner")
+            .and_then(Value::as_str)
+            .unwrap_or("mcp-agent");
+        jx_api::router::validate_owner(owner)?;
+        return match name {
+            "browser_list_baselines" => Ok(json_text(&browser.list_baselines(owner)?)),
+            _ => Ok(json_text(
+                &browser.delete_baseline(owner, require_str(args, "name")?)?,
+            )),
         };
     }
 
@@ -1378,6 +1434,51 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             Ok(vec![
                 json!({ "type": "image", "data": encoded, "mimeType": mime }),
             ])
+        }
+        "browser_capture_baseline" => {
+            let name = require_str(args, "name")?.to_string();
+            browser.get(&session_id, &agent, Operation::ManageBaselines)?;
+            Ok(json_text(&browser.capture_baseline(
+                &session_id,
+                &agent,
+                &name,
+            )?))
+        }
+        "browser_visual_diff" => {
+            let name = require_str(args, "name")?.to_string();
+            let opts = jx_session::visual::VisualDiffOptions {
+                threshold: args
+                    .get("threshold")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(jx_session::visual::DEFAULT_THRESHOLD),
+                max_diff_ratio: args.get("max_diff_ratio").and_then(Value::as_f64),
+                mask_selectors: args
+                    .get("mask_selectors")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                include_diff_image: args
+                    .get("include_diff_image")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            if args.get("threshold").is_some_and(|v| v.as_u64().is_none()) {
+                return Err(jx_core::JxError::invalid_argument(
+                    "threshold must be an integer 0..=255",
+                ));
+            }
+            browser.get(&session_id, &agent, Operation::VisualDiff)?;
+            Ok(json_text(&browser.visual_diff(
+                &session_id,
+                &agent,
+                &name,
+                &opts,
+            )?))
         }
         "browser_pdf" => {
             let opts: PdfOptions = serde_json::from_value(args.clone()).map_err(|e| {

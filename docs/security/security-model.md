@@ -75,6 +75,22 @@ expired files pruned on list/create/restore, corrupt files are an
 explicit error, never a half-restore. List/create responses carry
 redacted tab URLs only.
 
+## Visual baselines
+
+A named baseline is a viewport screenshot, which can show
+logged-in content, so it is stored like other credential-adjacent
+state: `visual-baselines/<owner>/<name>.json` in the data dir,
+directories `0700`, files `0600`, atomic write, owner-scoped
+(scoped tokens are forced to their own name; another owner's
+baselines are unreachable). Capture requires INTERACT (it writes
+a file), diff is READ. Bounds: 64 baselines per owner (explicit
+failure, no silent eviction), 16 MiB PNG, 16M pixels, 32 mask
+selectors, 20 reported regions, diff image dropped (flagged)
+past 8 MiB base64. The diff runs in-page on a canvas with a fixed
+program — the two PNGs and options are data, never code — and
+only statistics, region boxes, and the optional diff image
+return. Baseline names are templated out of the audit log.
+
 ## Playwright storage state and HAR import
 
 A storage state (cookies + per-origin localStorage) is a credential

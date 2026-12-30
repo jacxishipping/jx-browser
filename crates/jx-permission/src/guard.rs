@@ -37,6 +37,9 @@ pub enum Operation {
     /// Form schema discovery: fixed scan, current values never
     /// returned. Same read-only class as extraction.
     GetFormSchema,
+    /// Visual diff against a stored baseline: fixed in-page canvas
+    /// program over two screenshots, read-only class.
+    VisualDiff,
     // INTERACT
     Navigate,
     Click,
@@ -68,6 +71,9 @@ pub enum Operation {
     /// UploadFile (checked by the handler, refused in
     /// prevalidation before any mutation).
     FillForm,
+    /// Capture/list/delete named visual baselines: writes/deletes
+    /// owner-scoped files in the data dir, so INTERACT, not READ.
+    ManageBaselines,
     // DOWNLOAD
     Download,
     /// Setting files on a file input exposes local files to the page,
@@ -132,10 +138,11 @@ impl Operation {
             | A11yAudit
             | GetConsoleLogs
             | GetWatches
-            | GetFormSchema => Permission::Read,
+            | GetFormSchema
+            | VisualDiff => Permission::Read,
             Navigate | Click | Type | Fill | Press | Hover | Scroll | SelectOption | Check
             | DragAndDrop | SetDialogPolicy | SetPopupPolicy | Emulate | Replay | RequestHuman
-            | ClipboardWrite | FillForm => Permission::Interact,
+            | ClipboardWrite | FillForm | ManageBaselines => Permission::Interact,
             Download | UploadFile => Permission::Download,
             GetNetworkLogs | InterceptNetwork | ManageCookies | ExportRecording | ManageWatches => {
                 Permission::Network
@@ -173,6 +180,7 @@ impl Operation {
             GetConsoleLogs => "get_console_logs",
             GetWatches => "get_watches",
             GetFormSchema => "get_form_schema",
+            VisualDiff => "visual_diff",
             Navigate => "navigate",
             Click => "click",
             Type => "type",
@@ -191,6 +199,7 @@ impl Operation {
             RequestHuman => "request_human",
             ClipboardWrite => "clipboard_write",
             FillForm => "fill_form",
+            ManageBaselines => "manage_baselines",
             Download => "download",
             GetNetworkLogs => "get_network_logs",
             InterceptNetwork => "intercept_network",

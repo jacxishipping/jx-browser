@@ -570,6 +570,27 @@ def test_actions_waits_dialogs_downloads_emulation_cookies_routes_errors(
         for c in browser.list_checkpoints()["checkpoints"]
     )
 
+    # Visual baselines: capture, identical diff, change, mask, delete.
+    baseline = session.capture_baseline("sdk-home")
+    assert baseline["name"] == "sdk-home", baseline
+    assert baseline["width"] > 0 and baseline["png_bytes"] > 0, baseline
+    same_diff = session.visual_diff("sdk-home", max_diff_ratio=0.01)
+    assert same_diff["passed"] is True, same_diff
+    session.evaluate("document.querySelector('h1').style.background = '#cc2222'; 'ok'")
+    changed_diff = session.visual_diff("sdk-home", include_diff_image=True)
+    assert changed_diff["changed_pixels"] > 0, changed_diff
+    assert len(changed_diff["regions"]) >= 1, changed_diff
+    assert len(changed_diff.get("diff_image_base64", "")) > 100, changed_diff
+    masked_diff = session.visual_diff("sdk-home", mask_selectors=["h1"])
+    assert masked_diff["masked_pixels"] > 0, masked_diff
+    assert masked_diff["changed_pixels"] < changed_diff["changed_pixels"], masked_diff
+    assert any(b["name"] == "sdk-home" for b in browser.list_baselines()["baselines"])
+    assert browser.list_baselines("someone-else")["baselines"] == []
+    browser.delete_baseline("sdk-home")
+    assert not any(
+        b["name"] == "sdk-home" for b in browser.list_baselines()["baselines"]
+    )
+
     # Browser permissions (ADMIN session): grant/deny/list/reset.
     session.set_permission("geolocation", "granted")
     assert session.evaluate(

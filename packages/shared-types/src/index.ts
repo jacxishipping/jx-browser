@@ -1060,6 +1060,71 @@ export interface CheckpointRestoreReport {
   warnings: string[];
 }
 
+/** Visual baseline metadata (browser_capture_baseline /
+ * browser_list_baselines). Image data is never returned in lists;
+ * the stored file is owner-scoped 0600 in the data dir. */
+export interface BaselineMeta {
+  name: string;
+  owner: string;
+  width: number;
+  height: number;
+  png_bytes: number;
+  file_bytes: number;
+  /** Redacted URL of the captured tab. */
+  url: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+  /** Present only on corrupt entries in a baseline list. */
+  corrupt?: boolean;
+  error?: string;
+}
+
+export interface BaselineList {
+  owner: string;
+  baselines: BaselineMeta[];
+}
+
+export interface VisualDiffOptions {
+  /** Per-channel tolerance 0..255 (default 16). */
+  threshold?: number;
+  /** Pass bound: passed = diff_ratio <= max_diff_ratio. */
+  max_diff_ratio?: number;
+  /** CSS selectors excluded from the comparison (max 32). */
+  mask_selectors?: string[];
+  /** Include a bounded diff PNG (changed pixels red). */
+  include_diff_image?: boolean;
+}
+
+export interface VisualDiffRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  changed_pixels: number;
+}
+
+/** Result of browser_visual_diff / POST .../visual-diff. */
+export interface VisualDiffResult {
+  name: string;
+  owner: string;
+  width: number;
+  height: number;
+  threshold: number;
+  changed_pixels: number;
+  compared_pixels: number;
+  masked_pixels: number;
+  diff_ratio: number;
+  identical: boolean;
+  max_diff_ratio?: number;
+  passed?: boolean;
+  regions: VisualDiffRegion[];
+  regions_total: number;
+  mask_not_found: string[];
+  diff_image_base64?: string;
+  diff_image_mime?: string;
+  diff_image_dropped?: boolean;
+}
+
 /** One content-free audit record (browser_get_audit_log /
  * GET /v1/admin/audit): who/what/when/outcome only — never bodies,
  * headers, tokens, typed text, or raw URLs. */

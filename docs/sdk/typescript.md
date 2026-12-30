@@ -50,7 +50,7 @@ await browser.close();
   `accessibilityTree`, `ariaSnapshot`, `interactiveElements`, `links`, `tables`, `extract` (declarative structured extraction, `{data, errors}`), `formSchema`/`fillForm` (form discovery + prevalidated multi-field fill; file fields DOWNLOAD), `screenshot`,
   `fullPageScreenshot`, `elementScreenshot`, `pdf`, `evaluate` (ADMIN), `networkLogs`, `consoleLogs`, `a11yAudit`, `clipboardRead` (ADMIN), `clipboardWrite`, `addRouteRule`, `importHar`,
   `listFrames`, `waitForFrame` (plus `frame_id` options on `click`/`fill`/`text`/`compactPage`/`interactiveElements`), `listRouteRules`, `clearRouteRules`, `setBodyCapture`, `pageErrors`, `exportRecording`, `replay`, `captureFrames`, `reload`, `compactPage`,
-  `saveProfile`, `checkpoint` (ADMIN), `har`, `trace`, `status`, `close`; `JXBrowser` also has `listCheckpoints` / `restoreCheckpoint` / `deleteCheckpoint` for resume after a server restart
+  `captureBaseline`, `visualDiff`, `saveProfile`, `checkpoint` (ADMIN), `har`, `trace`, `status`, `close`; `JXBrowser` also has `listCheckpoints` / `restoreCheckpoint` / `deleteCheckpoint` and `listBaselines` / `deleteBaseline` for resume after a server restart
 - Launch options include `profile`, `storageState` (Playwright storage state, mutually exclusive with `profile`), `isolation` and `emulation`
   (viewport/locale/timezone/geolocation/user agent, also settable live
   via `setEmulation`).

@@ -473,7 +473,7 @@ pub fn route_template(path: &str) -> String {
     for seg in segs {
         let placeholder = match prev {
             "sessions" => Some("{id}"),
-            "checkpoints" => Some("{id}"),
+            "checkpoints" | "baselines" => Some("{id}"),
             "routes" if seg.chars().all(|c| c.is_ascii_digit()) => Some("{rule_id}"),
             _ => None,
         };
