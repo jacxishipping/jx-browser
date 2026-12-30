@@ -2835,3 +2835,364 @@ fn pipe_transport_session_end_to_end_and_context_mode() {
     assert_eq!(pids[0], pids[1], "contexts share the pipe process");
     b.shutdown();
 }
+
+#[test]
+fn popups_are_intercepted_adopted_and_permissions_apply() {
+    // Only the main origin is allowlisted for private access. A
+    // popup to the second loopback origin must be stopped by Fetch
+    // interception armed before its first navigation — popups used
+    // to navigate with no interception at all.
+    let secret = serve(&[(
+        "/secret",
+        "<!doctype html><title>Secret</title><body>SECRET-DATA</body>",
+    )]);
+    let base = serve(&[
+        (
+            "/popups",
+            r#"<!doctype html><title>Popups</title><body>
+            <button id="open-allowed" onclick="window.open('/child','_blank')">allowed</button>
+            <button id="open-secret" onclick="window.open(window.__secret,'_blank')">secret</button>
+            </body>"#,
+        ),
+        (
+            "/child",
+            "<!doctype html><title>Child</title><body>child-page</body>",
+        ),
+    ]);
+    let policy = NavigationPolicy::new(NetworkPolicy {
+        allow_private_urls: vec![base.clone()],
+        ..Default::default()
+    });
+    let Some(b) = browser_custom(
+        "popups",
+        policy,
+        OptimizationConfig {
+            max_concurrent_sessions: 2,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let handle = b.new_session("agent-a").unwrap();
+    let mut s = handle.lock().unwrap();
+    let opener_tab = s.pages[0].id.to_string();
+    s.active().unwrap().goto(&format!("{base}/popups")).unwrap();
+    s.active()
+        .unwrap()
+        .evaluate(&format!("window.__secret = '{secret}/secret'"))
+        .unwrap();
+
+    // Allowed popup: captured with opener, adopted, focusable.
+    s.active()
+        .unwrap()
+        .click(&Locator::css("#open-allowed"))
+        .unwrap();
+    let popup = s
+        .wait_for_popup(Duration::from_secs(10), None, Some("/child"))
+        .unwrap();
+    assert_eq!(popup["state"], "adopted", "popup: {popup}");
+    assert_eq!(popup["opener_tab_id"], opener_tab.as_str());
+    let child_tab = popup["tab_id"].as_str().unwrap().to_string();
+    let seq = popup["seq"].as_u64().unwrap();
+    s.focus_page(&child_tab).unwrap();
+    s.active()
+        .unwrap()
+        .wait_for_function("document.body && document.body.innerText.includes('child-page')")
+        .unwrap();
+    s.focus_page(&opener_tab).unwrap();
+
+    // Secret popup: adopted as a tab but its navigation is blocked.
+    s.active()
+        .unwrap()
+        .click(&Locator::css("#open-secret"))
+        .unwrap();
+    let popup = s
+        .wait_for_popup(Duration::from_secs(10), Some(seq), Some("/secret"))
+        .unwrap();
+    assert_eq!(popup["state"], "adopted", "popup: {popup}");
+    let secret_tab = popup["tab_id"].as_str().unwrap().to_string();
+    let seq = popup["seq"].as_u64().unwrap();
+    s.focus_page(&secret_tab).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let text = s.active().unwrap().text().unwrap_or_default();
+    assert!(
+        !text.contains("SECRET-DATA"),
+        "popup reached non-allowlisted private origin: {text}"
+    );
+    s.focus_page(&opener_tab).unwrap();
+
+    // Auto-close policy: popup closed, tab count unchanged.
+    s.set_popup_policy(jx_session::PopupPolicy::AutoClose);
+    let tabs_before = s.info().tabs.len();
+    s.active()
+        .unwrap()
+        .click(&Locator::css("#open-allowed"))
+        .unwrap();
+    let popup = s
+        .wait_for_popup(Duration::from_secs(10), Some(seq), None)
+        .unwrap();
+    assert_eq!(popup["state"], "auto_closed", "popup: {popup}");
+    assert_eq!(s.info().tabs.len(), tabs_before);
+    s.set_popup_policy(jx_session::PopupPolicy::Allow);
+
+    // Permissions: grant reflected in navigator.permissions, deny
+    // overrides, list records, reset clears.
+    s.set_permission("geolocation", "granted", None).unwrap();
+    let state = s
+        .active()
+        .unwrap()
+        .evaluate("navigator.permissions.query({name:'geolocation'}).then(p => p.state)")
+        .unwrap();
+    assert_eq!(state, serde_json::json!("granted"));
+    s.set_permission("geolocation", "denied", None).unwrap();
+    let state = s
+        .active()
+        .unwrap()
+        .evaluate("navigator.permissions.query({name:'geolocation'}).then(p => p.state)")
+        .unwrap();
+    assert_eq!(state, serde_json::json!("denied"));
+    let listed = s.list_permissions();
+    assert!(
+        listed["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["permission"] == "geolocation" && p["setting"] == "denied"),
+        "list: {listed}"
+    );
+    assert!(s.set_permission("root-access", "granted", None).is_err());
+    assert!(s
+        .set_permission("camera", "granted", Some("http://example.com/path"))
+        .is_err());
+    s.reset_permissions().unwrap();
+    assert_eq!(
+        s.list_permissions()["permissions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Tab lifecycle events recorded across the flow.
+    let events = s.tab_events();
+    let kinds: Vec<&str> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["type"].as_str())
+        .collect();
+    for expected in [
+        "tab_opened",
+        "popup_opened",
+        "popup_auto_closed",
+        "tab_navigated",
+    ] {
+        assert!(kinds.contains(&expected), "missing {expected} in {kinds:?}");
+    }
+    drop(s);
+    b.shutdown();
+}
+
+#[test]
+fn context_mode_popups_are_adopted_per_tenant_and_policy_checked() {
+    // Wave-3 integration: popup watcher in context mode must only
+    // adopt/arm its own context's popups; the other tenant sharing
+    // the process must be unaffected, and a popup to a
+    // non-allowlisted private origin must still be blocked.
+    let secret = serve(&[(
+        "/secret",
+        "<!doctype html><title>Secret</title><body>SECRET-DATA</body>",
+    )]);
+    let base = serve(&[
+        (
+            "/popups",
+            r#"<!doctype html><title>Popups</title><body>
+            <button id="open-allowed" onclick="window.open('/child','_blank')">allowed</button>
+            <button id="open-secret" onclick="window.open(window.__secret,'_blank')">secret</button>
+            </body>"#,
+        ),
+        (
+            "/child",
+            "<!doctype html><title>Child</title><body>child-page</body>",
+        ),
+    ]);
+    let policy = NavigationPolicy::new(NetworkPolicy {
+        allow_private_urls: vec![base.clone()],
+        ..Default::default()
+    });
+    let Some(b) = browser_custom(
+        "ctx-popups",
+        policy,
+        OptimizationConfig {
+            max_concurrent_sessions: 4,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let ha = b
+        .new_session_context(
+            "agent-a",
+            jx_core::BrowserMode::Lightweight,
+            Permission::Interact,
+            None,
+            &[],
+            0,
+        )
+        .unwrap();
+    let hb = b
+        .new_session_context(
+            "agent-b",
+            jx_core::BrowserMode::Lightweight,
+            Permission::Interact,
+            None,
+            &[],
+            0,
+        )
+        .unwrap();
+    let mut sa = ha.lock().unwrap();
+    let mut sb = hb.lock().unwrap();
+    assert_eq!(sa.process.pid(), sb.process.pid(), "shared process");
+    sa.active()
+        .unwrap()
+        .goto(&format!("{base}/popups"))
+        .unwrap();
+    sa.active()
+        .unwrap()
+        .evaluate(&format!("window.__secret = '{secret}/secret'; 'ok'"))
+        .unwrap();
+    sb.active().unwrap().goto(&format!("{base}/child")).unwrap();
+    let b_tabs = sb.info().tabs.len();
+
+    sa.active()
+        .unwrap()
+        .click(&Locator::css("#open-allowed"))
+        .unwrap();
+    let popup = sa
+        .wait_for_popup(Duration::from_secs(10), None, Some("/child"))
+        .unwrap();
+    assert_eq!(popup["state"], "adopted", "popup: {popup}");
+    let child_tab = popup["tab_id"].as_str().unwrap().to_string();
+    let seq = popup["seq"].as_u64().unwrap();
+    sa.focus_page(&child_tab).unwrap();
+    sa.active()
+        .unwrap()
+        .wait_for_function("document.body && document.body.innerText.includes('child-page')")
+        .unwrap();
+    assert_eq!(sb.info().tabs.len(), b_tabs, "other tenant unaffected");
+    assert!(
+        sb.popups()["popups"].as_array().unwrap().is_empty(),
+        "other tenant sees no popups"
+    );
+
+    // Back to opener, secret popup blocked in context mode too.
+    let opener = sa.pages[0].id.to_string();
+    sa.focus_page(&opener).unwrap();
+    sa.active()
+        .unwrap()
+        .click(&Locator::css("#open-secret"))
+        .unwrap();
+    let popup = sa
+        .wait_for_popup(Duration::from_secs(10), Some(seq), Some("/secret"))
+        .unwrap();
+    assert_eq!(popup["state"], "adopted", "popup: {popup}");
+    let secret_tab = popup["tab_id"].as_str().unwrap().to_string();
+    sa.focus_page(&secret_tab).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let text = sa.active().unwrap().text().unwrap_or_default();
+    assert!(
+        !text.contains("SECRET-DATA"),
+        "context popup reached non-allowlisted private origin: {text}"
+    );
+    assert_eq!(
+        sb.info().tabs.len(),
+        b_tabs,
+        "other tenant still unaffected"
+    );
+    drop(sa);
+    drop(sb);
+    b.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn pipe_mode_popups_are_adopted_and_policy_checked() {
+    // Wave-3 integration: popup watcher + adoption over the pipe
+    // transport (no DevTools TCP listener to dial per-target).
+    let secret = serve(&[(
+        "/secret",
+        "<!doctype html><title>Secret</title><body>SECRET-DATA</body>",
+    )]);
+    let base = serve(&[
+        (
+            "/popups",
+            r#"<!doctype html><title>Popups</title><body>
+            <button id="open-allowed" onclick="window.open('/child','_blank')">allowed</button>
+            <button id="open-secret" onclick="window.open(window.__secret,'_blank')">secret</button>
+            </body>"#,
+        ),
+        (
+            "/child",
+            "<!doctype html><title>Child</title><body>child-page</body>",
+        ),
+    ]);
+    let policy = NavigationPolicy::new(NetworkPolicy {
+        allow_private_urls: vec![base.clone()],
+        ..Default::default()
+    });
+    let Some(b) = browser_custom_transport(
+        "pipe-popups",
+        policy,
+        OptimizationConfig {
+            max_concurrent_sessions: 2,
+            ..Default::default()
+        },
+        jx_core::CdpTransport::Pipe,
+    ) else {
+        return;
+    };
+    let handle = b.new_session("agent-a").unwrap();
+    let mut s = handle.lock().unwrap();
+    assert_eq!(s.info().transport, "pipe");
+    assert_eq!(s.process.addr(), None);
+    let opener = s.pages[0].id.to_string();
+    s.active().unwrap().goto(&format!("{base}/popups")).unwrap();
+    s.active()
+        .unwrap()
+        .evaluate(&format!("window.__secret = '{secret}/secret'; 'ok'"))
+        .unwrap();
+    s.active()
+        .unwrap()
+        .click(&Locator::css("#open-allowed"))
+        .unwrap();
+    let popup = s
+        .wait_for_popup(Duration::from_secs(10), None, Some("/child"))
+        .unwrap();
+    assert_eq!(popup["state"], "adopted", "popup: {popup}");
+    let child_tab = popup["tab_id"].as_str().unwrap().to_string();
+    let seq = popup["seq"].as_u64().unwrap();
+    s.focus_page(&child_tab).unwrap();
+    s.active()
+        .unwrap()
+        .wait_for_function("document.body && document.body.innerText.includes('child-page')")
+        .unwrap();
+    s.focus_page(&opener).unwrap();
+    s.active()
+        .unwrap()
+        .click(&Locator::css("#open-secret"))
+        .unwrap();
+    let popup = s
+        .wait_for_popup(Duration::from_secs(10), Some(seq), Some("/secret"))
+        .unwrap();
+    assert_eq!(popup["state"], "adopted", "popup: {popup}");
+    let secret_tab = popup["tab_id"].as_str().unwrap().to_string();
+    s.focus_page(&secret_tab).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let text = s.active().unwrap().text().unwrap_or_default();
+    assert!(
+        !text.contains("SECRET-DATA"),
+        "pipe popup reached non-allowlisted private origin: {text}"
+    );
+    drop(s);
+    b.shutdown();
+}

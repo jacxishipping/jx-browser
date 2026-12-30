@@ -86,7 +86,22 @@ are otherwise tried in a fixed fallback order.
 | `browser_set_dialog_policy` | INTERACT | `session_id`, `policy` (`accept`/`dismiss`, default dismiss), `prompt_text?` |
 | `browser_get_dialogs` | READ | `session_id` |
 | `browser_list_downloads` | DOWNLOAD | `session_id` |
+| `browser_focus_tab` | INTERACT | `session_id`, `tab_id` |
+| `browser_list_popups` | READ | `session_id` (popup records with opener; pending popups adopted as tabs) |
+| `browser_wait_for_popup` | READ | `session_id`, `since_seq?`, `url_pattern?`, `timeout_ms?` |
+| `browser_set_popup_policy` | INTERACT | `session_id`, `policy` (`allow` default / `auto_close`) |
+| `browser_tab_events` | READ | `session_id` (bounded lifecycle log: opened/closed/navigated/crashed/popup events) |
+| `browser_set_permission` | ADMIN | `session_id`, `permission` (geolocation/notifications/camera/microphone/clipboard-read/write or CDP name), `setting` (`granted`/`denied`/`prompt`), `origin?` (default active page) |
+| `browser_list_permissions` | READ | `session_id` (session's own record, incl. emulation geolocation grant) |
+| `browser_reset_permissions` | ADMIN | `session_id` (active geolocation emulation re-applies its grant) |
 
+Popups are paused by a browser-level watcher before their first
+navigation, armed with the same Fetch SSRF policy + route rules as
+the opener, then released — a popup to a private address is blocked
+exactly like a page fetch. Under `allow` they are adopted as tabs
+(bounded; excess closed) but not auto-focused; under `auto_close`
+page-opened popups are closed immediately (session-created tabs are
+unaffected).
 Frames: list them with `browser_list_frames`, then pass `frame_id`
 to click/fill/compact/interactive-elements/extract-text to work
 inside an iframe (same- or cross-origin). Frame work runs in an

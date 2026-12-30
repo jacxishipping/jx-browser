@@ -37,6 +37,7 @@ const PAGE = `<!doctype html><html><head><meta name="viewport" content="width=de
 <a id="dl" href="/file" download>download</a>
 <button id="fetch" type="button">Fetch</button><div id="fetchout"></div>
 <button id="boom" type="button">Boom</button>
+<button id="popup" type="button" onclick="window.open('/more','_blank')">Popup</button>
 <iframe name="kid" width="300" height="120" srcdoc="&lt;p&gt;kid-content&lt;/p&gt;&lt;input id=&quot;kn&quot;&gt;&lt;button id=&quot;kb&quot; onclick=&quot;document.getElementById('ko').innerText='kid:'+document.getElementById('kn').value&quot;&gt;Kid Go&lt;/button&gt;&lt;div id=&quot;ko&quot;&gt;&lt;/div&gt;"></iframe>
 <div id="env"></div>
 <script>
@@ -416,6 +417,36 @@ test("actions, waits, dialogs, downloads, emulation, cookies, routes, page error
     assert.equal(bundle.format, "jpeg-frame-bundle");
     assert.ok(bundle.frame_count >= 1 && bundle.frame_count <= 5);
     assert.ok(bundle.frames[0]!.data.length > 100);
+    // Popups: captured with opener, adopted, focusable; tab events.
+    const opener = (await session.listTabs())[0]!.id;
+    await session.click({ css: "#popup" });
+    const popup = await session.waitForPopup({ url_pattern: "/more", timeout_ms: 10000 });
+    assert.equal(popup.state, "adopted");
+    assert.equal(popup.opener_tab_id, opener);
+    await session.focusTab(popup.tab_id!);
+    await session.waitForText("SDK E2E", { timeout_ms: 10000 });
+    await session.focusTab(opener);
+    const popups = await session.listPopups();
+    assert.equal(popups.popups[popups.popups.length - 1]?.state, "adopted");
+    const kinds = (await session.tabEvents()).events.map((e) => e.type);
+    assert.ok(kinds.includes("popup_opened") && kinds.includes("tab_opened"), kinds.join(","));
+    await session.setPopupPolicy("auto_close");
+    await session.click({ css: "#popup" });
+    const closed = await session.waitForPopup({ since_seq: popup.seq, timeout_ms: 10000 });
+    assert.equal(closed.state, "auto_closed");
+    await session.setPopupPolicy("allow");
+
+    // Browser permissions (ADMIN session): grant/list/reset.
+    await session.setPermission("geolocation", "granted");
+    assert.equal(
+      await session.evaluate("navigator.permissions.query({name:'geolocation'}).then(p => p.state)"),
+      "granted",
+    );
+    assert.ok(
+      (await session.listPermissions()).permissions.some((p) => p.permission === "geolocation"),
+    );
+    await session.resetPermissions();
+    assert.deepEqual((await session.listPermissions()).permissions, []);
   } finally {
     await browser.close();
     page.close();

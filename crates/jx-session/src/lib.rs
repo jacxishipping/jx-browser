@@ -11,7 +11,9 @@ pub mod emulation;
 pub mod page;
 pub mod recording;
 pub mod session;
+pub mod tabs;
 
 pub use browser::{Browser, BrowserHandle, SessionHandle};
 pub use page::{DialogPolicy, LoadState, Page, SelectorState};
 pub use session::{Session, SessionOptions};
+pub use tabs::PopupPolicy;

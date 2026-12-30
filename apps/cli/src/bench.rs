@@ -304,6 +304,7 @@ pub fn run(args: &[String]) -> JxResult<ExitCode> {
                 default_mode: jx_core::BrowserMode::Lightweight,
                 headless_shell: None,
                 extra_args: Vec::new(),
+                transport: cfg.cdp_transport,
             };
             let b = Browser::new(handle)?;
             let started = Instant::now();

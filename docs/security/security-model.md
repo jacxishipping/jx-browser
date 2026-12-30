@@ -35,13 +35,27 @@ session unless the caller asks for less/more):
 | `INTERACT` | + navigation, click, type, fill, press, hover, scroll, select, check, tabs, test emulation (viewport/locale/timezone/geolocation/UA overrides for testing your own sites; not anti-detection) |
 | `DOWNLOAD` | + downloads (still subject to the download policy) |
 | `NETWORK` | + network logs, interception, cookie/storage read-write (values are credentials; returned to the caller, never logged or traced), recording export |
-| `ADMIN` | + close/manage sessions, runtime configuration, permission management, arbitrary page JavaScript (`evaluate` — full page control; expression/result bounded, expression never logged or traced) |
+| `ADMIN` | + close/manage sessions, runtime configuration, permission management, arbitrary page JavaScript (`evaluate` — full page control; expression/result bounded, expression never logged or traced), browser permission grant/deny/reset (camera/microphone/clipboard/geolocation handed to a page without a user prompt; the narrower geolocation grant tied to test emulation stays INTERACT) |
 
 Downloads are denied at the browser level by default. A caller with
 DOWNLOAD permission enables them for a single `browser_download` call;
 the file lands in a per-session directory with a 100 MiB cap, and
 denial is restored afterwards. Clicking a download link with INTERACT
 alone writes nothing.
+
+## Popups
+
+Page-opened tabs (`target=_blank`, `window.open`) are new targets no
+page connection sees. A per-session browser-level watcher
+auto-attaches them paused (`waitForDebuggerOnStart`), arms Fetch
+interception with the session's SSRF policy and route rules, and
+only then releases them — so a popup's first navigation is checked
+exactly like a page request, and `auto_close` popups are closed
+with interception already armed. In context mode the watcher only
+touches its own context's targets; other tenants' targets are left
+to their own watcher, and a target with no live watcher stays
+paused (fail-closed). Raw-CDP trusted mode disarms watcher
+interception along with page interception.
 
 ## Network policy
 

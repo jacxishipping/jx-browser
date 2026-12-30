@@ -301,6 +301,60 @@ class Session:
     def list_tabs(self) -> list[dict[str, Any]]:
         return _json_of(self._call("browser_list_tabs"))
 
+
+    def focus_tab(self, tab_id: str) -> dict[str, Any]:
+        """Make a tab the active tab."""
+        return _json_of(self._call("browser_focus_tab", {"tab_id": tab_id}))
+
+    def list_popups(self) -> dict[str, Any]:
+        """Popup tabs the page opened; pending popups are adopted as
+        tabs (not auto-focused). SSRF-intercepted pre-navigation."""
+        return _json_of(self._call("browser_list_popups"))
+
+    def wait_for_popup(
+        self,
+        since_seq: Optional[int] = None,
+        url_pattern: Optional[str] = None,
+        timeout_ms: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Wait for the next popup and adopt it."""
+        args: dict[str, Any] = {}
+        if since_seq is not None:
+            args["since_seq"] = since_seq
+        if url_pattern is not None:
+            args["url_pattern"] = url_pattern
+        if timeout_ms is not None:
+            args["timeout_ms"] = timeout_ms
+        return _json_of(self._call("browser_wait_for_popup", args))
+
+    def set_popup_policy(self, policy: str) -> dict[str, Any]:
+        """Popup policy: "allow" (default) or "auto_close"."""
+        return _json_of(self._call("browser_set_popup_policy", {"policy": policy}))
+
+    def tab_events(self) -> dict[str, Any]:
+        """Bounded tab lifecycle event log."""
+        return _json_of(self._call("browser_tab_events"))
+
+    def set_permission(
+        self, permission: str, setting: str, origin: Optional[str] = None
+    ) -> dict[str, Any]:
+        """Grant/deny/prompt a browser permission (geolocation,
+        notifications, camera, microphone, clipboard-read/write, or
+        a CDP PermissionType name) for an origin (default: active
+        page). Requires ADMIN permission."""
+        args: dict[str, Any] = {"permission": permission, "setting": setting}
+        if origin is not None:
+            args["origin"] = origin
+        return _json_of(self._call("browser_set_permission", args))
+
+    def list_permissions(self) -> dict[str, Any]:
+        return _json_of(self._call("browser_list_permissions"))
+
+    def reset_permissions(self) -> dict[str, Any]:
+        """Reset all DevTools-set permissions (ADMIN). Active
+        geolocation emulation re-applies its grant."""
+        return _json_of(self._call("browser_reset_permissions"))
+
     # ----- Interaction -----
 
     def list_frames(self) -> dict[str, Any]:

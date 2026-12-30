@@ -53,8 +53,15 @@ struct HubState {
     /// wire id -> (endpoint id, endpoint-local id)
     pending: HashMap<u64, (u64, u64)>,
     endpoints: HashMap<u64, SyncSender<String>>,
-    /// flat-mode session id -> owning endpoint id
-    sessions: HashMap<String, u64>,
+    /// flat-mode session id -> owning endpoint ids. Normally one;
+    /// a browser-level auto-attached child (popup) is owned by
+    /// every endpoint that armed browser-level auto-attach (the
+    /// per-session popup watchers), each of which filters by
+    /// browserContextId before acting.
+    sessions: HashMap<String, Vec<u64>>,
+    /// Endpoints that sent browser-level `Target.setAutoAttach`
+    /// (no sessionId): the popup watchers.
+    browser_watchers: Vec<u64>,
     closed: bool,
 }
 
@@ -83,6 +90,7 @@ impl PipeHub {
                 pending: HashMap::new(),
                 endpoints: HashMap::new(),
                 sessions: HashMap::new(),
+                browser_watchers: Vec::new(),
                 closed: false,
             }),
             writer: Mutex::new(writer),
@@ -140,6 +148,7 @@ impl PipeHub {
         state.endpoints.clear();
         state.pending.clear();
         state.sessions.clear();
+        state.browser_watchers.clear();
     }
 
     pub fn is_closed(&self) -> bool {
@@ -221,13 +230,30 @@ impl PipeHub {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match method {
                 "Target.attachedToTarget" => {
-                    if let (Some(parent), Some(child)) = (
-                        event_session.as_deref(),
-                        value.pointer("/params/sessionId").and_then(Value::as_str),
-                    ) {
-                        if let Some(owner) = state.sessions.get(parent).copied() {
-                            if state.sessions.len() < MAX_SESSIONS {
-                                state.sessions.insert(child.to_string(), owner);
+                    if let Some(child) = value.pointer("/params/sessionId").and_then(Value::as_str)
+                    {
+                        // Child of a page session inherits its owners;
+                        // a browser-level attach (popup watcher, no
+                        // parent session) belongs to every watcher
+                        // endpoint, which filters by context. Without
+                        // this the child's Fetch.requestPaused events
+                        // would drop as unknown-session and the popup
+                        // would hang paused forever in pipe mode.
+                        let owners = match event_session.as_deref() {
+                            Some(parent) => state.sessions.get(parent).cloned(),
+                            None => {
+                                if state.browser_watchers.is_empty() {
+                                    None
+                                } else {
+                                    Some(state.browser_watchers.clone())
+                                }
+                            }
+                        };
+                        if let Some(owners) = owners {
+                            if state.sessions.len() < MAX_SESSIONS
+                                || state.sessions.contains_key(child)
+                            {
+                                state.sessions.insert(child.to_string(), owners);
                             }
                         }
                     }
@@ -242,12 +268,12 @@ impl PipeHub {
             }
             match &event_session {
                 Some(sid) => {
-                    if let Some(tx) = state
-                        .sessions
-                        .get(sid)
-                        .and_then(|owner| state.endpoints.get(owner))
-                    {
-                        targets.push(tx.clone());
+                    if let Some(owners) = state.sessions.get(sid) {
+                        for owner in owners {
+                            if let Some(tx) = state.endpoints.get(owner) {
+                                targets.push(tx.clone());
+                            }
+                        }
                     }
                     // Unknown session: another tenant's context or a
                     // session nobody attached through us. Drop it.
@@ -273,6 +299,22 @@ impl PipeHub {
             .get("id")
             .and_then(Value::as_u64)
             .ok_or_else(|| JxError::protocol("CDP pipe command without numeric id"))?;
+        if value.get("method").and_then(Value::as_str) == Some("Target.setAutoAttach")
+            && value.get("sessionId").is_none()
+        {
+            let auto = value
+                .pointer("/params/autoAttach")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if auto {
+                if !state.browser_watchers.contains(&endpoint_id) {
+                    state.browser_watchers.push(endpoint_id);
+                }
+            } else {
+                state.browser_watchers.retain(|id| *id != endpoint_id);
+            }
+        }
         let wire_id = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.closed {
@@ -313,7 +355,9 @@ impl PipeHub {
     fn register_session(&self, endpoint_id: u64, session_id: &str) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.sessions.len() < MAX_SESSIONS || state.sessions.contains_key(session_id) {
-            state.sessions.insert(session_id.to_string(), endpoint_id);
+            state
+                .sessions
+                .insert(session_id.to_string(), vec![endpoint_id]);
         }
     }
 
@@ -321,7 +365,11 @@ impl PipeHub {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.endpoints.remove(&endpoint_id);
         state.pending.retain(|_, (owner, _)| *owner != endpoint_id);
-        state.sessions.retain(|_, owner| *owner != endpoint_id);
+        state.browser_watchers.retain(|id| *id != endpoint_id);
+        for owners in state.sessions.values_mut() {
+            owners.retain(|id| *id != endpoint_id);
+        }
+        state.sessions.retain(|_, owners| !owners.is_empty());
     }
 }
 
@@ -499,6 +547,48 @@ mod tests {
         // A received nothing (its session's events only), and the
         // unknown-session event went nowhere.
         assert_eq!(a.read_text().unwrap_err().kind, jx_core::ErrorKind::Timeout);
+    }
+
+    #[test]
+    fn browser_level_auto_attach_child_events_reach_watcher() {
+        // Popup watcher: browser-level setAutoAttach, then a popup
+        // attaches with no parent session; its Fetch events must
+        // reach the watcher, not drop as unknown-session.
+        let (hub, mut browser_read, mut browser_write) = fake_browser();
+        let mut watcher = hub.endpoint().unwrap();
+        let mut other = hub.endpoint().unwrap();
+        watcher
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        other
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        watcher
+            .send_text(
+                r#"{"id":1,"method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true}}"#,
+            )
+            .unwrap();
+        let _cmd = read_frame(&mut browser_read);
+        write_frame(
+            &mut browser_write,
+            &serde_json::json!({"method":"Target.attachedToTarget","params":{"sessionId":"popup-sess","targetInfo":{"type":"page"}}}),
+        );
+        write_frame(
+            &mut browser_write,
+            &serde_json::json!({"method":"Fetch.requestPaused","params":{},"sessionId":"popup-sess"}),
+        );
+        let attached: Value = serde_json::from_str(&watcher.read_text().unwrap().unwrap()).unwrap();
+        assert_eq!(attached["method"], "Target.attachedToTarget");
+        let paused: Value = serde_json::from_str(&watcher.read_text().unwrap().unwrap()).unwrap();
+        assert_eq!(paused["method"], "Fetch.requestPaused");
+        // The non-watcher endpoint got only the broadcast attach
+        // event, not the popup session's Fetch event.
+        let bcast: Value = serde_json::from_str(&other.read_text().unwrap().unwrap()).unwrap();
+        assert_eq!(bcast["method"], "Target.attachedToTarget");
+        assert_eq!(
+            other.read_text().unwrap_err().kind,
+            jx_core::ErrorKind::Timeout
+        );
     }
 
     #[test]
