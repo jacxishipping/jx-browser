@@ -33,6 +33,6 @@ Navigation/tabs: `goto`, `back`, `forward`, `newPage`, `closePage`,
 (also a launch option), `cookies`, `setCookie`, `deleteCookies`,
 `clearStorage`. Inspection: `content`, `text`, `accessibilityTree`,
 `interactiveElements`, `links`, `tables`, `compactPage`, `screenshot`,
-`fullPageScreenshot`, `elementScreenshot`, `pdf`, `evaluate` (ADMIN). Network: `networkLogs`, `consoleLogs`,
+`fullPageScreenshot`, `elementScreenshot`, `pdf`, `evaluate` (ADMIN), `listFrames`, `waitForFrame`. Network: `networkLogs`, `consoleLogs`,
 `addRouteRule`, `listRouteRules`, `clearRouteRules`, `pageErrors`,
 `har`, `trace`. Plus `saveProfile`, `status`, `close`.

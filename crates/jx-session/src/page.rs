@@ -6,8 +6,8 @@ use jx_core::{
     NetworkEvent, PdfOptions, ScreenshotFormat, ScreenshotOptions, TabId,
 };
 use jx_dom::snapshot::{
-    build_snapshot, filter_snapshot, resolve_locator, resolve_locator_any, resolve_locator_wait,
-    ElementSnapshot, LocatorOutcome,
+    build_snapshot, build_snapshot_in, filter_snapshot, resolve_locator, resolve_locator_any,
+    resolve_locator_wait, resolve_locator_wait_in, ElementSnapshot, LocatorOutcome,
 };
 use jx_network::routing::{RouteDecision, RouteRuleSet};
 use jx_network::{policy::NavigationPolicy, recorder::NetworkRecorder};
@@ -22,6 +22,8 @@ pub const MAX_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_DIALOG_RECORDS: usize = 100;
 /// Dialog message / prompt truncation (chars) in records.
 const MAX_DIALOG_TEXT_CHARS: usize = 500;
+/// Frame-tree listing cap (pathological pages nest unboundedly).
+pub const MAX_FRAMES: usize = 200;
 
 /// Resolve an optional caller timeout against a default, bounded.
 pub fn wait_timeout(timeout_ms: Option<u64>, default: Duration) -> JxResult<Duration> {
@@ -231,6 +233,10 @@ pub struct Page {
     page_errors_dropped: u64,
     /// Console messages not yet drained by `console_logs` (bounded).
     console_pending: Vec<Value>,
+    /// Isolated-world execution contexts per frame id (bounded by the
+    /// frame-tree cap; entries die with their frame and are recreated
+    /// on demand after navigation).
+    frame_contexts: std::collections::HashMap<String, i64>,
 }
 
 /// Page-error ring capacity; oldest drop past this.
@@ -409,6 +415,7 @@ impl Page {
             page_errors: Vec::new(),
             page_errors_dropped: 0,
             console_pending: Vec::new(),
+            frame_contexts: std::collections::HashMap::new(),
         }
     }
 
@@ -1000,6 +1007,441 @@ impl Page {
             "prompt_text_set": state.prompt_text.is_some(),
             "dialogs": state.records,
             "dropped": state.dropped,
+        })
+    }
+
+    // ----- Frames (iframes) -----
+
+    /// Frame tree of the active tab, flattened: id, parent_id, name,
+    /// redacted url, main flag, depth. Bounded; `truncated` counts
+    /// frames past the cap. Frame ids are CDP frame ids, stable until
+    /// the frame navigates/removes — re-list after navigation.
+    pub fn frames(&mut self) -> JxResult<Value> {
+        let tree = self.conn.call("Page.getFrameTree", json!({}))?;
+        let mut out: Vec<Value> = Vec::new();
+        let mut truncated = 0usize;
+        fn walk(
+            node: &Value,
+            parent: Option<&str>,
+            depth: usize,
+            out: &mut Vec<Value>,
+            truncated: &mut usize,
+        ) {
+            let frame = node.get("frame").cloned().unwrap_or(Value::Null);
+            let id = frame
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if out.len() >= MAX_FRAMES {
+                *truncated += 1;
+            } else {
+                out.push(json!({
+                    "id": id,
+                    "parent_id": parent,
+                    "name": frame.get("name").and_then(Value::as_str).unwrap_or_default(),
+                    "url": jx_network::redact::redact_url(
+                        frame.get("url").and_then(Value::as_str).unwrap_or_default(),
+                    ),
+                    "main": parent.is_none(),
+                    "depth": depth,
+                }));
+            }
+            if let Some(children) = node.get("childFrames").and_then(Value::as_array) {
+                for child in children {
+                    walk(child, Some(&id), depth + 1, out, truncated);
+                }
+            }
+        }
+        if let Some(root) = tree.get("frameTree") {
+            walk(root, None, 0, &mut out, &mut truncated);
+        }
+        Ok(json!({ "frames": out, "truncated": truncated }))
+    }
+
+    fn frame_entry(&mut self, frame_id: &str) -> JxResult<Value> {
+        Self::bounded_input(frame_id, "frame_id", 256)?;
+        let listing = self.frames()?;
+        listing
+            .get("frames")
+            .and_then(Value::as_array)
+            .and_then(|frames| {
+                frames
+                    .iter()
+                    .find(|f| f.get("id").and_then(Value::as_str) == Some(frame_id))
+                    .cloned()
+            })
+            .ok_or_else(|| {
+                JxError::invalid_argument(format!(
+                    "unknown frame_id {frame_id:?}; list frames again (ids change on navigation)"
+                ))
+            })
+    }
+
+    /// Isolated-world execution context for a frame. The isolated
+    /// world shares the frame's DOM (snapshot/locator/focus work) but
+    /// not its JS globals. Same-process frames and, where Chromium
+    /// allows, cross-origin frames are reached this way; a frame
+    /// Chromium refuses (detached, or an out-of-process frame without
+    /// an attachable context) errors explicitly instead of silently
+    /// acting on the main frame.
+    fn frame_context(&mut self, frame_id: &str) -> JxResult<i64> {
+        if let Some(id) = self.frame_contexts.get(frame_id) {
+            return Ok(*id);
+        }
+        self.frame_entry(frame_id)?;
+        let result = self.conn.call(
+            "Page.createIsolatedWorld",
+            json!({ "frameId": frame_id, "worldName": "jx-browser" }),
+        )?;
+        let context_id = result
+            .get("executionContextId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| {
+                JxError::new(
+                    ErrorKind::Protocol,
+                    format!("no execution context for frame {frame_id}"),
+                )
+            })?;
+        if self.frame_contexts.len() >= MAX_FRAMES {
+            self.frame_contexts.clear();
+        }
+        self.frame_contexts.insert(frame_id.to_string(), context_id);
+        Ok(context_id)
+    }
+
+    /// Evaluate in a frame, recreating the isolated world once if the
+    /// frame navigated and destroyed the cached context.
+    fn evaluate_in_frame(&mut self, frame_id: &str, expression: &str) -> JxResult<Value> {
+        let context_id = self.frame_context(frame_id)?;
+        match jx_dom::dom::evaluate_in(&mut self.conn, expression, Some(context_id)) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                self.frame_contexts.remove(frame_id);
+                let context_id = self.frame_context(frame_id)?;
+                let _ = e;
+                jx_dom::dom::evaluate_in(&mut self.conn, expression, Some(context_id))
+            }
+        }
+    }
+
+    /// Offset of a frame's viewport origin in the main viewport:
+    /// sum over ancestors of each frame element's border-box position
+    /// plus its border widths. Scrolls each frame element into view
+    /// first so coordinates are click-ready.
+    fn frame_offset(&mut self, frame_id: &str) -> JxResult<(f64, f64)> {
+        let listing = self.frames()?;
+        let frames = listing
+            .get("frames")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let parent_of = |id: &str| -> Option<String> {
+            frames
+                .iter()
+                .find(|f| f.get("id").and_then(Value::as_str) == Some(id))
+                .and_then(|f| {
+                    f.get("parent_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+        };
+        // Chain from the frame up to (excluding) the main frame.
+        let mut chain: Vec<String> = Vec::new();
+        let mut current = frame_id.to_string();
+        while let Some(parent) = parent_of(&current) {
+            chain.push(current.clone());
+            current = parent;
+            if chain.len() > 32 {
+                return Err(JxError::new(
+                    ErrorKind::Protocol,
+                    "frame nesting deeper than 32",
+                ));
+            }
+        }
+        if chain.is_empty() {
+            return Ok((0.0, 0.0)); // main frame
+        }
+        let (mut ox, mut oy) = (0.0, 0.0);
+        // Outermost first so scrollIntoView settles before inner reads.
+        for id in chain.iter().rev() {
+            let owner = self
+                .conn
+                .call("DOM.getFrameOwner", json!({ "frameId": id }))?;
+            let backend = owner
+                .get("backendNodeId")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| {
+                    JxError::new(
+                        ErrorKind::Protocol,
+                        format!("no owner element for frame {id}"),
+                    )
+                })?;
+            let parent = parent_of(id);
+            let mut params = json!({ "backendNodeId": backend });
+            if let Some(parent_id) = &parent {
+                let parent_is_main = parent_of(parent_id).is_none();
+                if !parent_is_main {
+                    params["executionContextId"] = json!(self.frame_context(parent_id)?);
+                }
+            }
+            let resolved = self.conn.call("DOM.resolveNode", params)?;
+            let object_id = resolved
+                .get("object")
+                .and_then(|o| o.get("objectId"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    JxError::new(
+                        ErrorKind::Protocol,
+                        format!("could not resolve owner element for frame {id}"),
+                    )
+                })?
+                .to_string();
+            let rect = self.conn.call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": object_id,
+                    "functionDeclaration": "function() { this.scrollIntoView({block:'center', inline:'center'}); const r = this.getBoundingClientRect(); return [r.x + this.clientLeft, r.y + this.clientTop]; }",
+                    "returnByValue": true,
+                }),
+            )?;
+            let pair = rect
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            ox += pair.first().and_then(Value::as_f64).unwrap_or(0.0);
+            oy += pair.get(1).and_then(Value::as_f64).unwrap_or(0.0);
+        }
+        Ok((ox, oy))
+    }
+
+    fn offset_snapshot(&mut self, frame_id: &str, snap: &mut ElementSnapshot) -> JxResult<()> {
+        let (ox, oy) = self.frame_offset(frame_id)?;
+        if ox != 0.0 || oy != 0.0 {
+            for el in &mut snap.elements {
+                if let Some(b) = &mut el.bounding_box {
+                    b.x += ox;
+                    b.y += oy;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Interactive-element snapshot inside a frame. Bounding boxes
+    /// are main-viewport coordinates (frame offset applied).
+    pub fn snapshot_frame(&mut self, frame_id: &str) -> JxResult<ElementSnapshot> {
+        self.frame_entry(frame_id)?;
+        let context_id = self.frame_context(frame_id)?;
+        let mut snap = match build_snapshot_in(&mut self.conn, Some(context_id)) {
+            Ok(s) => s,
+            Err(_) => {
+                self.frame_contexts.remove(frame_id);
+                let context_id = self.frame_context(frame_id)?;
+                build_snapshot_in(&mut self.conn, Some(context_id))?
+            }
+        };
+        self.offset_snapshot(frame_id, &mut snap)?;
+        Ok(snap)
+    }
+
+    pub fn get_interactive_elements_frame(
+        &mut self,
+        frame_id: &str,
+        query: &InteractiveQuery,
+    ) -> JxResult<Vec<ElementInfo>> {
+        let snap = self.snapshot_frame(frame_id)?;
+        Ok(filter_snapshot(&snap, query))
+    }
+
+    /// Compact page for a frame. Snapshot diffs (`since`) are a
+    /// main-frame feature; frame snapshots carry `snapshot_id` 0.
+    pub fn get_compact_page_frame(
+        &mut self,
+        frame_id: &str,
+        opts: &jx_compress::CompressOptions,
+    ) -> JxResult<jx_compress::CompactPage> {
+        let snap = self.snapshot_frame(frame_id)?;
+        let mut page = jx_compress::compress(&snap, opts);
+        page.snapshot_id = 0;
+        Ok(page)
+    }
+
+    /// Visible text inside a frame (optionally scoped to a selector).
+    pub fn text_frame(&mut self, frame_id: &str, selector: Option<&str>) -> JxResult<String> {
+        self.frame_entry(frame_id)?;
+        let context_id = self.frame_context(frame_id)?;
+        match jx_dom::dom::get_text_in(&mut self.conn, selector, Some(context_id)) {
+            Ok(t) => Ok(t),
+            Err(e) if e.kind == ErrorKind::ElementNotFound => Err(e),
+            Err(_) => {
+                self.frame_contexts.remove(frame_id);
+                let context_id = self.frame_context(frame_id)?;
+                jx_dom::dom::get_text_in(&mut self.conn, selector, Some(context_id))
+            }
+        }
+    }
+
+    /// Click an element inside a frame with real mouse events at
+    /// main-viewport coordinates.
+    pub fn click_frame(&mut self, frame_id: &str, locator: &Locator) -> JxResult<LocatorOutcome> {
+        self.record(
+            "click_frame",
+            json!({ "frame_id": frame_id, "locator": locator.describe() }),
+        );
+        self.frame_entry(frame_id)?;
+        // Scroll the frame element into view before resolving, so the
+        // element box and the offset read the same layout.
+        let (ox, oy) = self.frame_offset(frame_id)?;
+        let context_id = self.frame_context(frame_id)?;
+        let mut out = match resolve_locator_wait_in(
+            &mut self.conn,
+            locator,
+            self.action_timeout,
+            true,
+            Some(context_id),
+        ) {
+            Ok(out) => out,
+            Err(e) if e.kind == ErrorKind::Timeout => return Err(e),
+            Err(_) => {
+                self.frame_contexts.remove(frame_id);
+                let context_id = self.frame_context(frame_id)?;
+                resolve_locator_wait_in(
+                    &mut self.conn,
+                    locator,
+                    self.action_timeout,
+                    true,
+                    Some(context_id),
+                )?
+            }
+        };
+        let b = out.element.bounding_box.ok_or_else(|| {
+            JxError::new(
+                ErrorKind::ElementNotFound,
+                "resolved frame element has no bounding box",
+            )
+        })?;
+        if let Some(bb) = &mut out.element.bounding_box {
+            bb.x += ox;
+            bb.y += oy;
+        }
+        super::actions::click_at(
+            &mut self.conn,
+            ox + b.x + b.width / 2.0,
+            oy + b.y + b.height / 2.0,
+            "left",
+            1,
+        )?;
+        Ok(out)
+    }
+
+    /// Fill an input inside a frame: focus in the frame context, then
+    /// the usual select-all/delete/insert edit sequence (keyboard
+    /// input goes to the focused frame).
+    pub fn fill_frame(
+        &mut self,
+        frame_id: &str,
+        locator: &Locator,
+        text: &str,
+    ) -> JxResult<LocatorOutcome> {
+        self.record(
+            "fill_frame",
+            json!({ "frame_id": frame_id, "locator": locator.describe(), "chars": text.chars().count() }),
+        );
+        self.frame_entry(frame_id)?;
+        let context_id = self.frame_context(frame_id)?;
+        let out = resolve_locator_wait_in(
+            &mut self.conn,
+            locator,
+            self.action_timeout,
+            true,
+            Some(context_id),
+        )?;
+        let sel = out.element.selector.clone().ok_or_else(|| {
+            JxError::new(
+                ErrorKind::ElementNotFound,
+                "resolved element has no selector",
+            )
+        })?;
+        jx_dom::snapshot::focus_element_in(&mut self.conn, &sel, Some(context_id))?;
+        super::actions::fill_focused(&mut self.conn, text, true)?;
+        Ok(out)
+    }
+
+    /// Wait for a frame to exist, finish loading
+    /// (`readyState === 'complete'`) and, when `url_pattern` is given,
+    /// match it (substring, or `*`-glob). With no `frame_id`, waits
+    /// for any frame matching the pattern (pattern then required).
+    /// Frame navigations/requests still pass the SSRF Fetch policy —
+    /// waiting never navigates anything itself.
+    pub fn wait_for_frame(
+        &mut self,
+        frame_id: Option<&str>,
+        url_pattern: Option<&str>,
+        timeout: Duration,
+    ) -> JxResult<Value> {
+        if frame_id.is_none() && url_pattern.is_none() {
+            return Err(JxError::invalid_argument(
+                "wait_for_frame needs frame_id and/or url_pattern",
+            ));
+        }
+        if let Some(p) = url_pattern {
+            Self::bounded_input(p, "url pattern", 2048)?;
+        }
+        self.record(
+            "wait_for_frame",
+            json!({ "frame_id": frame_id, "pattern_chars": url_pattern.map(|p| p.chars().count()) }),
+        );
+        let awaited = match (frame_id, url_pattern) {
+            (Some(id), _) => format!("frame {id} to load"),
+            (None, Some(p)) => {
+                format!("a frame matching url pattern ({} chars)", p.chars().count())
+            }
+            _ => unreachable!(),
+        };
+        self.wait_poll(&awaited, timeout, |page| {
+            let listing = page.frames()?;
+            let frames = listing
+                .get("frames")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let candidate = frames.iter().find(|f| {
+                let id_ok = frame_id
+                    .map(|want| f.get("id").and_then(Value::as_str) == Some(want))
+                    .unwrap_or(true);
+                let url = f.get("url").and_then(Value::as_str).unwrap_or_default();
+                let url_ok = url_pattern
+                    .map(|p| {
+                        if p.contains('*') {
+                            glob_match(p, url)
+                        } else {
+                            url.contains(p)
+                        }
+                    })
+                    .unwrap_or(true);
+                id_ok && url_ok
+            });
+            let Some(frame) = candidate else {
+                return Ok((false, "frame not present".to_string(), json!({})));
+            };
+            let id = frame
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let ready = page
+                .evaluate_in_frame(&id, "document.readyState")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| "unknown".to_string());
+            let state = format!(
+                "{} readyState={ready}",
+                frame.get("url").and_then(Value::as_str).unwrap_or_default()
+            );
+            Ok((ready == "complete", state, json!({ "frame": frame })))
         })
     }
 

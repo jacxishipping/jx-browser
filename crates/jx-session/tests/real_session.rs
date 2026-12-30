@@ -2014,5 +2014,97 @@ fn pdf_element_screenshot_evaluate_and_emulation_state() {
         assert!(trace.contains("expression_bytes"), "trace has length only");
         assert!(!trace.contains("document.title"), "expression never traced");
     }
+fn frames_list_snapshot_click_fill_and_wait() {
+    let Some(b) = browser("frames") else { return };
+    let child: &'static [(&str, &str)] = &[(
+        "/child",
+        r#"<!doctype html><html><head><title>Child</title></head><body>
+        <p>child-content</p>
+        <input id="name" placeholder="child name">
+        <button id="go" onclick="document.getElementById('out').innerText = 'clicked:' + document.getElementById('name').value">Child Go</button>
+        <div id="out"></div>
+        </body></html>"#,
+    )];
+    let base = serve(&[
+        (
+            "/parent",
+            r#"<!doctype html><html><head><title>Parent</title></head><body>
+            <h1>parent</h1>
+            <iframe id="same" name="same-frame" src="/child" width="400" height="200"></iframe>
+            <iframe id="xo" name="xo-frame" width="400" height="200"></iframe>
+            </body></html>"#,
+        ),
+        (
+            "/child",
+            r#"<!doctype html><html><head><title>Child</title></head><body>
+            <p>child-content</p>
+            <input id="name" placeholder="child name">
+            <button id="go" onclick="document.getElementById('out').innerText = 'clicked:' + document.getElementById('name').value">Child Go</button>
+            <div id="out"></div>
+            </body></html>"#,
+        ),
+    ]);
+    let other = serve(child);
+    let handle = b.new_session("agent-a").unwrap();
+    let mut s = handle.lock().unwrap();
+    let page = s.active().unwrap();
+    page.goto(&format!("{base}/parent")).unwrap();
+    page.evaluate(&format!(
+        "document.getElementById('xo').src = '{other}/child'"
+    ))
+    .unwrap();
+    let waited = page
+        .wait_for_frame(None, Some("/child"), Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(waited["matched"], true);
+    let listing = page.frames().unwrap();
+    let frames = listing["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 3, "frames: {listing}");
+    assert_eq!(frames[0]["main"], true);
+    let same = frames
+        .iter()
+        .find(|f| f["name"] == "same-frame")
+        .expect("same-origin frame");
+    let same_id = same["id"].as_str().unwrap().to_string();
+    assert_eq!(same["parent_id"], frames[0]["id"]);
+    let xo = frames
+        .iter()
+        .find(|f| f["name"] == "xo-frame")
+        .expect("cross-origin frame");
+    let xo_id = xo["id"].as_str().unwrap().to_string();
+
+    // Same-origin: text, compact, fill, click inside the frame.
+    let text = page.text_frame(&same_id, None).unwrap();
+    assert!(text.contains("child-content"), "{text}");
+    let compact = page
+        .get_compact_page_frame(&same_id, &jx_compress::CompressOptions::default())
+        .unwrap();
+    assert!(
+        compact
+            .elements
+            .iter()
+            .any(|e| e.label.contains("Child Go")),
+        "compact: {compact:?}"
+    );
+    page.fill_frame(&same_id, &Locator::css("#name"), "ada")
+        .unwrap();
+    page.click_frame(&same_id, &Locator::css("#go")).unwrap();
+    page.wait_for_frame(Some(&same_id), Some("/child"), Duration::from_secs(5))
+        .unwrap();
+    let text = page.text_frame(&same_id, Some("#out")).unwrap();
+    assert_eq!(text, "clicked:ada");
+
+    // Cross-origin (second loopback origin): text + click.
+    let text = page.text_frame(&xo_id, None).unwrap();
+    assert!(text.contains("child-content"), "xo text: {text}");
+    page.fill_frame(&xo_id, &Locator::css("#name"), "grace")
+        .unwrap();
+    page.click_frame(&xo_id, &Locator::css("#go")).unwrap();
+    let text = page.text_frame(&xo_id, Some("#out")).unwrap();
+    assert_eq!(text, "clicked:grace");
+
+    // Unknown frame id is an explicit error, never main-frame fallback.
+    assert!(page.text_frame("no-such-frame", None).is_err());
+    drop(s);
     b.shutdown();
 }

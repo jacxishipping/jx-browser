@@ -300,12 +300,46 @@ class Session:
 
     # ----- Interaction -----
 
-    def click(self, locator: dict[str, Any]) -> dict[str, Any]:
-        r = _json_of(self._call("browser_click", {"locator": locator}))
+    def list_frames(self) -> dict[str, Any]:
+        """Frames of the active tab (main + iframes).
+
+        Pass a frame id as frame_id to click/fill/text/compact_page
+        to work inside that iframe. Ids change on navigation.
+        """
+        return _json_of(self._call("browser_list_frames"))
+
+    def wait_for_frame(
+        self,
+        frame_id: Optional[str] = None,
+        url_pattern: Optional[str] = None,
+        timeout_ms: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Wait for a frame to exist and finish loading."""
+        args: dict[str, Any] = {}
+        if frame_id is not None:
+            args["frame_id"] = frame_id
+        if url_pattern is not None:
+            args["url_pattern"] = url_pattern
+        if timeout_ms is not None:
+            args["timeout_ms"] = timeout_ms
+        return _json_of(self._call("browser_wait_for_frame", args))
+
+    def click(
+        self, locator: dict[str, Any], frame_id: Optional[str] = None
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {"locator": locator}
+        if frame_id is not None:
+            args["frame_id"] = frame_id
+        r = _json_of(self._call("browser_click", args))
         return {"element": r["clicked"], "strategy": r["strategy"]}
 
-    def fill(self, locator: dict[str, Any], text: str) -> dict[str, Any]:
-        return _json_of(self._call("browser_fill", {"locator": locator, "text": text}))
+    def fill(
+        self, locator: dict[str, Any], text: str, frame_id: Optional[str] = None
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {"locator": locator, "text": text}
+        if frame_id is not None:
+            args["frame_id"] = frame_id
+        return _json_of(self._call("browser_fill", args))
 
     def type(self, locator: dict[str, Any], text: str) -> dict[str, Any]:
         return _json_of(self._call("browser_type", {"locator": locator, "text": text}))
@@ -492,8 +526,15 @@ class Session:
     def content(self, selector: Optional[str] = None) -> str:
         return _text_of(self._call("browser_get_dom", {"selector": selector} if selector else {}))
 
-    def text(self, selector: Optional[str] = None) -> str:
-        return _text_of(self._call("browser_extract_text", {"selector": selector} if selector else {}))
+    def text(
+        self, selector: Optional[str] = None, frame_id: Optional[str] = None
+    ) -> str:
+        args: dict[str, Any] = {}
+        if selector:
+            args["selector"] = selector
+        if frame_id is not None:
+            args["frame_id"] = frame_id
+        return _text_of(self._call("browser_extract_text", args))
 
     def accessibility_tree(self) -> Any:
         return _json_of(self._call("browser_get_accessibility_tree"))
@@ -583,7 +624,8 @@ class Session:
         return _json_of(self._call("browser_get_page_errors", {"clear": clear}))
 
     def compact_page(self, **options: Any) -> Any:
-        """Compact page; pass since=<snapshot_id> for a diff."""
+        """Compact page; pass since=<snapshot_id> for a diff, or
+        frame_id=<id> for an iframe's compact page."""
         blocks = self._call("browser_get_compact_page", options)
         if options.get("format") == "markdown":
             return _text_of(blocks)

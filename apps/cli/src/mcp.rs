@@ -33,6 +33,10 @@ fn obj(props: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false })
 }
 
+fn frame_id_prop() -> Value {
+    json!({ "type": "string", "description": "Frame id from browser_list_frames; act/read inside that iframe instead of the main frame" })
+}
+
 fn session_id_prop() -> Value {
     json!({ "type": "string", "description": "Session id returned by browser_launch" })
 }
@@ -94,9 +98,19 @@ pub fn tools() -> Vec<ToolDef> {
             input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
         },
         ToolDef {
+            name: "browser_list_frames",
+            description: "List the active tab's frames (main + iframes): id, parent_id, name, redacted url, main flag, depth. Pass a frame id as frame_id to browser_click/browser_fill/browser_get_compact_page/browser_get_interactive_elements/browser_extract_text to work inside that iframe. Ids change when a frame navigates or is removed; re-list then.",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_wait_for_frame",
+            description: "Wait for a frame to exist and finish loading, optionally matching a URL pattern (substring, or *-glob; matched against the redacted URL). Give frame_id, url_pattern, or both (url_pattern alone waits for any matching frame).",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "frame_id": frame_id_prop(), "url_pattern": { "type": "string" }, "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 120000 } }), &["session_id"]),
+        },
+        ToolDef {
             name: "browser_click",
-            description: "Click an element. Provide at least one locator field.",
-            input_schema: obj(json!({ "session_id": session_id_prop(), "locator": locator_schema() }), &["session_id", "locator"]),
+            description: "Click an element. Provide at least one locator field. Pass frame_id (from browser_list_frames) to click inside an iframe.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "locator": locator_schema(), "frame_id": frame_id_prop() }), &["session_id", "locator"]),
         },
         ToolDef {
             name: "browser_type",
@@ -105,8 +119,8 @@ pub fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "browser_fill",
-            description: "Clear an input and fill it with text.",
-            input_schema: obj(json!({ "session_id": session_id_prop(), "locator": locator_schema(), "text": { "type": "string" } }), &["session_id", "locator", "text"]),
+            description: "Clear an input and fill it with text. Pass frame_id to fill inside an iframe.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "locator": locator_schema(), "text": { "type": "string" }, "frame_id": frame_id_prop() }), &["session_id", "locator", "text"]),
         },
         ToolDef {
             name: "browser_scroll",
@@ -205,7 +219,8 @@ pub fn tools() -> Vec<ToolDef> {
                 "element_type": { "type": "string", "enum": ["button","link","input","textarea","select","checkbox","radio","dialog","navigation","form","custom","other"] },
                 "text": { "type": "string", "description": "Case-insensitive substring filter" },
                 "visible_only": { "type": "boolean" },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                "frame_id": frame_id_prop()
             }), &["session_id"]),
         },
         ToolDef {
@@ -216,14 +231,15 @@ pub fn tools() -> Vec<ToolDef> {
                 "max_elements": { "type": "integer", "minimum": 1, "maximum": 500 },
                 "include_hidden": { "type": "boolean" },
                 "include_hrefs": { "type": "boolean" },
-                "since": { "type": "integer", "description": "snapshot_id from a previous compact page on this tab; returns a diff" },
+                "since": { "type": "integer", "description": "snapshot_id from a previous compact page on this tab; returns a diff (main frame only)" },
+                "frame_id": frame_id_prop(),
                 "format": { "type": "string", "enum": ["json", "markdown"], "default": "json" }
             }), &["session_id"]),
         },
         ToolDef {
             name: "browser_extract_text",
-            description: "Visible text of the page (innerText).",
-            input_schema: obj(json!({ "session_id": session_id_prop(), "selector": { "type": "string" } }), &["session_id"]),
+            description: "Visible text of the page (innerText). Pass frame_id for an iframe's text.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "selector": { "type": "string" }, "frame_id": frame_id_prop() }), &["session_id"]),
         },
         ToolDef {
             name: "browser_extract_links",
@@ -662,11 +678,43 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             let info = s.info();
             Ok(json_text(&serde_json::to_value(info.tabs)?))
         }
+        "browser_list_frames" => {
+            let handle = browser.get(&session_id, &agent, Operation::GetDom)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.active()?.frames()?))
+        }
+        "browser_wait_for_frame" => {
+            let frame_id = args
+                .get("frame_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let pattern = args
+                .get("url_pattern")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64);
+            let handle = browser.get(&session_id, &agent, Operation::Wait)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let page = s.active()?;
+            let timeout = jx_session::page::wait_timeout(timeout_ms, page.navigation_timeout)?;
+            Ok(json_text(&page.wait_for_frame(
+                frame_id.as_deref(),
+                pattern.as_deref(),
+                timeout,
+            )?))
+        }
         "browser_click" => {
             let loc = parse_locator(args)?;
+            let frame_id = args
+                .get("frame_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let handle = browser.get(&session_id, &agent, Operation::Click)?;
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
-            let out = s.active()?.click(&loc)?;
+            let out = match &frame_id {
+                Some(id) => s.active()?.click_frame(id, &loc)?,
+                None => s.active()?.click(&loc)?,
+            };
             Ok(json_text(
                 &json!({ "clicked": out.element, "strategy": out.strategy }),
             ))
@@ -682,9 +730,16 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
         "browser_fill" => {
             let loc = parse_locator(args)?;
             let txt = require_str(args, "text")?.to_string();
+            let frame_id = args
+                .get("frame_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let handle = browser.get(&session_id, &agent, Operation::Fill)?;
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
-            let out = s.active()?.fill(&loc, &txt)?;
+            let out = match &frame_id {
+                Some(id) => s.active()?.fill_frame(id, &loc, &txt)?,
+                None => s.active()?.fill(&loc, &txt)?,
+            };
             Ok(json_text(&json!({ "element": out.element })))
         }
         "browser_scroll" => {
@@ -852,9 +907,16 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
                     .and_then(Value::as_u64)
                     .map(|l| l as usize),
             };
+            let frame_id = args
+                .get("frame_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let handle = browser.get(&session_id, &agent, Operation::GetInteractiveElements)?;
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
-            let elements = s.active()?.get_interactive_elements(&query)?;
+            let elements = match &frame_id {
+                Some(id) => s.active()?.get_interactive_elements_frame(id, &query)?,
+                None => s.active()?.get_interactive_elements(&query)?,
+            };
             Ok(json_text(&serde_json::to_value(elements)?))
         }
         "browser_get_compact_page" => {
@@ -875,6 +937,11 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             };
             let handle = browser.get(&session_id, &agent, Operation::GetCompactPage)?;
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            if args.get("since").is_some() && args.get("frame_id").is_some() {
+                return Err(jx_core::JxError::invalid_argument(
+                    "since diffs are main-frame only; omit frame_id or since",
+                ));
+            }
             if let Some(since) = args.get("since").and_then(Value::as_u64) {
                 let diff = s.active()?.get_compact_diff(&opts, since)?;
                 if args.get("format").and_then(Value::as_str) == Some("markdown") {
@@ -882,7 +949,10 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
                 }
                 return Ok(text(serde_json::to_string(&diff)?));
             }
-            let page = s.active()?.get_compact_page(&opts)?;
+            let page = match args.get("frame_id").and_then(Value::as_str) {
+                Some(id) => s.active()?.get_compact_page_frame(id, &opts)?,
+                None => s.active()?.get_compact_page(&opts)?,
+            };
             if args.get("format").and_then(Value::as_str) == Some("markdown") {
                 Ok(text(jx_compress::to_markdown(&page)))
             } else {
@@ -896,9 +966,12 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
                 .map(str::to_string);
             let handle = browser.get(&session_id, &agent, Operation::GetText)?;
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
-            let txt = match selector {
-                Some(sel) => jx_dom::dom::get_text(&mut s.active()?.conn, Some(&sel))?,
-                None => s.active()?.text()?,
+            let txt = match args.get("frame_id").and_then(Value::as_str) {
+                Some(id) => s.active()?.text_frame(id, selector.as_deref())?,
+                None => match selector {
+                    Some(sel) => jx_dom::dom::get_text(&mut s.active()?.conn, Some(&sel))?,
+                    None => s.active()?.text()?,
+                },
             };
             Ok(text(txt))
         }

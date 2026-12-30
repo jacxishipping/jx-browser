@@ -89,6 +89,13 @@ pub fn fill(
     clear_first: bool,
 ) -> JxResult<()> {
     focus_element(conn, selector)?;
+    fill_focused(conn, text, clear_first)
+}
+
+/// Edit sequence for an already-focused element (main frame or an
+/// iframe focused via `focus_element_in`): optional select-all +
+/// delete, then insert text. Keyboard input goes to the focused frame.
+pub fn fill_focused(conn: &mut CdpConnection, text: &str, clear_first: bool) -> JxResult<()> {
     // The whole edit sequence is pipelined: Chromium applies the commands in
     // order, so select-all, delete and insert need one wait, not five.
     let mut commands: Vec<(&str, Value)> = Vec::new();

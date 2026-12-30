@@ -24,7 +24,7 @@ Navigation/tabs: `goto`, `back`, `forward`, `new_page`, `close_page`,
 `list_tabs`. Actions: `click`, `double_click`, `fill`, `type`, `hover`,
 `press`, `scroll`, `select_option`, `check`, `uncheck`, `drag_and_drop`,
 `upload_files`. Waits/dialogs/downloads: `wait_for_selector`,
-`wait_for_text`, `wait_for_url`, `wait_for_load_state`,
+`wait_for_text`, `wait_for_url`, `wait_for_load_state`, `list_frames`, `wait_for_frame`,
 `set_dialog_policy`, `dialogs`, `download`, `downloads`.
 Emulation/cookies: `set_emulation` (also a launch option), `get_emulation`, `cookies`,
 `set_cookie`, `delete_cookies`, `clear_storage`. Inspection: `content`,

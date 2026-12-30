@@ -37,6 +37,7 @@ const PAGE = `<!doctype html><html><head><meta name="viewport" content="width=de
 <a id="dl" href="/file" download>download</a>
 <button id="fetch" type="button">Fetch</button><div id="fetchout"></div>
 <button id="boom" type="button">Boom</button>
+<iframe name="kid" width="300" height="120" srcdoc="&lt;p&gt;kid-content&lt;/p&gt;&lt;input id=&quot;kn&quot;&gt;&lt;button id=&quot;kb&quot; onclick=&quot;document.getElementById('ko').innerText='kid:'+document.getElementById('kn').value&quot;&gt;Kid Go&lt;/button&gt;&lt;div id=&quot;ko&quot;&gt;&lt;/div&gt;"></iframe>
 <div id="env"></div>
 <script>
   document.getElementById('up').addEventListener('change', e => {
@@ -351,6 +352,20 @@ test("actions, waits, dialogs, downloads, emulation, cookies, routes, page error
     const emu = await session.setEmulation({ locale: "fr-FR" });
     assert.equal((await session.getEmulation()).locale, "fr-FR");
     assert.equal(emu.locale, "fr-FR");
+    // Frames: list, wait, fill + click + text inside the iframe.
+    const frameWait = await session.waitForFrame({ url_pattern: "srcdoc" });
+    assert.equal(frameWait.matched, true);
+    const frames = await session.listFrames();
+    const kid = frames.frames.find((f) => f.name === "kid");
+    assert.ok(kid, `kid frame in ${JSON.stringify(frames)}`);
+    assert.equal(kid.main, false);
+    await session.fill({ css: "#kn" }, "sdk", { frame_id: kid.id });
+    await session.click({ css: "#kb" }, { frame_id: kid.id });
+    assert.equal(await session.text("#ko", { frame_id: kid.id }), "kid:sdk");
+    const kidCompact = (await session.compactPage({ frame_id: kid.id })) as {
+      elements: { label: string }[];
+    };
+    assert.ok(kidCompact.elements.some((e) => e.label.includes("Kid Go")));
   } finally {
     await browser.close();
     page.close();
