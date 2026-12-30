@@ -9,6 +9,50 @@ use std::time::Instant;
 
 use crate::redact::{redact_headers, redact_url};
 
+/// Default per-body capture cap (bytes of body text kept).
+pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024;
+/// Hard per-body capture cap; callers may ask for less, never more.
+pub const MAX_BODY_BYTES: usize = 256 * 1024;
+/// Total captured-body budget per recorder (one page). Oldest bodies
+/// are evicted (event kept, `body_truncated` set) past this, so
+/// enabling capture cannot grow memory without bound.
+pub const MAX_TOTAL_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Finished requests awaiting a body fetch. Bounded; oldest drop
+/// (their bodies are simply not captured).
+const MAX_PENDING_BODIES: usize = 256;
+
+/// A finished response whose body the page should fetch via
+/// `Network.getResponseBody` on `session_id` (the page's own session
+/// when `None`, a service-worker/worker session otherwise).
+#[derive(Debug, Clone)]
+pub struct PendingBody {
+    pub request_id: String,
+    pub session_id: Option<String>,
+    pub encoded_bytes: Option<u64>,
+}
+
+/// Content types whose bodies may be captured. Everything else
+/// (images, fonts, archives, octet-stream, media) is never stored,
+/// however capture is configured.
+pub fn body_content_type_allowed(content_type: Option<&str>) -> bool {
+    let Some(ct) = content_type else { return false };
+    let ct = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    ct.starts_with("text/")
+        || ct == "application/json"
+        || ct.ends_with("+json")
+        || ct == "application/javascript"
+        || ct == "application/x-javascript"
+        || ct == "application/xml"
+        || ct.ends_with("+xml")
+        || ct == "application/x-www-form-urlencoded"
+        || ct == "application/graphql"
+}
+
 /// Per-browser network recorder. Keeps at most `capacity` events (ring).
 #[derive(Debug)]
 pub struct NetworkRecorder {
@@ -17,6 +61,10 @@ pub struct NetworkRecorder {
     dropped: u64,
     /// request_id -> (url, method, started)
     inflight: HashMap<String, (String, String, Instant)>,
+    /// Opt-in response-body capture (off by default).
+    capture_bodies: bool,
+    max_body_bytes: usize,
+    pending_bodies: std::collections::VecDeque<PendingBody>,
 }
 
 impl NetworkRecorder {
@@ -26,6 +74,9 @@ impl NetworkRecorder {
             events: Vec::new(),
             dropped: 0,
             inflight: HashMap::new(),
+            capture_bodies: false,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            pending_bodies: std::collections::VecDeque::new(),
         }
     }
 
@@ -53,6 +104,102 @@ impl NetworkRecorder {
     pub fn clear(&mut self) {
         self.events.clear();
         self.dropped = 0;
+        self.pending_bodies.clear();
+    }
+
+    /// Configure opt-in response-body capture. `max_body_bytes` is
+    /// clamped to [`MAX_BODY_BYTES`]. Disabling drops pending fetches;
+    /// already-captured bodies stay until cleared/evicted.
+    pub fn set_body_capture(&mut self, enabled: bool, max_body_bytes: usize) {
+        self.capture_bodies = enabled;
+        self.max_body_bytes = max_body_bytes.clamp(1, MAX_BODY_BYTES);
+        if !enabled {
+            self.pending_bodies.clear();
+        }
+    }
+
+    pub fn body_capture(&self) -> (bool, usize) {
+        (self.capture_bodies, self.max_body_bytes)
+    }
+
+    /// Finished responses awaiting `Network.getResponseBody`.
+    pub fn take_pending_bodies(&mut self) -> Vec<PendingBody> {
+        self.pending_bodies.drain(..).collect()
+    }
+
+    /// Attach a fetched body to its response event, applying the
+    /// content-type allowlist, per-body cap, and total budget.
+    /// `body`/`base64_encoded` are CDP `Network.getResponseBody`'s
+    /// return values. Returns false when no matching response event
+    /// exists (already evicted from the ring).
+    pub fn attach_body(
+        &mut self,
+        request_id: &str,
+        body: &str,
+        base64_encoded: bool,
+        encoded_bytes: Option<u64>,
+    ) -> bool {
+        let max = self.max_body_bytes;
+        let Some(ev) = self
+            .events
+            .iter_mut()
+            .rev()
+            .find(|e| e.event == "response" && e.request_id == request_id)
+        else {
+            return false;
+        };
+        ev.body_bytes = encoded_bytes.or(Some(body.len() as u64));
+        if !body_content_type_allowed(ev.content_type.as_deref()) {
+            return true;
+        }
+        if base64_encoded {
+            match base64_decode(body) {
+                Some(bytes) => {
+                    ev.body_bytes = encoded_bytes.or(Some(bytes.len() as u64));
+                    let truncated = bytes.len() > max;
+                    let kept = &bytes[..bytes.len().min(max)];
+                    // Allowlisted types are textual; if the decoded
+                    // bytes are UTF-8, store text, else base64 of
+                    // the truncated bytes (still valid base64).
+                    if let Ok(text) = std::str::from_utf8(kept) {
+                        ev.body = Some(text.to_string());
+                        ev.body_encoding = Some("utf-8".into());
+                    } else {
+                        ev.body = Some(jx_core::hash::base64(kept));
+                        ev.body_encoding = Some("base64".into());
+                    }
+                    ev.body_truncated = truncated;
+                }
+                None => return true,
+            }
+        } else {
+            let truncated = body.len() > max;
+            let mut end = body.len().min(max);
+            while end > 0 && !body.is_char_boundary(end) {
+                end -= 1;
+            }
+            ev.body = Some(body[..end].to_string());
+            ev.body_encoding = Some("utf-8".into());
+            ev.body_truncated = truncated;
+        }
+        // Total budget: evict oldest bodies first.
+        loop {
+            let total: usize = self
+                .events
+                .iter()
+                .filter_map(|e| e.body.as_ref().map(|b| b.len()))
+                .sum();
+            if total <= MAX_TOTAL_BODY_BYTES {
+                break;
+            }
+            let Some(oldest) = self.events.iter_mut().find(|e| e.body.is_some()) else {
+                break;
+            };
+            oldest.body = None;
+            oldest.body_encoding = None;
+            oldest.body_truncated = true;
+        }
+        true
     }
 
     fn push(&mut self, ev: NetworkEvent) {
@@ -101,6 +248,10 @@ impl NetworkRecorder {
                     resource_type: p.get("type").and_then(Value::as_str).map(str::to_string),
                     failed: false,
                     headers,
+                    body: None,
+                    body_encoding: None,
+                    body_truncated: false,
+                    body_bytes: None,
                 };
                 self.push(event.clone());
                 Some(event)
@@ -130,6 +281,10 @@ impl NetworkRecorder {
                     resource_type: p.get("type").and_then(Value::as_str).map(str::to_string),
                     failed: false,
                     headers: header_map(resp.get("headers")),
+                    body: None,
+                    body_encoding: None,
+                    body_truncated: false,
+                    body_bytes: None,
                 };
                 self.push(event.clone());
                 Some(event)
@@ -137,6 +292,20 @@ impl NetworkRecorder {
             "Network.loadingFinished" => {
                 let request_id = ev.params.get("requestId")?.as_str()?;
                 self.inflight.remove(request_id);
+                if self.capture_bodies {
+                    if self.pending_bodies.len() >= MAX_PENDING_BODIES {
+                        self.pending_bodies.pop_front();
+                    }
+                    self.pending_bodies.push_back(PendingBody {
+                        request_id: request_id.to_string(),
+                        session_id: ev.session_id.clone(),
+                        encoded_bytes: ev
+                            .params
+                            .get("encodedDataLength")
+                            .and_then(Value::as_f64)
+                            .map(|n| n.max(0.0) as u64),
+                    });
+                }
                 None
             }
             "Network.loadingFailed" => {
@@ -162,6 +331,10 @@ impl NetworkRecorder {
                     resource_type: None,
                     failed: true,
                     headers: BTreeMap::new(),
+                    body: None,
+                    body_encoding: None,
+                    body_truncated: false,
+                    body_bytes: None,
                 };
                 self.push(event.clone());
                 Some(event)
@@ -184,6 +357,10 @@ impl NetworkRecorder {
                     resource_type: Some("websocket".into()),
                     failed: false,
                     headers: BTreeMap::new(),
+                    body: None,
+                    body_encoding: None,
+                    body_truncated: false,
+                    body_bytes: None,
                 };
                 self.push(event.clone());
                 Some(event)
@@ -193,8 +370,9 @@ impl NetworkRecorder {
     }
 
     /// Export recorded request/response pairs as HAR 1.2 JSON.
-    /// Headers and URLs are the already-redacted forms; bodies are not
-    /// recorded, so entries carry sizes/timings only where known.
+    /// Headers and URLs are the already-redacted forms. Bodies appear
+    /// only when body capture was explicitly enabled (see
+    /// `set_body_capture`); otherwise entries carry sizes/timings only.
     pub fn to_har(&self) -> Value {
         use std::collections::HashMap;
         let mut responses: HashMap<&str, &NetworkEvent> = HashMap::new();
@@ -233,10 +411,7 @@ impl NetworkRecorder {
                         "httpVersion": "HTTP/1.1",
                         "headers": resp.map(|r| headers(&r.headers)).unwrap_or_default(),
                         "cookies": [],
-                        "content": {
-                            "size": 0,
-                            "mimeType": resp.and_then(|r| r.content_type.clone()).unwrap_or_default()
-                        },
+                        "content": har_content(resp.copied()),
                         "redirectURL": "",
                         "headersSize": -1,
                         "bodySize": -1
@@ -265,6 +440,68 @@ impl NetworkRecorder {
             .filter_map(|e| self.handle(e))
             .collect()
     }
+}
+
+/// HAR `content` object: captured body when present (with
+/// `encoding: "base64"` when applicable), size/mime otherwise.
+fn har_content(resp: Option<&NetworkEvent>) -> Value {
+    let mut content = serde_json::json!({
+        "size": resp.and_then(|r| r.body_bytes).unwrap_or(0),
+        "mimeType": resp.and_then(|r| r.content_type.clone()).unwrap_or_default(),
+    });
+    if let Some(body) = resp.and_then(|r| r.body.as_ref()) {
+        content["text"] = Value::String(body.clone());
+        if resp.and_then(|r| r.body_encoding.as_deref()) == Some("base64") {
+            content["encoding"] = Value::String("base64".into());
+        }
+        if resp.map(|r| r.body_truncated).unwrap_or(false) {
+            content["_truncated"] = Value::Bool(true);
+        }
+    }
+    content
+}
+
+/// Minimal standard-base64 decoder (padding optional). Returns None
+/// on any invalid character; input is CDP-produced, not trusted.
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        if chunk.len() == 1 {
+            return None;
+        }
+        let mut acc: u32 = 0;
+        let mut n = 0;
+        for &c in chunk {
+            if c == b'=' {
+                break;
+            }
+            acc = (acc << 6) | val(c)?;
+            n += 1;
+        }
+        if n < 2 {
+            return None;
+        }
+        acc <<= 6 * (4 - n);
+        out.push((acc >> 16) as u8);
+        if n > 2 {
+            out.push((acc >> 8) as u8);
+        }
+        if n > 3 {
+            out.push(acc as u8);
+        }
+    }
+    Some(out)
 }
 
 fn header_map(v: Option<&Value>) -> BTreeMap<String, String> {
@@ -331,6 +568,61 @@ mod tests {
         assert_eq!(rec.events().len(), 2);
         assert_eq!(rec.dropped(), 1);
         assert_eq!(rec.events().last().unwrap().request_id, "3");
+    }
+
+    #[test]
+    fn body_capture_allowlist_caps_and_har() {
+        assert!(body_content_type_allowed(Some(
+            "application/json; charset=utf-8"
+        )));
+        assert!(body_content_type_allowed(Some("text/html")));
+        assert!(body_content_type_allowed(Some("application/vnd.api+json")));
+        assert!(!body_content_type_allowed(Some("image/png")));
+        assert!(!body_content_type_allowed(Some("application/octet-stream")));
+        assert!(!body_content_type_allowed(None));
+
+        let mut rec = NetworkRecorder::new(10);
+        // Off by default: loadingFinished queues nothing.
+        rec.handle(&ev("Network.loadingFinished", json!({ "requestId": "1" })));
+        assert!(rec.take_pending_bodies().is_empty());
+
+        rec.set_body_capture(true, 4);
+        rec.handle(&ev(
+            "Network.requestWillBeSent",
+            json!({ "requestId": "1", "request": { "url": "https://e.com/api", "method": "GET" } }),
+        ));
+        rec.handle(&ev(
+            "Network.responseReceived",
+            json!({ "requestId": "1", "response": { "url": "https://e.com/api", "status": 200, "mimeType": "application/json", "headers": {} } }),
+        ));
+        rec.handle(&ev(
+            "Network.loadingFinished",
+            json!({ "requestId": "1", "encodedDataLength": 11 }),
+        ));
+        let pending = rec.take_pending_bodies();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].encoded_bytes, Some(11));
+        assert!(rec.attach_body("1", "{\"hello\":1}", false, Some(11)));
+        let resp = rec.events().iter().find(|e| e.event == "response").unwrap();
+        assert_eq!(resp.body.as_deref(), Some("{\"he"));
+        assert!(resp.body_truncated);
+        assert_eq!(resp.body_bytes, Some(11));
+        let har = rec.to_har();
+        let content = &har["log"]["entries"][0]["response"]["content"];
+        assert_eq!(content["text"], "{\"he");
+        assert_eq!(content["_truncated"], true);
+        assert_eq!(content["size"], 11);
+
+        // Base64 binary-ish body on an allowlisted type stays base64.
+        rec.handle(&ev(
+            "Network.responseReceived",
+            json!({ "requestId": "2", "response": { "url": "https://e.com/t", "status": 200, "mimeType": "text/plain", "headers": {} } }),
+        ));
+        let raw = jx_core::hash::base64(&[0xff, 0xfe, 0x00, 0x01]);
+        assert!(rec.attach_body("2", &raw, true, None));
+        let resp2 = rec.events().iter().find(|e| e.request_id == "2").unwrap();
+        assert_eq!(resp2.body_encoding.as_deref(), Some("base64"));
+        assert_eq!(resp2.body.as_deref(), Some(raw.as_str()));
     }
 
     #[test]

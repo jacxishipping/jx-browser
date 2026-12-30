@@ -337,6 +337,23 @@ test("actions, waits, dialogs, downloads, emulation, cookies, routes, page error
     const clearedErrors = await session.pageErrors({ clear: true });
     assert.ok(clearedErrors.errors.length >= 1);
     assert.equal((await session.pageErrors()).errors.length, 0);
+
+    // Opt-in response-body capture.
+    const capture = await session.setBodyCapture(true, 1024);
+    assert.equal(capture.enabled, true);
+    assert.equal(capture.max_body_bytes, 1024);
+    await session.click({ css: "#fetch" });
+    await session.waitForText("fetch:200:real-api", { selector: "#fetchout" });
+    let logs = await session.networkLogs();
+    for (let i = 0; i < 50 && !logs.some((e) => e.body === "real-api"); i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      logs = await session.networkLogs();
+    }
+    assert.ok(
+      logs.some((e) => e.body === "real-api" && e.body_encoding === "utf-8"),
+      `captured body missing: ${JSON.stringify(logs)}`,
+    );
+    assert.equal((await session.setBodyCapture(false)).enabled, false);
   } finally {
     await browser.close();
     page.close();

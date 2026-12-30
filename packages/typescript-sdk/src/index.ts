@@ -20,6 +20,7 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type {
+  BodyCaptureState,
   BrowserMode,
   ClearRouteRulesResult,
   ClearStorageResult,
@@ -621,6 +622,22 @@ export class Session {
   async clearRouteRules(ruleId?: number): Promise<ClearRouteRulesResult> {
     return jsonOf(
       await this.call("browser_clear_route_rules", ruleId !== undefined ? { rule_id: ruleId } : {}),
+    );
+  }
+
+  /**
+   * Enable/disable opt-in response-body capture (off by default,
+   * NETWORK permission). Captured bodies (text/JSON/XML only,
+   * per-body cap default 64KiB / hard cap 256KiB, 4MiB total per
+   * page) appear on networkLogs() events and in HAR content.text.
+   * Bodies can contain secrets the page received.
+   */
+  async setBodyCapture(enabled: boolean, maxBodyBytes?: number): Promise<BodyCaptureState> {
+    return jsonOf(
+      await this.call("browser_set_body_capture", {
+        enabled,
+        ...(maxBodyBytes !== undefined ? { max_body_bytes: maxBodyBytes } : {}),
+      }),
     );
   }
 

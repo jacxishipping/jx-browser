@@ -821,6 +821,39 @@ impl Api {
                 ))
             }
 
+            // Opt-in response-body capture: bodies can contain
+            // secrets, so NETWORK permission; off by default.
+            ["v1", "sessions", id, "body-capture"] => match req.method.as_str() {
+                "GET" => {
+                    let handle = self.session(id, Operation::GetNetworkLogs, &agent)?;
+                    let s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    Ok(Response::json(200, &s.body_capture_state()))
+                }
+                "POST" => {
+                    let enabled =
+                        body.get("enabled")
+                            .and_then(Value::as_bool)
+                            .ok_or_else(|| {
+                                JxError::invalid_argument("enabled (boolean) is required")
+                            })?;
+                    let max_body_bytes = match body.get("max_body_bytes") {
+                        None => None,
+                        Some(v) => Some(
+                            v.as_u64()
+                                .filter(|n| (1..=262_144).contains(n))
+                                .ok_or_else(|| {
+                                    JxError::invalid_argument("max_body_bytes must be 1..=262144")
+                                })? as usize,
+                        ),
+                    };
+                    let handle = self.session(id, Operation::GetNetworkLogs, &agent)?;
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    let state = s.set_body_capture(enabled, max_body_bytes)?;
+                    Ok(Response::json(200, &state))
+                }
+                _ => Ok(method_not_allowed("GET, POST")),
+            },
+
             ["v1", "sessions", id, "har"] => {
                 let handle = self.session(id, Operation::GetNetworkLogs, &agent)?;
                 let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());

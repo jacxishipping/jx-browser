@@ -39,7 +39,7 @@ finally:
   `interactive_elements`, `links`, `tables`,
   `screenshot` (returns `Screenshot(data, mime_type)`), `network_logs`,
   `console_logs`, `add_route_rule`, `list_route_rules`, `clear_route_rules`,
-  `page_errors`, `compact_page`, `save_profile`, `har`, `trace`, `status`,
+  `set_body_capture`, `page_errors`, `compact_page`, `save_profile`, `har`, `trace`, `status`,
   `close`
 - Launch options include `profile`, `isolation` and `emulation`
   (viewport/locale/timezone/geolocation/user_agent, also settable live

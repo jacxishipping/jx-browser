@@ -323,3 +323,20 @@ def test_actions_waits_dialogs_downloads_emulation_cookies_routes_errors(
     assert any("sdk e2e boom" in e["message"] for e in errors["errors"])
     assert len(session.page_errors(clear=True)["errors"]) >= 1
     assert session.page_errors()["errors"] == []
+
+    # Opt-in response-body capture.
+    capture = session.set_body_capture(True, 1024)
+    assert capture["enabled"] is True
+    assert capture["max_body_bytes"] == 1024
+    session.click({"css": "#fetch"})
+    session.wait_for_text("fetch:200:real-api", selector="#fetchout")
+    logs = session.network_logs()
+    for _ in range(50):
+        if any(e.get("body") == "real-api" for e in logs):
+            break
+        time.sleep(0.1)
+        logs = session.network_logs()
+    assert any(
+        e.get("body") == "real-api" and e.get("body_encoding") == "utf-8" for e in logs
+    ), logs
+    assert session.set_body_capture(False)["enabled"] is False

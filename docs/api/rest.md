@@ -85,11 +85,17 @@ asks for the token itself and talks to the same API.
 | GET | `/v1/sessions/{id}/routes` | List route rules (NETWORK; bodies not echoed) |
 | DELETE | `/v1/sessions/{id}/routes` | Clear all route rules (NETWORK) |
 | DELETE | `/v1/sessions/{id}/routes/{rule_id}` | Remove one route rule (NETWORK) |
+| GET | `/v1/sessions/{id}/body-capture` | Response-body capture state (NETWORK) |
+| POST | `/v1/sessions/{id}/body-capture` | `{"enabled": bool, "max_body_bytes"?}` — opt-in, off by default (NETWORK) |
 
 Route patterns are anchored URL globs (`*`/`?`); first match wins.
 Fulfill/abort answer locally without network access; continue is still
 SSRF-policy-checked per request and cannot allowlist private
-addresses.
+addresses. Policy and rules also cover service-worker/worker requests
+(auto-attached and armed before release). Body capture stores
+text/JSON/XML response bodies only, capped per body (default 64 KiB,
+hard cap 256 KiB) and at 4 MiB total per page, in network events and
+HAR `content.text`.
 | WS | `/v1/events` | Server event stream |
 | WS | `/v1/sessions/{id}/screencast` | Live JPEG frames of the active page |
 

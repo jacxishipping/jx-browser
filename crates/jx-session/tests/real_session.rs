@@ -50,8 +50,17 @@ fn serve(routes: &'static [(&'static str, &'static str)]) -> String {
                 } else {
                     ""
                 };
+                let content_type = if path.ends_with(".js") {
+                    "application/javascript"
+                } else if path.ends_with(".json") {
+                    "application/json"
+                } else if path.ends_with(".png") {
+                    "image/png"
+                } else {
+                    "text/html; charset=utf-8"
+                };
                 let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{disposition}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{disposition}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
@@ -1878,6 +1887,299 @@ fn page_errors_are_captured_bounded_and_redacted() {
     );
     page.clear_page_errors();
     assert!(page.page_errors().is_empty());
+    drop(s);
+    b.shutdown();
+}
+
+#[test]
+fn service_worker_and_worker_requests_are_policy_checked_and_routed() {
+    use jx_network::routing::RouteAction;
+    // A second loopback origin is NOT allowlisted. Fetches issued by
+    // the service worker and by a dedicated worker toward it must be
+    // blocked by Fetch interception on their own sessions — before
+    // auto-attach arming they bypassed the page's Fetch session.
+    let private = serve(&[("/secret", "real-secret")]);
+    let app = r#"<!doctype html><title>sw-app</title><body><script>
+        window.__out = [];
+        navigator.serviceWorker.addEventListener('message', e => window.__out.push(e.data));
+        window.askSw = u => navigator.serviceWorker.controller.postMessage(u);
+        window.worker = new Worker('/worker.js');
+        window.worker.onmessage = e => window.__out.push(e.data);
+        window.askWorker = u => window.worker.postMessage(u);
+        navigator.serviceWorker.register('/sw.js')
+          .then(() => navigator.serviceWorker.ready)
+          .then(() => {{ document.title = 'sw-ready'; }});
+        </script></body>"#;
+    let app: &'static str = app;
+    let sw_js: &'static str = "self.addEventListener('install', () => self.skipWaiting());\
+        self.addEventListener('activate', e => e.waitUntil(clients.claim()));\
+        self.addEventListener('message', async e => {\
+          try { const r = await fetch(e.data); e.source.postMessage('sw:' + r.status + ':' + await r.text()); }\
+          catch (err) { e.source.postMessage('sw:error'); } });";
+    let worker_js: &'static str = "self.onmessage = async e => {\
+          try { const r = await fetch(e.data); postMessage('worker:' + r.status + ':' + await r.text()); }\
+          catch (err) { postMessage('worker:error'); } };";
+    let routes: &'static [(&'static str, &'static str)] = Box::leak(
+        vec![
+            ("/app", app),
+            ("/sw.js", sw_js),
+            ("/worker.js", worker_js),
+            ("/api.json", "{\"ok\":true}"),
+        ]
+        .into_boxed_slice(),
+    );
+    let base = serve(routes);
+    let policy = NavigationPolicy::new(NetworkPolicy {
+        allow_private_urls: vec![base.clone()],
+        ..Default::default()
+    });
+    let Some(b) = browser_custom(
+        "sw-intercept",
+        policy,
+        OptimizationConfig {
+            max_concurrent_sessions: 2,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let handle = b
+        .new_session_with(
+            "agent-a",
+            jx_core::BrowserMode::Lightweight,
+            Permission::Network,
+        )
+        .unwrap();
+    let mut s = handle.lock().unwrap();
+    // Route rule fulfilled for a service-worker fetch: answered
+    // locally on the SW session, no network/DNS.
+    s.routes
+        .add(
+            "https://mocked.invalid/*",
+            RouteAction::Fulfill {
+                status: 200,
+                headers: vec![("Access-Control-Allow-Origin".into(), "*".into())],
+                body: "sw-mocked".into(),
+            },
+        )
+        .unwrap();
+    let page = s.active().unwrap();
+    page.goto(&format!("{base}/app")).unwrap();
+    page.wait_for_function("document.title === 'sw-ready'")
+        .unwrap();
+    // Wait until the SW controls the page.
+    page.wait_for_function("!!navigator.serviceWorker.controller")
+        .unwrap();
+
+    let ask_and_wait = |page: &mut jx_session::Page, expr: &str, needle: &str| -> String {
+        page.evaluate(expr).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let out = page
+                .evaluate("window.__out.join('|')")
+                .unwrap()
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            if out.contains(needle) {
+                return out;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiting for {needle:?} in {out:?}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    // Allowlisted API from the SW: allowed.
+    let out = ask_and_wait(page, &format!("window.askSw('{base}/api.json')"), "sw:200");
+    assert!(out.contains("{\"ok\":true}"), "{out}");
+    // Private non-allowlisted origin from the SW: blocked, secret
+    // never arrives (the server would have returned it).
+    let out = ask_and_wait(
+        page,
+        &format!("window.askSw('{private}/secret')"),
+        "sw:error",
+    );
+    assert!(!out.contains("real-secret"), "{out}");
+    // Route-ruled URL from the SW: fulfilled locally.
+    let out = ask_and_wait(
+        page,
+        "window.askSw('https://mocked.invalid/data')",
+        "sw:200:sw-mocked",
+    );
+    assert!(out.contains("sw-mocked"), "{out}");
+    // Dedicated worker: same policy.
+    let out = ask_and_wait(
+        page,
+        &format!("window.askWorker('{private}/secret')"),
+        "worker:error",
+    );
+    assert!(!out.contains("real-secret"), "{out}");
+    let out = ask_and_wait(
+        page,
+        &format!("window.askWorker('{base}/api.json')"),
+        "worker:200",
+    );
+    assert!(out.contains("{\"ok\":true}"), "{out}");
+    drop(s);
+
+    // Context mode (flat-mode page session in a shared process): the
+    // SW child session must still be armed and policy-checked.
+    let handle = b
+        .new_session_context(
+            "agent-a",
+            jx_core::BrowserMode::Lightweight,
+            Permission::Network,
+            None,
+            &[],
+            0,
+        )
+        .unwrap();
+    let mut s = handle.lock().unwrap();
+    assert!(s.process.is_shared());
+    let page = s.active().unwrap();
+    page.goto(&format!("{base}/app")).unwrap();
+    page.wait_for_function("document.title === 'sw-ready'")
+        .unwrap();
+    page.wait_for_function("!!navigator.serviceWorker.controller")
+        .unwrap();
+    let out = ask_and_wait(
+        page,
+        &format!("window.askSw('{private}/secret')"),
+        "sw:error",
+    );
+    assert!(!out.contains("real-secret"), "context SW: {out}");
+    let out = ask_and_wait(page, &format!("window.askSw('{base}/api.json')"), "sw:200");
+    assert!(out.contains("{\"ok\":true}"), "context SW: {out}");
+    drop(s);
+    b.shutdown();
+}
+
+#[test]
+fn response_body_capture_is_opt_in_capped_and_in_har() {
+    let big: &'static str = Box::leak("x".repeat(5000).into_boxed_str());
+    let routes: &'static [(&'static str, &'static str)] = Box::leak(
+        vec![
+            (
+                "/app",
+                "<!doctype html><title>body</title><body><script>\
+                 window.go = async () => { \
+                   await fetch('/api.json').then(r => r.text()); \
+                   await fetch('/big.json').then(r => r.text()); \
+                   await fetch('/img.png').then(r => r.text()); \
+                   document.title = 'done'; };\
+                 </script></body>",
+            ),
+            ("/api.json", "{\"hello\":\"world\"}"),
+            ("/big.json", big),
+            ("/img.png", "not-really-a-png"),
+        ]
+        .into_boxed_slice(),
+    );
+    let base = serve(routes);
+    let policy = NavigationPolicy::new(NetworkPolicy {
+        allow_private_urls: vec![base.clone()],
+        ..Default::default()
+    });
+    let Some(b) = browser_custom(
+        "body-capture",
+        policy,
+        OptimizationConfig {
+            max_concurrent_sessions: 2,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let handle = b
+        .new_session_with(
+            "agent-a",
+            jx_core::BrowserMode::Lightweight,
+            Permission::Network,
+        )
+        .unwrap();
+    let mut s = handle.lock().unwrap();
+    let page = s.active().unwrap();
+    page.goto(&format!("{base}/app")).unwrap();
+
+    // Off by default: no bodies recorded.
+    page.evaluate("window.go()").unwrap();
+    page.wait_for_function("document.title === 'done'").unwrap();
+    let events = page.network_events();
+    assert!(
+        events.iter().all(|e| e.body.is_none()),
+        "bodies must not be captured by default: {events:?}"
+    );
+
+    // Enable with a small per-body cap, fetch again.
+    let state = s.set_body_capture(true, Some(1024)).unwrap();
+    assert_eq!(state["enabled"], true);
+    assert_eq!(state["max_body_bytes"], 1024);
+    let page = s.active().unwrap();
+    page.evaluate("document.title = 'again'; window.go()")
+        .unwrap();
+    page.wait_for_function("document.title === 'done'").unwrap();
+    // Body fetch happens on drain; poll briefly.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let events = loop {
+        let events = page.network_events();
+        if events
+            .iter()
+            .any(|e| e.body.as_deref() == Some("{\"hello\":\"world\"}"))
+        {
+            break events;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "body not captured: {events:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let api = events
+        .iter()
+        .find(|e| e.body.as_deref() == Some("{\"hello\":\"world\"}"))
+        .unwrap();
+    assert_eq!(api.body_encoding.as_deref(), Some("utf-8"));
+    assert!(!api.body_truncated);
+    // Oversized body truncated to the cap and flagged.
+    let big_ev = events
+        .iter()
+        .find(|e| e.url.contains("/big.json") && e.event == "response" && e.body.is_some())
+        .expect("big body captured");
+    assert_eq!(big_ev.body.as_ref().unwrap().len(), 1024);
+    assert!(big_ev.body_truncated);
+    assert!(big_ev.body_bytes.unwrap() >= 5000);
+    // Non-allowlisted content type never stored.
+    assert!(
+        events
+            .iter()
+            .filter(|e| e.url.contains("/img.png"))
+            .all(|e| e.body.is_none()),
+        "image body must not be captured"
+    );
+    // HAR carries the captured body as content.text.
+    let har = page.har();
+    let entries = har["log"]["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["response"]["content"]["text"] == "{\"hello\":\"world\"}"),
+        "HAR missing captured body: {har}"
+    );
+    // Disabling stops capture for later fetches.
+    s.set_body_capture(false, None).unwrap();
+    let page = s.active().unwrap();
+    page.clear_network_log();
+    page.evaluate("document.title = 'again'; window.go()")
+        .unwrap();
+    page.wait_for_function("document.title === 'done'").unwrap();
+    let events = page.network_events();
+    assert!(
+        events.iter().all(|e| e.body.is_none()),
+        "capture off must record no bodies: {events:?}"
+    );
     drop(s);
     b.shutdown();
 }

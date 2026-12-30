@@ -49,7 +49,7 @@ await browser.close();
   `cookies`, `setCookie`, `deleteCookies`, `clearStorage`, `content`, `text`,
   `accessibilityTree`, `interactiveElements`, `links`, `tables`, `screenshot`,
   `fullPageScreenshot`, `networkLogs`, `consoleLogs`, `addRouteRule`,
-  `listRouteRules`, `clearRouteRules`, `pageErrors`, `compactPage`,
+  `listRouteRules`, `clearRouteRules`, `setBodyCapture`, `pageErrors`, `compactPage`,
   `saveProfile`, `har`, `trace`, `status`, `close`
 - Launch options include `profile`, `isolation` and `emulation`
   (viewport/locale/timezone/geolocation/user agent, also settable live

@@ -132,6 +132,20 @@ export interface NetworkEvent {
   resource_type?: string;
   failed: boolean;
   headers?: Record<string, string>;
+  /** Captured response body; only when body capture was explicitly
+   * enabled (off by default) and the content type is allowlisted.
+   * Can contain secrets the page received. */
+  body?: string;
+  body_encoding?: "utf-8" | "base64";
+  body_truncated?: boolean;
+  body_bytes?: number;
+}
+
+/** Opt-in response-body capture state for a session. */
+export interface BodyCaptureState {
+  enabled: boolean;
+  max_body_bytes: number;
+  max_total_body_bytes: number;
 }
 
 /** Outcome of uploadFiles: the file input plus how many files were set. */

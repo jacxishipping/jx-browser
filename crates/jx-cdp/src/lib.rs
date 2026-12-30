@@ -12,5 +12,5 @@ pub mod cdp;
 pub mod http;
 pub mod ws;
 
-pub use cdp::{CdpConnection, CdpEvent, CdpTarget};
+pub use cdp::{CdpConnection, CdpEvent, CdpTarget, InterceptorCommand};
 pub use ws::{Frame, Opcode};
