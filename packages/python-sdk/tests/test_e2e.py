@@ -323,3 +323,17 @@ def test_actions_waits_dialogs_downloads_emulation_cookies_routes_errors(
     assert any("sdk e2e boom" in e["message"] for e in errors["errors"])
     assert len(session.page_errors(clear=True)["errors"]) >= 1
     assert session.page_errors()["errors"] == []
+
+    # Output: PDF, element/clip screenshot, evaluate, get_emulation.
+    pdf = session.pdf(landscape=True, print_background=True)
+    assert pdf.mime_type == "application/pdf"
+    assert pdf.data.startswith(b"%PDF-")
+    shot = session.element_screenshot({"css": "#fetch"})
+    assert shot.data.startswith(b"\x89PNG")
+    clip = session.screenshot(clip={"x": 0, "y": 0, "width": 60, "height": 45})
+    assert int.from_bytes(clip.data[16:20], "big") == 60
+    assert int.from_bytes(clip.data[20:24], "big") == 45
+    assert session.evaluate("1 + 2") == 3
+    assert session.evaluate("document.title") != ""
+    state = session.set_emulation({"locale": "fr-FR"})
+    assert session.get_emulation()["locale"] == "fr-FR" == state["locale"]

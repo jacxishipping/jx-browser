@@ -63,7 +63,9 @@ asks for the token itself and talks to the same API.
 | POST | `/v1/sessions/{id}/check` / `/uncheck` | `{"locator": {...}}` |
 | POST | `/v1/sessions/{id}/drag` | `{"source": {...}, "target": {...}}` (locators; both visible together) |
 | POST | `/v1/sessions/{id}/upload` | `{"locator": {...}, "files": [paths]}` — DOWNLOAD permission; max 32 regular files, 512 MiB each; input may be hidden |
-| POST | `/v1/sessions/{id}/screenshot` | `{"full_page"?, "element"?}`; returns base64 |
+| POST | `/v1/sessions/{id}/screenshot` | `{"format"?, "quality"?, "full_page"?, "element"?, "locator"?, "clip"?}`; returns base64 |
+| POST | `/v1/sessions/{id}/pdf` | PDF options (inches; see MCP `browser_pdf`); returns `{mime_type, bytes, data}` base64. Headless only |
+| POST | `/v1/sessions/{id}/evaluate` | `{"expression"}` — ADMIN only, bounded expression/result; returns `{"value"}` |
 | GET | `/v1/sessions/{id}/network` | Recorded network events |
 | GET | `/v1/sessions/{id}/console` | Console logs |
 | POST | `/v1/sessions/{id}/wait` | `{"kind": "selector\|text\|url\|load_state", ...}` (same fields as the MCP wait tools; bounded `timeout_ms`) |

@@ -3,7 +3,7 @@
 use jx_cdp::CdpConnection;
 use jx_core::{
     BoundingBox, ElementInfo, ErrorKind, InteractiveQuery, JxError, JxResult, Locator,
-    NetworkEvent, ScreenshotFormat, ScreenshotOptions, TabId,
+    NetworkEvent, PdfOptions, ScreenshotFormat, ScreenshotOptions, TabId,
 };
 use jx_dom::snapshot::{
     build_snapshot, filter_snapshot, resolve_locator, resolve_locator_any, resolve_locator_wait,
@@ -78,6 +78,28 @@ struct DialogState {
     records: Vec<Value>,
     dropped: u64,
     started: Instant,
+}
+
+/// Screenshot clip bounds: finite, positive, capped like the
+/// full-page capture so a clip cannot request an unbounded image.
+fn validate_clip(clip: &BoundingBox) -> JxResult<()> {
+    const MAX_CLIP_PX: f64 = 16384.0;
+    let ok = [clip.x, clip.y, clip.width, clip.height]
+        .iter()
+        .all(|v| v.is_finite())
+        && clip.width > 0.0
+        && clip.height > 0.0
+        && clip.width <= MAX_CLIP_PX
+        && clip.height <= MAX_CLIP_PX
+        && clip.x.abs() <= MAX_CLIP_PX
+        && clip.y.abs() <= MAX_CLIP_PX;
+    if ok {
+        Ok(())
+    } else {
+        Err(JxError::invalid_argument(format!(
+            "screenshot clip must be finite with width/height in (0, {MAX_CLIP_PX}]"
+        )))
+    }
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -1191,6 +1213,32 @@ impl Page {
         jx_dom::dom::evaluate(&mut self.conn, expression)
     }
 
+    /// Agent-facing evaluate (ADMIN-gated at the API layer): bounded
+    /// expression and result, trace records length only — the
+    /// expression may embed secrets and must never be logged.
+    pub fn evaluate_agent(&mut self, expression: &str) -> JxResult<Value> {
+        const MAX_EXPRESSION_BYTES: usize = 64 * 1024;
+        const MAX_RESULT_BYTES: usize = 1024 * 1024;
+        if expression.len() > MAX_EXPRESSION_BYTES {
+            return Err(JxError::invalid_argument(format!(
+                "expression is {} bytes, cap is {MAX_EXPRESSION_BYTES}",
+                expression.len()
+            )));
+        }
+        self.record("evaluate", json!({ "expression_bytes": expression.len() }));
+        let value = self.evaluate(expression)?;
+        let size = serde_json::to_string(&value).map(|v| v.len()).unwrap_or(0);
+        if size > MAX_RESULT_BYTES {
+            return Err(JxError::new(
+                ErrorKind::ResourceExhausted,
+                format!(
+                    "evaluate result is {size} bytes serialized, cap is {MAX_RESULT_BYTES}; return a smaller value"
+                ),
+            ));
+        }
+        Ok(value)
+    }
+
     // ----- Actions -----
 
     pub fn resolve(&mut self, locator: &Locator) -> JxResult<LocatorOutcome> {
@@ -1441,8 +1489,15 @@ impl Page {
         if opts.format == ScreenshotFormat::Jpeg {
             params["quality"] = json!(opts.quality.min(100));
         }
+        if opts.full_page && opts.locator.is_some() {
+            return Err(JxError::invalid_argument(
+                "screenshot locator and full_page are mutually exclusive",
+            ));
+        }
         if let Some(clip) = opts.clip {
+            validate_clip(&clip)?;
             params["clip"] = json!({ "x": clip.x, "y": clip.y, "width": clip.width, "height": clip.height, "scale": 1 });
+            params["captureBeyondViewport"] = json!(true);
         }
         if opts.full_page {
             let metrics = self.conn.call("Page.getLayoutMetrics", json!({}))?;
@@ -1465,6 +1520,20 @@ impl Page {
             };
             params["clip"] = json!({ "x": clip.x, "y": clip.y, "width": clip.width, "height": clip.height, "scale": 1 });
             params["captureBeyondViewport"] = json!(true);
+        } else if let Some(locator) = &opts.locator {
+            // Auto-wait visible+stable (not enabled: a disabled
+            // element still renders). Resolution scrolls it into
+            // view, so the box is viewport-relative.
+            let out = resolve_locator_wait(&mut self.conn, locator, self.action_timeout, false)?;
+            let b = out.element.bounding_box.ok_or_else(|| {
+                JxError::new(
+                    ErrorKind::ElementNotFound,
+                    "screenshot locator resolved without a bounding box",
+                )
+            })?;
+            validate_clip(&b)?;
+            params["clip"] =
+                json!({ "x": b.x, "y": b.y, "width": b.width, "height": b.height, "scale": 1 });
         } else if let Some(sel) = &opts.element {
             let box_json = jx_dom::dom::evaluate(
                 &mut self.conn,
@@ -1496,6 +1565,69 @@ impl Page {
             ));
         }
         Ok((data.to_string(), opts.format.mime()))
+    }
+
+    /// Render the page to PDF; returns base64 (CDP
+    /// `transferMode: ReturnAsBase64`). Headless modes (headless
+    /// shell and full Chromium headless) support printToPDF; a
+    /// headed browser rejects it, mapped to an explicit error.
+    pub fn pdf_base64(&mut self, opts: &PdfOptions) -> JxResult<String> {
+        opts.validate()?;
+        self.record(
+            "pdf",
+            json!({
+                "landscape": opts.landscape,
+                "paper_width": opts.paper_width,
+                "paper_height": opts.paper_height,
+                "scale": opts.scale,
+            }),
+        );
+        let result = self
+            .conn
+            .call(
+                "Page.printToPDF",
+                json!({
+                    "landscape": opts.landscape,
+                    "printBackground": opts.print_background,
+                    "scale": opts.scale,
+                    "paperWidth": opts.paper_width,
+                    "paperHeight": opts.paper_height,
+                    "marginTop": opts.margin_top,
+                    "marginBottom": opts.margin_bottom,
+                    "marginLeft": opts.margin_left,
+                    "marginRight": opts.margin_right,
+                    "transferMode": "ReturnAsBase64",
+                }),
+            )
+            .map_err(|e| {
+                let msg = e.message.to_lowercase();
+                if msg.contains("printtopdf") || msg.contains("not supported") || msg.contains("headless") {
+                    JxError::new(
+                        ErrorKind::Unsupported,
+                        format!(
+                            "PDF generation is not supported in this browser mode (headless only): {}",
+                            e.message
+                        ),
+                    )
+                } else {
+                    e
+                }
+            })?;
+        let data = result
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| JxError::new(ErrorKind::Protocol, "printToPDF returned no data"))?;
+        const MAX_PDF_B64: usize = 64 * 1024 * 1024;
+        if data.len() > MAX_PDF_B64 {
+            return Err(JxError::new(
+                ErrorKind::ResourceExhausted,
+                format!(
+                    "PDF payload {} bytes exceeds cap {MAX_PDF_B64}; reduce scale/paper or split the page",
+                    data.len()
+                ),
+            ));
+        }
+        Ok(data.to_string())
     }
 
     // ----- Network -----

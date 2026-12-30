@@ -9,8 +9,8 @@ use crate::auth::{constant_time_eq, match_scoped, Principal};
 use crate::events::EventBus;
 use crate::http::{Request, Response};
 use jx_core::{
-    BrowserMode, ElementType, InteractiveQuery, JxError, JxResult, Locator, Permission,
-    ScreenshotOptions, SessionId,
+    BoundingBox, BrowserMode, ElementType, InteractiveQuery, JxError, JxResult, Locator,
+    PdfOptions, Permission, ScreenshotFormat, ScreenshotOptions, SessionId,
 };
 use jx_permission::guard::Operation;
 use jx_session::browser::Browser;
@@ -704,6 +704,11 @@ impl Api {
 
             ["v1", "sessions", id, "screenshot"] => {
                 let opts = ScreenshotOptions {
+                    format: match body.get("format").and_then(Value::as_str) {
+                        Some("jpeg") => ScreenshotFormat::Jpeg,
+                        _ => ScreenshotFormat::Png,
+                    },
+                    quality: body.get("quality").and_then(Value::as_u64).unwrap_or(80) as u8,
                     full_page: body
                         .get("full_page")
                         .and_then(Value::as_bool)
@@ -712,7 +717,12 @@ impl Api {
                         .get("element")
                         .and_then(Value::as_str)
                         .map(str::to_string),
-                    ..Default::default()
+                    clip: parse_clip(&body)?,
+                    locator: if body.get("locator").is_some() {
+                        Some(parse_locator(&body)?)
+                    } else {
+                        None
+                    },
                 };
                 let handle = self.session(id, Operation::Screenshot, &agent)?;
                 let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
@@ -726,6 +736,33 @@ impl Api {
                         "data": data,
                     }),
                 ))
+            }
+
+            ["v1", "sessions", id, "pdf"] => {
+                let opts: PdfOptions = serde_json::from_value(body.clone())
+                    .map_err(|e| JxError::invalid_argument(format!("invalid pdf options: {e}")))?;
+                let handle = self.session(id, Operation::Pdf, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let data = s.active()?.pdf_base64(&opts)?;
+                let padding = data.bytes().rev().take_while(|b| *b == b'=').count();
+                Ok(Response::json(
+                    200,
+                    &json!({
+                        "mime_type": "application/pdf",
+                        "bytes": data.len() / 4 * 3 - padding,
+                        "data": data,
+                    }),
+                ))
+            }
+
+            // Arbitrary JS is full page control: ADMIN only, bounded
+            // expression/result, expression never logged/traced.
+            ["v1", "sessions", id, "evaluate"] => {
+                let expression = required_str(&body, "expression")?.to_string();
+                let handle = self.session(id, Operation::Evaluate, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let value = s.active()?.evaluate_agent(&expression)?;
+                Ok(Response::json(200, &json!({ "value": value })))
             }
 
             ["v1", "sessions", id, "network"] => {
@@ -1369,6 +1406,25 @@ fn required_str(body: &Value, field: &str) -> JxResult<String> {
 }
 
 /// Parse a locator object, mirroring the MCP tool's semantics.
+fn parse_clip(body: &Value) -> JxResult<Option<BoundingBox>> {
+    match body.get("clip") {
+        None => Ok(None),
+        Some(v) => {
+            let num = |k: &str| {
+                v.get(k)
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| JxError::invalid_argument(format!("clip.{k} must be a number")))
+            };
+            Ok(Some(BoundingBox {
+                x: num("x")?,
+                y: num("y")?,
+                width: num("width")?,
+                height: num("height")?,
+            }))
+        }
+    }
+}
+
 pub fn parse_locator(body: &Value) -> JxResult<Locator> {
     parse_locator_key(body, "locator")
 }

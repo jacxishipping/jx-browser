@@ -12,6 +12,6 @@ pub use error::{ErrorKind, JxError, JxResult};
 pub use ids::{IdGen, SessionId, TabId};
 pub use types::{
     BoundingBox, BrowserMode, DownloadPolicy, ElementInfo, ElementType, InteractiveQuery,
-    LaunchOptions, Locator, NetworkEvent, Permission, ScreenshotFormat, ScreenshotOptions,
-    SessionInfo, TabInfo,
+    LaunchOptions, Locator, NetworkEvent, PdfOptions, Permission, ScreenshotFormat,
+    ScreenshotOptions, SessionInfo, TabInfo,
 };

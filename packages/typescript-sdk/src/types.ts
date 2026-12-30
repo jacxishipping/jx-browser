@@ -90,6 +90,13 @@ export interface LocatorOutcome {
 
 export type ScreenshotFormat = "png" | "jpeg";
 
+export interface BoundingBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface ScreenshotOptions {
   format?: ScreenshotFormat;
   /** JPEG quality, 0-100. Ignored for PNG. */
@@ -97,6 +104,26 @@ export interface ScreenshotOptions {
   full_page?: boolean;
   /** CSS selector; captures the element box instead of the page. */
   element?: string;
+  /** Element locator; captures its bounding box (auto-waited). */
+  locator?: Locator;
+  /** Clip region in CSS pixels (bounded). */
+  clip?: BoundingBox;
+}
+
+/** PDF generation options; dimensions in inches. */
+export interface PdfOptions {
+  landscape?: boolean;
+  print_background?: boolean;
+  /** 0.1-2, default 1. */
+  scale?: number;
+  /** Default 8.5 (US Letter). */
+  paper_width?: number;
+  /** Default 11 (US Letter). */
+  paper_height?: number;
+  margin_top?: number;
+  margin_bottom?: number;
+  margin_left?: number;
+  margin_right?: number;
 }
 
 /** An MCP content block. */

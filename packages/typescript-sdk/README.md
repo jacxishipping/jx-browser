@@ -29,10 +29,10 @@ Navigation/tabs: `goto`, `back`, `forward`, `newPage`, `closePage`,
 `press`, `scroll`, `selectOption`, `check`, `uncheck`, `dragAndDrop`,
 `uploadFiles`. Waits/dialogs/downloads: `waitForSelector`,
 `waitForText`, `waitForUrl`, `waitForLoadState`, `setDialogPolicy`,
-`dialogs`, `download`, `downloads`. Emulation/cookies: `setEmulation`
+`dialogs`, `download`, `downloads`. Emulation/cookies: `setEmulation`, `getEmulation`
 (also a launch option), `cookies`, `setCookie`, `deleteCookies`,
 `clearStorage`. Inspection: `content`, `text`, `accessibilityTree`,
 `interactiveElements`, `links`, `tables`, `compactPage`, `screenshot`,
-`fullPageScreenshot`. Network: `networkLogs`, `consoleLogs`,
+`fullPageScreenshot`, `elementScreenshot`, `pdf`, `evaluate` (ADMIN). Network: `networkLogs`, `consoleLogs`,
 `addRouteRule`, `listRouteRules`, `clearRouteRules`, `pageErrors`,
 `har`, `trace`. Plus `saveProfile`, `status`, `close`.

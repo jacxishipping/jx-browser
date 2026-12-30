@@ -299,10 +299,104 @@ pub struct ScreenshotOptions {
     /// Clip region in CSS pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip: Option<BoundingBox>,
+    /// Element locator; captures that element's bounding box
+    /// (auto-waited until visible and stable). Takes precedence
+    /// over `element`/`clip`; mutually exclusive with `full_page`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<Locator>,
 }
 
 fn default_quality() -> u8 {
     80
+}
+
+/// Options for PDF generation (`Page.printToPDF`). Dimensions are
+/// inches. Defaults match Chromium: US Letter portrait, 0.4in
+/// margins, scale 1, no background graphics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PdfOptions {
+    #[serde(default)]
+    pub landscape: bool,
+    #[serde(default)]
+    pub print_background: bool,
+    #[serde(default = "default_pdf_scale")]
+    pub scale: f64,
+    #[serde(default = "default_paper_width")]
+    pub paper_width: f64,
+    #[serde(default = "default_paper_height")]
+    pub paper_height: f64,
+    #[serde(default = "default_margin")]
+    pub margin_top: f64,
+    #[serde(default = "default_margin")]
+    pub margin_bottom: f64,
+    #[serde(default = "default_margin")]
+    pub margin_left: f64,
+    #[serde(default = "default_margin")]
+    pub margin_right: f64,
+}
+
+fn default_pdf_scale() -> f64 {
+    1.0
+}
+fn default_paper_width() -> f64 {
+    8.5
+}
+fn default_paper_height() -> f64 {
+    11.0
+}
+fn default_margin() -> f64 {
+    0.4
+}
+
+impl Default for PdfOptions {
+    fn default() -> Self {
+        Self {
+            landscape: false,
+            print_background: false,
+            scale: default_pdf_scale(),
+            paper_width: default_paper_width(),
+            paper_height: default_paper_height(),
+            margin_top: default_margin(),
+            margin_bottom: default_margin(),
+            margin_left: default_margin(),
+            margin_right: default_margin(),
+        }
+    }
+}
+
+impl PdfOptions {
+    /// Fail-closed bounds: every dimension finite and in range, and
+    /// margins must leave a printable area.
+    pub fn validate(&self) -> crate::JxResult<()> {
+        let bad = |msg: &str| crate::JxError::invalid_argument(msg.to_string());
+        if !self.scale.is_finite() || !(0.1..=2.0).contains(&self.scale) {
+            return Err(bad("pdf scale must be between 0.1 and 2"));
+        }
+        for (name, v) in [
+            ("paper_width", self.paper_width),
+            ("paper_height", self.paper_height),
+        ] {
+            if !v.is_finite() || !(1.0..=100.0).contains(&v) {
+                return Err(bad(&format!("pdf {name} must be between 1 and 100 inches")));
+            }
+        }
+        for (name, v) in [
+            ("margin_top", self.margin_top),
+            ("margin_bottom", self.margin_bottom),
+            ("margin_left", self.margin_left),
+            ("margin_right", self.margin_right),
+        ] {
+            if !v.is_finite() || !(0.0..=10.0).contains(&v) {
+                return Err(bad(&format!("pdf {name} must be between 0 and 10 inches")));
+            }
+        }
+        if self.margin_left + self.margin_right >= self.paper_width
+            || self.margin_top + self.margin_bottom >= self.paper_height
+        {
+            return Err(bad("pdf margins must leave a printable area"));
+        }
+        Ok(())
+    }
 }
 
 impl Default for ScreenshotOptions {
@@ -313,6 +407,7 @@ impl Default for ScreenshotOptions {
             full_page: false,
             element: None,
             clip: None,
+            locator: None,
         }
     }
 }
@@ -465,5 +560,29 @@ mod tests {
         assert!(v.get("label").is_none(), "None fields are omitted");
         let back: ElementInfo = serde_json::from_value(v).unwrap();
         assert_eq!(back, el);
+    }
+
+    #[test]
+    fn pdf_options_bounds() {
+        assert!(PdfOptions::default().validate().is_ok());
+        assert!(PdfOptions {
+            scale: f64::NAN,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(PdfOptions {
+            paper_width: 0.5,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(PdfOptions {
+            margin_top: 6.0,
+            margin_bottom: 6.0,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
     }
 }

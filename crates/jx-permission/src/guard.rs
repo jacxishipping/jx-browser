@@ -13,6 +13,8 @@ pub enum Operation {
     GetInteractiveElements,
     GetCompactPage,
     Screenshot,
+    /// PDF of the page: same read-only output class as a screenshot.
+    Pdf,
     GetText,
     GetStatus,
     Wait,
@@ -40,6 +42,10 @@ pub enum Operation {
     InterceptNetwork,
     ManageCookies,
     // ADMIN
+    /// Arbitrary JavaScript in the page: full page control (read
+    /// non-HttpOnly cookies/storage, act as the logged-in user), so
+    /// it sits with raw CDP at ADMIN, not INTERACT.
+    Evaluate,
     ManageSession,
     ConfigureRuntime,
     ManagePermissions,
@@ -54,6 +60,7 @@ impl Operation {
             | GetInteractiveElements
             | GetCompactPage
             | Screenshot
+            | Pdf
             | GetText
             | GetStatus
             | Wait
@@ -62,7 +69,7 @@ impl Operation {
             | DragAndDrop | SetDialogPolicy | Emulate => Permission::Interact,
             Download | UploadFile => Permission::Download,
             GetNetworkLogs | InterceptNetwork | ManageCookies => Permission::Network,
-            ManageSession | ConfigureRuntime | ManagePermissions => Permission::Admin,
+            Evaluate | ManageSession | ConfigureRuntime | ManagePermissions => Permission::Admin,
         }
     }
 
@@ -74,6 +81,7 @@ impl Operation {
             GetInteractiveElements => "get_interactive_elements",
             GetCompactPage => "get_compact_page",
             Screenshot => "screenshot",
+            Pdf => "pdf",
             GetText => "get_text",
             GetStatus => "get_status",
             Wait => "wait",
@@ -95,6 +103,7 @@ impl Operation {
             GetNetworkLogs => "get_network_logs",
             InterceptNetwork => "intercept_network",
             ManageCookies => "manage_cookies",
+            Evaluate => "evaluate",
             ManageSession => "manage_session",
             ConfigureRuntime => "configure_runtime",
             ManagePermissions => "manage_permissions",
@@ -266,5 +275,13 @@ mod tests {
         assert!(guard.authorize(&req, &grant, "ses_1").is_ok());
         assert!(guard.revoke_access("ses_1", "agent-b"));
         assert!(guard.authorize(&req, &grant, "ses_1").is_err());
+    }
+
+    #[test]
+    fn evaluate_is_admin_and_pdf_is_read() {
+        assert_eq!(Operation::Evaluate.required(), Permission::Admin);
+        assert_eq!(Operation::Pdf.required(), Permission::Read);
+        assert_eq!(Operation::Evaluate.name(), "evaluate");
+        assert_eq!(Operation::Pdf.name(), "pdf");
     }
 }
