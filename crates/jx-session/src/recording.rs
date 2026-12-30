@@ -3,7 +3,9 @@
 //! While an agent drives a page, replayable actions are also captured
 //! as structured steps (see `Page::record_step`, called from the
 //! action methods in `page.rs`). The export is a JSON step list plus
-//! generated TypeScript/Python SDK code. Anything sensitive is a
+//! generated TypeScript/Python SDK code and Playwright tests
+//! (TypeScript `@playwright/test`, Python sync API, and
+//! pytest-playwright). Anything sensitive is a
 //! placeholder, never a value: typed/filled text, select values,
 //! upload file paths, dialog prompt text, wait-for-text/URL patterns,
 //! single-character key presses, and URLs whose redacted form differs
@@ -79,8 +81,9 @@ impl Page {
     }
 
     /// The recording export: JSON steps, the placeholder list the
-    /// caller must supply at replay time, and generated SDK code for
-    /// both SDKs (placeholders read from environment variables).
+    /// caller must supply at replay time, generated SDK code for both
+    /// SDKs, and generated Playwright tests (placeholders read from
+    /// environment variables in all generated code).
     pub fn recording_export(&self) -> Value {
         json!({
             "version": 1,
@@ -88,11 +91,19 @@ impl Page {
             "placeholders": self.placeholders,
             "typescript": codegen_typescript(&self.steps, &self.placeholders),
             "python": codegen_python(&self.steps, &self.placeholders),
+            "playwright_typescript": codegen_playwright_typescript(&self.steps, &self.placeholders),
+            "playwright_python": codegen_playwright_python(&self.steps, &self.placeholders),
+            "pytest": codegen_pytest(&self.steps, &self.placeholders),
             "notes": "Typed text, select values, upload paths, dialog prompt text, \
                       wait patterns and credential-bearing URLs are placeholders, \
                       never values. Supply them as replay substitutions (or the \
                       environment variables in the generated code). Frame-scoped, \
-                      emulation, cookie, routing and evaluate actions are not recorded.",
+                      emulation, cookie, routing and evaluate actions are not recorded. \
+                      Playwright codegen maps the first mappable locator strategy in \
+                      jx fallback order (fallback chains are not preserved), turns wait \
+                      steps into expect assertions, and emits a loud throw/raise for \
+                      snapshot-reference locators, which have no Playwright equivalent; \
+                      see the header comments in the generated tests for the full gap list.",
         })
     }
 
@@ -692,6 +703,604 @@ fn py_step(step: &Value) -> String {
     }
 }
 
+// ----- Playwright test codegen -----
+//
+// The same recorded steps rendered as Playwright tests: TypeScript
+// for `@playwright/test`, a Python sync-API script, and a
+// pytest-playwright test. Wait steps become `expect` assertions.
+// Placeholders stay placeholders: every generated file reads them
+// from environment variables, never values.
+//
+// Mapping gaps (also stated in each generated file's header):
+// - A jx locator may carry several strategies tried in fallback
+//   order; Playwright has no fallback chain, so only the first
+//   mappable strategy (jx order: css, test_id, label, placeholder,
+//   role, accessible_name, xpath, text) is emitted, with a comment
+//   naming the dropped fields.
+// - Snapshot `reference` locators have no Playwright equivalent; the
+//   generated test throws/raises at that step instead of silently
+//   acting on the wrong element. Coordinate locators map to mouse
+//   actions for click/double-click/hover only.
+// - `accessible_name` without a role maps to getByLabel, which
+//   covers aria-label/labelledby/label but not names computed from
+//   element text, alt, or value.
+// - A placeholder wait-for-URL pattern is matched as a substring;
+//   a `*`-glob in the original pattern is not preserved (the value
+//   is redacted, so codegen cannot see it). Literal patterns keep
+//   substring/glob semantics via a generated regex.
+// - Dialog handlers accumulate in Playwright: a later
+//   set_dialog_policy step does not remove an earlier handler.
+// - Upload placeholders are a single env-var path in generated code
+//   (replay substitutions take an array).
+
+#[derive(Clone, Copy, PartialEq)]
+enum PwLang {
+    TypeScript,
+    Python,
+}
+
+impl PwLang {
+    fn comment(self, text: &str) -> String {
+        match self {
+            PwLang::TypeScript => format!("// {text}"),
+            PwLang::Python => format!("# {text}"),
+        }
+    }
+    /// String literal; JSON escaping is valid in both languages for
+    /// the shapes recorded steps carry.
+    fn string(self, s: &str) -> String {
+        serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+    }
+    /// A step field as an expression: placeholder variable or literal.
+    fn value(self, v: &Value) -> String {
+        if let Some(name) = placeholder_token(v) {
+            return name.to_string();
+        }
+        match v {
+            Value::String(s) => self.string(s),
+            Value::Bool(b) => match (self, b) {
+                (PwLang::TypeScript, true) => "true".into(),
+                (PwLang::TypeScript, false) => "false".into(),
+                (PwLang::Python, true) => "True".into(),
+                (PwLang::Python, false) => "False".into(),
+            },
+            Value::Null => match self {
+                PwLang::TypeScript => "null".into(),
+                PwLang::Python => "None".into(),
+            },
+            _ => serde_json::to_string(v).unwrap_or_else(|_| "null".to_string()),
+        }
+    }
+    fn fail(self, message: &str) -> String {
+        match self {
+            PwLang::TypeScript => format!("throw new Error({});", self.string(message)),
+            PwLang::Python => format!("raise RuntimeError({})", self.string(message)),
+        }
+    }
+}
+
+/// Whole-string `{{name}}` placeholder token, if the value is one.
+fn placeholder_token(v: &Value) -> Option<&str> {
+    v.as_str()?
+        .strip_prefix("{{")?
+        .strip_suffix("}}")
+        .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+const PW_GAPS: &[&str] = &[
+    "Generated by jx-browser recording export. Placeholders (typed text,",
+    "file paths, credential-bearing URLs) come from the environment.",
+    "Mapping gaps vs the recording: only the first mappable locator",
+    "strategy is emitted (jx fallback chains are not preserved);",
+    "snapshot-reference locators throw/raise (no Playwright equivalent);",
+    "accessible_name without role maps to getByLabel (aria-label/label",
+    "only, not text/alt/value names); placeholder URL patterns match as",
+    "substrings (glob not preserved); dialog handlers accumulate;",
+    "upload placeholders are a single env-var path.",
+];
+
+fn pw_header(lang: PwLang, extra: &[&str]) -> String {
+    let mut out = String::new();
+    for line in PW_GAPS.iter().chain(extra.iter()) {
+        out.push_str(&lang.comment(line));
+        out.push('\n');
+    }
+    out
+}
+
+fn pw_env(lang: PwLang, placeholders: &[Value]) -> String {
+    let mut out = String::new();
+    for name in placeholder_names(placeholders) {
+        match lang {
+            PwLang::TypeScript => out.push_str(&format!(
+                "const {name} = process.env.{} ?? \"\";\n",
+                name.to_uppercase()
+            )),
+            PwLang::Python => out.push_str(&format!(
+                "{name} = os.environ.get({:?}, \"\")\n",
+                name.to_uppercase()
+            )),
+        }
+    }
+    out
+}
+
+/// Playwright locator expression for a recorded locator, plus notes
+/// about dropped/approximated strategies. `None` expression means
+/// unmappable (snapshot reference, or coordinates for a non-mouse
+/// action — coordinates are handled by the caller).
+fn pw_locator(lang: PwLang, loc: &Value) -> (Option<String>, Vec<String>) {
+    let field = |k: &str| loc.get(k).and_then(Value::as_str);
+    let exact = loc.get("exact").and_then(Value::as_bool).unwrap_or(false);
+    let nth = loc.get("nth").and_then(Value::as_u64);
+    // jx fallback order (reference first, but unmappable here).
+    let order = [
+        "css",
+        "test_id",
+        "label",
+        "placeholder",
+        "role",
+        "accessible_name",
+        "xpath",
+        "text",
+    ];
+    let present: Vec<&str> = order
+        .iter()
+        .copied()
+        .filter(|k| field(k).is_some())
+        .collect();
+    let mut notes = Vec::new();
+    if field("reference").is_some() {
+        notes.push(
+            "snapshot reference locator has no Playwright equivalent; \
+             using the next recorded strategy if any"
+                .to_string(),
+        );
+    }
+    let Some(&strategy) = present.first() else {
+        return (None, notes);
+    };
+    if present.len() > 1 {
+        notes.push(format!(
+            "locator fallback chain not preserved: using {strategy}, dropping {}",
+            present[1..].join(", ")
+        ));
+    }
+    let value = field(strategy).unwrap_or_default();
+    let s = lang.string(value);
+    // exact option in each language's spelling.
+    let exact_opt = |lang: PwLang| -> Option<String> {
+        if !exact {
+            return None;
+        }
+        Some(match lang {
+            PwLang::TypeScript => "{ exact: true }".to_string(),
+            PwLang::Python => "exact=True".to_string(),
+        })
+    };
+    let with_opts = |base: String, opts: Vec<String>| -> String {
+        if opts.is_empty() {
+            format!("{base})")
+        } else {
+            format!("{base}, {})", opts.join(", "))
+        }
+    };
+    let expr = match (lang, strategy) {
+        (_, "css") => format!("page.locator({s})"),
+        (_, "xpath") => format!("page.locator({})", lang.string(&format!("xpath={value}"))),
+        (PwLang::TypeScript, "test_id") => format!("page.getByTestId({s})"),
+        (PwLang::Python, "test_id") => format!("page.get_by_test_id({s})"),
+        (PwLang::TypeScript, "label") => with_opts(
+            format!("page.getByLabel({s}"),
+            exact_opt(lang).into_iter().collect(),
+        ),
+        (PwLang::Python, "label") => with_opts(
+            format!("page.get_by_label({s}"),
+            exact_opt(lang).into_iter().collect(),
+        ),
+        (PwLang::TypeScript, "placeholder") => with_opts(
+            format!("page.getByPlaceholder({s}"),
+            exact_opt(lang).into_iter().collect(),
+        ),
+        (PwLang::Python, "placeholder") => with_opts(
+            format!("page.get_by_placeholder({s}"),
+            exact_opt(lang).into_iter().collect(),
+        ),
+        (PwLang::TypeScript, "text") => with_opts(
+            format!("page.getByText({s}"),
+            exact_opt(lang).into_iter().collect(),
+        ),
+        (PwLang::Python, "text") => with_opts(
+            format!("page.get_by_text({s}"),
+            exact_opt(lang).into_iter().collect(),
+        ),
+        (PwLang::TypeScript, "accessible_name") => {
+            notes.push(
+                "accessible_name mapped to getByLabel: covers aria-label/label, \
+                 not names from text/alt/value"
+                    .to_string(),
+            );
+            with_opts(
+                format!("page.getByLabel({s}"),
+                exact_opt(lang).into_iter().collect(),
+            )
+        }
+        (PwLang::Python, "accessible_name") => {
+            notes.push(
+                "accessible_name mapped to get_by_label: covers aria-label/label, \
+                 not names from text/alt/value"
+                    .to_string(),
+            );
+            with_opts(
+                format!("page.get_by_label({s}"),
+                exact_opt(lang).into_iter().collect(),
+            )
+        }
+        (_, "role") => {
+            // Role name comes from accessible_name, else text (jx rule).
+            let name = field("accessible_name").or_else(|| field("text"));
+            let mut opts = Vec::new();
+            if let Some(name) = name {
+                opts.push(match lang {
+                    PwLang::TypeScript => format!("name: {}", lang.string(name)),
+                    PwLang::Python => format!("name={}", lang.string(name)),
+                });
+            }
+            if exact {
+                opts.push(match lang {
+                    PwLang::TypeScript => "exact: true".to_string(),
+                    PwLang::Python => "exact=True".to_string(),
+                });
+            }
+            let base = match lang {
+                PwLang::TypeScript => format!("page.getByRole({s}"),
+                PwLang::Python => format!("page.get_by_role({s}"),
+            };
+            if opts.is_empty() {
+                format!("{base})")
+            } else {
+                match lang {
+                    PwLang::TypeScript => format!("{base}, {{ {} }})", opts.join(", ")),
+                    PwLang::Python => format!("{base}, {})", opts.join(", ")),
+                }
+            }
+        }
+        _ => unreachable!("strategy from fixed order list"),
+    };
+    let expr = match nth {
+        Some(n) => format!("{expr}.nth({n})"),
+        None => expr,
+    };
+    (Some(expr), notes)
+}
+
+/// Coordinates from a locator, if it carries only coordinates (or
+/// coordinates plus an unmappable reference).
+fn pw_coordinates(loc: &Value) -> Option<(f64, f64)> {
+    let arr = loc.get("coordinates")?.as_array()?;
+    Some((arr.first()?.as_f64()?, arr.get(1)?.as_f64()?))
+}
+
+fn regex_escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if "\\^$.|?*+()[]{}".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// jx wait-for-URL pattern (substring, or `*`-glob over the whole
+/// URL) as a regex source with the same semantics.
+fn url_pattern_regex(pattern: &str) -> String {
+    if pattern.contains('*') {
+        let body: Vec<String> = pattern.split('*').map(regex_escape).collect();
+        format!("^{}$", body.join(".*"))
+    } else {
+        regex_escape(pattern)
+    }
+}
+
+/// One recorded step as Playwright lines (unindented; caller adds
+/// indentation). Wait steps become expect assertions.
+fn pw_step(lang: PwLang, step: &Value) -> Vec<String> {
+    let ts = lang == PwLang::TypeScript;
+    let action = step["action"].as_str().unwrap_or_default();
+    let semi = if ts { ";" } else { "" };
+    let await_ = if ts { "await " } else { "" };
+    let v = |k: &str| lang.value(&step[k]);
+    // Locator expression or a loud failure line.
+    let loc_lines = |key: &str| -> Result<(String, Vec<String>), Vec<String>> {
+        let (expr, notes) = pw_locator(lang, &step[key]);
+        let mut lines: Vec<String> = notes.iter().map(|n| lang.comment(n)).collect();
+        match expr {
+            Some(e) => Ok((e, lines)),
+            None => {
+                lines.push(lang.fail(
+                    "jx-browser codegen: recorded locator (snapshot reference or \
+                     coordinates) has no Playwright equivalent; replace it with a \
+                     role/label/test-id locator",
+                ));
+                Err(lines)
+            }
+        }
+    };
+    // Mouse actions can use bare coordinates.
+    let mouse = |verb_ts: &str, verb_py: &str| -> Option<Vec<String>> {
+        let (x, y) = pw_coordinates(&step["locator"])?;
+        if pw_locator(lang, &step["locator"]).0.is_some() {
+            return None;
+        }
+        let verb = if ts { verb_ts } else { verb_py };
+        Some(vec![format!("{await_}page.mouse.{verb}({x}, {y}){semi}")])
+    };
+    let simple = |key: &str, method_ts: &str, method_py: &str, args: &str| -> Vec<String> {
+        match loc_lines(key) {
+            Ok((expr, mut lines)) => {
+                let method = if ts { method_ts } else { method_py };
+                lines.push(format!("{await_}{expr}.{method}({args}){semi}"));
+                lines
+            }
+            Err(lines) => lines,
+        }
+    };
+    match action {
+        "goto" => vec![format!("{await_}page.goto({}){semi}", v("url"))],
+        "back" => vec![format!(
+            "{await_}page.{}(){semi}",
+            if ts { "goBack" } else { "go_back" }
+        )],
+        "forward" => vec![format!(
+            "{await_}page.{}(){semi}",
+            if ts { "goForward" } else { "go_forward" }
+        )],
+        "reload" => vec![format!("{await_}page.reload(){semi}")],
+        "click" => {
+            mouse("click", "click").unwrap_or_else(|| simple("locator", "click", "click", ""))
+        }
+        "double_click" => mouse("dblclick", "dblclick")
+            .unwrap_or_else(|| simple("locator", "dblclick", "dblclick", "")),
+        "hover" => mouse("move", "move").unwrap_or_else(|| simple("locator", "hover", "hover", "")),
+        "fill" => simple("locator", "fill", "fill", &v("text")),
+        "type" => simple(
+            "locator",
+            "pressSequentially",
+            "press_sequentially",
+            &v("text"),
+        ),
+        "press" => vec![format!("{await_}page.keyboard.press({}){semi}", v("key"))],
+        "scroll" => match step.get("selector").and_then(Value::as_str) {
+            Some(sel) => vec![format!(
+                "{await_}page.locator({}).{}(){semi}",
+                lang.string(sel),
+                if ts {
+                    "scrollIntoViewIfNeeded"
+                } else {
+                    "scroll_into_view_if_needed"
+                }
+            )],
+            None => vec![format!(
+                "{await_}page.mouse.wheel({}, {}){semi}",
+                lang.value(step.get("dx").unwrap_or(&json!(0))),
+                lang.value(step.get("dy").unwrap_or(&json!(0)))
+            )],
+        },
+        "select_option" => simple("locator", "selectOption", "select_option", &v("value")),
+        "check" => simple("locator", "check", "check", ""),
+        "uncheck" => simple("locator", "uncheck", "uncheck", ""),
+        "drag_and_drop" => match (loc_lines("source"), loc_lines("target")) {
+            (Ok((src, mut lines)), Ok((dst, dst_notes))) => {
+                lines.extend(dst_notes);
+                lines.push(format!(
+                    "{await_}{src}.{}({dst}){semi}",
+                    if ts { "dragTo" } else { "drag_to" }
+                ));
+                lines
+            }
+            (Err(lines), _) | (_, Err(lines)) => lines,
+        },
+        "upload_files" => simple("locator", "setInputFiles", "set_input_files", &v("files")),
+        "wait_for_selector" => {
+            let sel = lang.string(step["selector"].as_str().unwrap_or_default());
+            let state = step
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("visible");
+            let (neg, method_ts, method_py) = match state {
+                "hidden" => (false, "toBeHidden", "to_be_hidden"),
+                "attached" => (false, "toBeAttached", "to_be_attached"),
+                "detached" => (true, "toBeAttached", "to_be_attached"),
+                _ => (false, "toBeVisible", "to_be_visible"),
+            };
+            let method = if ts { method_ts } else { method_py };
+            let not = if neg {
+                if ts {
+                    ".not"
+                } else {
+                    ".not_"
+                }
+            } else {
+                ""
+            };
+            vec![format!(
+                "{await_}expect(page.locator({sel})){not}.{method}(){semi}"
+            )]
+        }
+        "wait_for_text" => {
+            let scope = match step.get("selector").and_then(Value::as_str) {
+                Some(sel) => format!("page.locator({})", lang.string(sel)),
+                None => format!("page.locator({})", lang.string("body")),
+            };
+            let case_sensitive = step
+                .get("case_sensitive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let opts = if case_sensitive {
+                String::new()
+            } else if ts {
+                ", { ignoreCase: true }".to_string()
+            } else {
+                ", ignore_case=True".to_string()
+            };
+            vec![format!(
+                "{await_}expect({scope}).{}({}{opts}){semi}",
+                if ts {
+                    "toContainText"
+                } else {
+                    "to_contain_text"
+                },
+                v("text")
+            )]
+        }
+        "wait_for_url" => {
+            if let Some(name) = placeholder_token(&step["pattern"]) {
+                let mut lines = vec![lang
+                    .comment("placeholder URL pattern matched as substring; glob not preserved")];
+                lines.push(match lang {
+                    PwLang::TypeScript => {
+                        format!("await expect(page).toHaveURL(new RegExp(escapeRegExp({name})));")
+                    }
+                    PwLang::Python => {
+                        format!("expect(page).to_have_url(re.compile(re.escape({name})))")
+                    }
+                });
+                lines
+            } else {
+                let pattern = step["pattern"].as_str().unwrap_or_default();
+                let regex = url_pattern_regex(pattern);
+                vec![match lang {
+                    PwLang::TypeScript => format!(
+                        "await expect(page).toHaveURL(new RegExp({}));",
+                        lang.string(&regex)
+                    ),
+                    PwLang::Python => format!(
+                        "expect(page).to_have_url(re.compile({}))",
+                        lang.string(&regex)
+                    ),
+                }]
+            }
+        }
+        "wait_for_load_state" => vec![format!(
+            "{await_}page.{}({}){semi}",
+            if ts {
+                "waitForLoadState"
+            } else {
+                "wait_for_load_state"
+            },
+            lang.value(step.get("state").unwrap_or(&json!("load")))
+        )],
+        "set_dialog_policy" => {
+            let accept = step["policy"].as_str() == Some("accept");
+            let prompt = step.get("prompt_text").cloned().unwrap_or(Value::Null);
+            let mut lines = vec![lang.comment(
+                "dialog handlers accumulate in Playwright; this does not remove earlier ones",
+            )];
+            match (lang, accept) {
+                (PwLang::TypeScript, true) => {
+                    let arg = if prompt.is_null() {
+                        String::new()
+                    } else {
+                        lang.value(&prompt)
+                    };
+                    lines.push(format!(
+                        "page.on('dialog', async (dialog) => {{ await dialog.accept({arg}); }});"
+                    ));
+                }
+                (PwLang::TypeScript, false) => lines.push(
+                    "page.on('dialog', async (dialog) => { await dialog.dismiss(); });".to_string(),
+                ),
+                (PwLang::Python, true) => {
+                    let arg = if prompt.is_null() {
+                        String::new()
+                    } else {
+                        lang.value(&prompt)
+                    };
+                    lines.push(format!(
+                        "page.on(\"dialog\", lambda dialog: dialog.accept({arg}))"
+                    ));
+                }
+                (PwLang::Python, false) => {
+                    lines.push("page.on(\"dialog\", lambda dialog: dialog.dismiss())".to_string())
+                }
+            }
+            lines
+        }
+        other => vec![lang.comment(&format!("not recorded for replay: {other}"))],
+    }
+}
+
+fn pw_steps(lang: PwLang, steps: &[Value], indent: &str) -> String {
+    let mut out = String::new();
+    if steps.is_empty() {
+        out.push_str(&format!("{indent}{}\n", lang.comment("no recorded steps")));
+        if lang == PwLang::Python {
+            out.push_str(&format!("{indent}pass\n"));
+        }
+    }
+    for step in steps {
+        for line in pw_step(lang, step) {
+            out.push_str(indent);
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn codegen_playwright_typescript(steps: &[Value], placeholders: &[Value]) -> String {
+    let lang = PwLang::TypeScript;
+    let mut out = pw_header(lang, &["Requires: npm i -D @playwright/test"]);
+    out.push_str("import { test, expect } from '@playwright/test';\n\n");
+    out.push_str(&pw_env(lang, placeholders));
+    // escapeRegExp helper only when a placeholder URL pattern needs it.
+    let needs_escape = steps.iter().any(|s| {
+        s["action"].as_str() == Some("wait_for_url") && placeholder_token(&s["pattern"]).is_some()
+    });
+    if needs_escape {
+        out.push_str(
+            "\nfunction escapeRegExp(s) {\n  \
+             return s.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\n}\n",
+        );
+    }
+    out.push_str("\ntest('recorded flow', async ({ page }) => {\n");
+    out.push_str(&pw_steps(lang, steps, "  "));
+    out.push_str("});\n");
+    out
+}
+
+fn codegen_playwright_python(steps: &[Value], placeholders: &[Value]) -> String {
+    let lang = PwLang::Python;
+    let mut out = pw_header(lang, &["Requires: pip install playwright"]);
+    out.push_str(
+        "import os\nimport re\n\nfrom playwright.sync_api import expect, sync_playwright\n\n",
+    );
+    out.push_str(&pw_env(lang, placeholders));
+    out.push_str(
+        "\n\ndef main() -> None:\n    \
+         with sync_playwright() as playwright:\n        \
+         browser = playwright.chromium.launch()\n        \
+         page = browser.new_page()\n",
+    );
+    out.push_str(&pw_steps(lang, steps, "        "));
+    out.push_str("        browser.close()\n\n\nif __name__ == \"__main__\":\n    main()\n");
+    out
+}
+
+fn codegen_pytest(steps: &[Value], placeholders: &[Value]) -> String {
+    let lang = PwLang::Python;
+    let mut out = pw_header(
+        lang,
+        &["Requires: pip install pytest-playwright (provides the page fixture)"],
+    );
+    out.push_str("import os\nimport re\n\nfrom playwright.sync_api import Page, expect\n\n");
+    out.push_str(&pw_env(lang, placeholders));
+    out.push_str("\n\ndef test_recorded_flow(page: Page) -> None:\n");
+    out.push_str(&pw_steps(lang, steps, "    "));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -756,5 +1365,167 @@ mod tests {
             "{py}"
         );
         assert!(py.contains("\"exact\": True"), "{py}");
+    }
+    #[test]
+    fn playwright_codegen_maps_locators_waits_and_placeholders() {
+        // One step per action/locator strategy, with quoting hazards
+        // (quotes, backslash, unicode) in literal names.
+        let steps = vec![
+            json!({ "action": "goto", "url": "{{url_1}}" }),
+            json!({ "action": "fill", "locator": { "label": "User \"name\" \\ é" }, "text": "{{fill_2}}" }),
+            json!({ "action": "type", "locator": { "placeholder": "Search…" }, "text": "{{type_3}}" }),
+            json!({ "action": "click", "locator": { "role": "button", "accessible_name": "Save", "exact": true } }),
+            json!({ "action": "click", "locator": { "test_id": "submit", "nth": 1 } }),
+            json!({ "action": "hover", "locator": { "text": "Menu" } }),
+            json!({ "action": "double_click", "locator": { "css": "#row", "text": "dropped" } }),
+            json!({ "action": "click", "locator": { "xpath": "//button[1]" } }),
+            json!({ "action": "click", "locator": { "accessible_name": "Close" } }),
+            json!({ "action": "click", "locator": { "coordinates": [10.5, 20.0] } }),
+            json!({ "action": "click", "locator": { "reference": "e12" } }),
+            json!({ "action": "press", "key": "Enter" }),
+            json!({ "action": "press", "key": "{{key_4}}" }),
+            json!({ "action": "scroll", "selector": "#panel", "dx": 0, "dy": 0 }),
+            json!({ "action": "scroll", "selector": null, "dx": 0, "dy": 600 }),
+            json!({ "action": "select_option", "locator": { "css": "#plan" }, "value": "{{select_value_5}}" }),
+            json!({ "action": "check", "locator": { "label": "Agree" } }),
+            json!({ "action": "uncheck", "locator": { "label": "News" } }),
+            json!({ "action": "drag_and_drop", "source": { "css": "#a" }, "target": { "css": "#b" } }),
+            json!({ "action": "upload_files", "locator": { "css": "#file" }, "files": "{{upload_files_6}}" }),
+            json!({ "action": "set_dialog_policy", "policy": "accept", "prompt_text": "{{prompt_text_7}}" }),
+            json!({ "action": "wait_for_selector", "selector": "#done", "state": "visible" }),
+            json!({ "action": "wait_for_selector", "selector": "#gone", "state": "detached" }),
+            json!({ "action": "wait_for_text", "text": "{{wait_text_8}}", "selector": "#out", "case_sensitive": false }),
+            json!({ "action": "wait_for_url", "pattern": "{{wait_url_9}}" }),
+            json!({ "action": "wait_for_url", "pattern": "*/dashboard?tab=*" }),
+            json!({ "action": "wait_for_load_state", "state": "networkidle" }),
+            json!({ "action": "back" }),
+            json!({ "action": "forward" }),
+            json!({ "action": "reload" }),
+        ];
+        let placeholders: Vec<Value> = [
+            ("url_1", "url"),
+            ("fill_2", "fill"),
+            ("type_3", "type"),
+            ("key_4", "key"),
+            ("select_value_5", "select_value"),
+            ("upload_files_6", "upload_files"),
+            ("prompt_text_7", "prompt_text"),
+            ("wait_text_8", "wait_text"),
+            ("wait_url_9", "wait_url"),
+        ]
+        .iter()
+        .map(|(name, kind)| json!({ "name": name, "kind": kind }))
+        .collect();
+
+        let ts = codegen_playwright_typescript(&steps, &placeholders);
+        for needle in [
+            "import { test, expect } from '@playwright/test';",
+            "const fill_2 = process.env.FILL_2 ?? \"\";",
+            "await page.goto(url_1);",
+            "await page.getByLabel(\"User \\\"name\\\" \\\\ é\").fill(fill_2);",
+            "await page.getByPlaceholder(\"Search…\").pressSequentially(type_3);",
+            "await page.getByRole(\"button\", { name: \"Save\", exact: true }).click();",
+            "await page.getByTestId(\"submit\").nth(1).click();",
+            "await page.getByText(\"Menu\").hover();",
+            "locator fallback chain not preserved: using css, dropping text",
+            "await page.locator(\"#row\").dblclick();",
+            "await page.locator(\"xpath=//button[1]\").click();",
+            "accessible_name mapped to getByLabel",
+            "await page.mouse.click(10.5, 20);",
+            "throw new Error(\"jx-browser codegen:",
+            "await page.keyboard.press(\"Enter\");",
+            "await page.keyboard.press(key_4);",
+            "await page.locator(\"#panel\").scrollIntoViewIfNeeded();",
+            "await page.mouse.wheel(0, 600);",
+            "await page.locator(\"#plan\").selectOption(select_value_5);",
+            "await page.locator(\"#a\").dragTo(page.locator(\"#b\"));",
+            "await page.locator(\"#file\").setInputFiles(upload_files_6);",
+            "page.on('dialog', async (dialog) => { await dialog.accept(prompt_text_7); });",
+            "await expect(page.locator(\"#done\")).toBeVisible();",
+            "await expect(page.locator(\"#gone\")).not.toBeAttached();",
+            "await expect(page.locator(\"#out\")).toContainText(wait_text_8, { ignoreCase: true });",
+            "await expect(page).toHaveURL(new RegExp(escapeRegExp(wait_url_9)));",
+            "await expect(page).toHaveURL(new RegExp(\"^.*/dashboard\\\\?tab=.*$\"));",
+            "await page.waitForLoadState(\"networkidle\");",
+            "await page.goBack();",
+        ] {
+            assert!(ts.contains(needle), "TS missing {needle:?}\n{ts}");
+        }
+
+        let py = codegen_playwright_python(&steps, &placeholders);
+        for needle in [
+            "from playwright.sync_api import expect, sync_playwright",
+            "fill_2 = os.environ.get(\"FILL_2\", \"\")",
+            "page.goto(url_1)",
+            "page.get_by_label(\"User \\\"name\\\" \\\\ é\").fill(fill_2)",
+            "page.get_by_role(\"button\", name=\"Save\", exact=True).click()",
+            "page.get_by_test_id(\"submit\").nth(1).click()",
+            "page.mouse.click(10.5, 20)",
+            "raise RuntimeError(\"jx-browser codegen:",
+            "page.locator(\"#panel\").scroll_into_view_if_needed()",
+            "page.locator(\"#file\").set_input_files(upload_files_6)",
+            "page.on(\"dialog\", lambda dialog: dialog.accept(prompt_text_7))",
+            "expect(page.locator(\"#done\")).to_be_visible()",
+            "expect(page.locator(\"#gone\")).not_.to_be_attached()",
+            "expect(page.locator(\"#out\")).to_contain_text(wait_text_8, ignore_case=True)",
+            "expect(page).to_have_url(re.compile(re.escape(wait_url_9)))",
+            "page.wait_for_load_state(\"networkidle\")",
+            "browser.close()",
+        ] {
+            assert!(py.contains(needle), "PY missing {needle:?}\n{py}");
+        }
+
+        let pytest = codegen_pytest(&steps, &placeholders);
+        assert!(
+            pytest.contains("def test_recorded_flow(page: Page) -> None:"),
+            "{pytest}"
+        );
+        assert!(pytest.contains("pytest-playwright"), "{pytest}");
+        assert!(
+            pytest.contains("expect(page.locator(\"#done\")).to_be_visible()"),
+            "{pytest}"
+        );
+
+        // Empty recording still generates valid skeletons.
+        assert!(codegen_playwright_typescript(&[], &[]).contains("no recorded steps"));
+        assert!(codegen_pytest(&[], &[]).contains("    pass"));
+
+        // Syntax-validate with whatever parsers the host has: the
+        // generated TS is annotation-free, so node's parser checks
+        // it as an ES module when tsc is unavailable (Rust CI has no
+        // node_modules); Python via py_compile.
+        let dir = std::env::temp_dir().join(format!("jx-codegen-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ts_path = dir.join("recorded.mjs");
+        let py_path = dir.join("recorded.py");
+        let pytest_path = dir.join("test_recorded.py");
+        std::fs::write(&ts_path, &ts).unwrap();
+        std::fs::write(&py_path, &py).unwrap();
+        std::fs::write(&pytest_path, &pytest).unwrap();
+        if let Ok(out) = std::process::Command::new("node")
+            .arg("--check")
+            .arg(&ts_path)
+            .output()
+        {
+            assert!(
+                out.status.success(),
+                "node --check failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        for path in [&py_path, &pytest_path] {
+            if let Ok(out) = std::process::Command::new("python3")
+                .args(["-m", "py_compile"])
+                .arg(path)
+                .output()
+            {
+                assert!(
+                    out.status.success(),
+                    "py_compile {path:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

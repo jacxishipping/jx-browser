@@ -2878,6 +2878,19 @@ fn recording_export_replay_and_frame_bundle() {
         .as_str()
         .unwrap()
         .contains("os.environ.get"));
+    // Playwright codegen: placeholders from env, wait step asserted.
+    let pw_ts = export["playwright_typescript"].as_str().unwrap();
+    assert!(pw_ts.contains("@playwright/test"), "{pw_ts}");
+    assert!(pw_ts.contains("process.env.FILL_"), "{pw_ts}");
+    assert!(pw_ts.contains("toContainText(wait_text_"), "{pw_ts}");
+    assert!(export["playwright_python"]
+        .as_str()
+        .unwrap()
+        .contains("sync_playwright"));
+    assert!(export["pytest"]
+        .as_str()
+        .unwrap()
+        .contains("def test_recorded_flow(page"));
     // Replay on a fresh session with substitutions.
     let placeholders = export["placeholders"].as_array().unwrap();
     let mut subs = serde_json::Map::new();

@@ -147,7 +147,7 @@ asks for the token itself and talks to the same API.
 | GET | `/v1/sessions/{id}/har` | Network HAR 1.2 export (redacted) |
 | POST | `/v1/sessions/{id}/har/import` | Import HAR as exact-URL fulfill route rules `{"har": {...}, "url_pattern"?, "not_found"?}` (NETWORK; GET entries only, sensitive headers dropped, bodies not echoed) |
 | GET | `/v1/sessions/{id}/trace` | Action trace bundle |
-| GET | `/v1/sessions/{id}/recording` | Recording export: replayable steps + generated TS/Python code (placeholders, never sensitive values); NETWORK permission |
+| GET | `/v1/sessions/{id}/recording` | Recording export: replayable steps + generated TS/Python SDK code and Playwright tests (`playwright_typescript`/`playwright_python`/`pytest`, waits as `expect` assertions; placeholders, never sensitive values); NETWORK permission |
 | POST | `/v1/sessions/{id}/replay` | `{"steps": [...], "substitutions"?, "step_timeout_ms"?, "stop_on_error"?}`; validated step vocabulary only, evaluate steps rejected; upload steps need DOWNLOAD |
 | POST | `/v1/sessions/{id}/capture-frames` | Timed JPEG frame bundle (not an encoded video); bounded duration/frames/size |
 | POST | `/v1/sessions/{id}/profile` | Save named auth profile |

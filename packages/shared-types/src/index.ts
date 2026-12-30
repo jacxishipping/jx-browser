@@ -844,13 +844,19 @@ export interface RecordingPlaceholder {
   kind: string;
 }
 
-/** Recording export: JSON steps + generated SDK code. */
+/** Recording export: JSON steps + generated SDK/Playwright code. */
 export interface RecordingExport {
   version: number;
   steps: RecordedStep[];
   placeholders: RecordingPlaceholder[];
   typescript: string;
   python: string;
+  /** @playwright/test test; wait steps become expect assertions. */
+  playwright_typescript: string;
+  /** Playwright Python sync-API script. */
+  playwright_python: string;
+  /** pytest-playwright test (page fixture). */
+  pytest: string;
   notes: string;
 }
 

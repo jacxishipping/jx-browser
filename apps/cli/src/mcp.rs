@@ -345,7 +345,7 @@ pub fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "browser_export_recording",
-            description: "Export the session's recorded actions as a replayable step list plus generated TypeScript/Python SDK code (NETWORK permission, like the trace). Typed text, select values, upload paths, dialog prompt text, wait patterns and credential-bearing URLs are placeholders ({{fill_1}} etc.), never values; supply them as replay substitutions. Frame-scoped, emulation, cookie, routing and evaluate actions are not recorded.",
+            description: "Export the session's recorded actions as a replayable step list plus generated TypeScript/Python SDK code and Playwright tests (playwright_typescript for @playwright/test, playwright_python sync-API script, pytest for pytest-playwright; wait steps become expect assertions) (NETWORK permission, like the trace). Typed text, select values, upload paths, dialog prompt text, wait patterns and credential-bearing URLs are placeholders ({{fill_1}} etc.), never values; supply them as replay substitutions. Frame-scoped, emulation, cookie, routing and evaluate actions are not recorded.",
             input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
         },
         ToolDef {
