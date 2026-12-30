@@ -9,7 +9,7 @@ pub mod types;
 
 pub use config::{ApiTokenConfig, BrowserConfig, CdpTransport, NetworkPolicy, OptimizationConfig};
 pub use error::{ErrorKind, JxError, JxResult};
-pub use ids::{IdGen, SessionId, TabId};
+pub use ids::{CheckpointId, IdGen, SessionId, TabId};
 pub use types::{
     BoundingBox, BrowserMode, DownloadPolicy, ElementInfo, ElementType, InteractiveQuery,
     LaunchOptions, Locator, NetworkEvent, PdfOptions, Permission, ScreenshotFormat,

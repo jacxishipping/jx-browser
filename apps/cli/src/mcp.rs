@@ -63,6 +63,32 @@ pub fn tools() -> Vec<ToolDef> {
             input_schema: obj(json!({ "session_id": session_id_prop(), "name": { "type": "string" } }), &["session_id", "name"]),
         },
         ToolDef {
+            name: "browser_checkpoint_session",
+            description: "Checkpoint this session for later resume after a server restart (ADMIN permission, like browser_save_profile). Captures tab URLs + active tab, cookies + current-origin localStorage, emulation, dialog/popup policy and route rules into a per-owner credential file (0600, atomic write, max 32 per owner, TTL default 7 days, ttl_seconds 60..=2592000). Never persisted: typed text, dialog prompt text, permission grants, body capture (off after restore), and fulfill route bodies/headers (restored empty, content-type only, counted in the result). Returns checkpoint metadata with redacted URLs.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "name": { "type": "string", "description": "Optional label [A-Za-z0-9._@-]{1,64}" }, "ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 2592000 } }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_list_checkpoints",
+            description: "List an owner's session checkpoints (metadata only, redacted tab URLs; expired ones are pruned, corrupt ones flagged). Owner defaults to mcp-agent; checkpoints are per-owner and unreachable across owners.",
+            input_schema: obj(json!({ "owner": { "type": "string" } }), &[]),
+        },
+        ToolDef {
+            name: "browser_restore_checkpoint",
+            description: "Restore a checkpoint into a NEW session (works after a server restart; the checkpoint file is the state). Owner must match the checkpoint's owner (default mcp-agent). Mode/isolation default to the checkpoint's; permission defaults to INTERACT and is never taken from the checkpoint. Tab URLs re-navigate under the current SSRF policy; the report lists warnings (e.g. dropped fulfill bodies, refused URLs).",
+            input_schema: obj(json!({
+                "checkpoint_id": { "type": "string" },
+                "owner": { "type": "string" },
+                "mode": { "type": "string", "enum": ["lightweight", "full", "headed"] },
+                "permission": { "type": "string", "enum": ["READ","INTERACT","DOWNLOAD","NETWORK","ADMIN"] },
+                "isolation": { "type": "string", "enum": ["process", "context"] }
+            }), &["checkpoint_id"]),
+        },
+        ToolDef {
+            name: "browser_delete_checkpoint",
+            description: "Delete one of an owner's session checkpoints. Owner defaults to mcp-agent.",
+            input_schema: obj(json!({ "checkpoint_id": { "type": "string" }, "owner": { "type": "string" } }), &["checkpoint_id"]),
+        },
+        ToolDef {
             name: "browser_close",
             description: "Close a session and shut down its browser process.",
             input_schema: obj(json!({ "session_id": sid }), &["session_id"]),
@@ -675,6 +701,52 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
         return Ok(json_text(&serde_json::to_value(list)?));
     }
 
+    // Checkpoint list/restore/delete need no live session: the
+    // checkpoint file is the state (that is the point — resume after
+    // a server restart). Owner defaults like browser_launch.
+    if matches!(
+        name,
+        "browser_list_checkpoints" | "browser_restore_checkpoint" | "browser_delete_checkpoint"
+    ) {
+        let owner = args
+            .get("owner")
+            .and_then(Value::as_str)
+            .unwrap_or("mcp-agent");
+        jx_api::router::validate_owner(owner)?;
+        return match name {
+            "browser_list_checkpoints" => Ok(json_text(&browser.list_checkpoints(owner)?)),
+            "browser_delete_checkpoint" => {
+                let checkpoint_id = require_str(args, "checkpoint_id")?;
+                Ok(json_text(&browser.delete_checkpoint(owner, checkpoint_id)?))
+            }
+            _ => {
+                let checkpoint_id = require_str(args, "checkpoint_id")?;
+                let mode = match args.get("mode").and_then(Value::as_str) {
+                    Some(m) => Some(jx_core::BrowserMode::parse(m).ok_or_else(|| {
+                        jx_core::JxError::invalid_argument(format!("unknown mode {m}"))
+                    })?),
+                    None => None,
+                };
+                let permission = args
+                    .get("permission")
+                    .and_then(Value::as_str)
+                    .and_then(Permission::parse)
+                    .unwrap_or(Permission::Interact);
+                let isolation = args.get("isolation").and_then(Value::as_str);
+                let (_handle, report) = browser.restore_checkpoint(
+                    owner,
+                    checkpoint_id,
+                    mode,
+                    permission,
+                    isolation,
+                    &[],
+                    0,
+                )?;
+                Ok(json_text(&report))
+            }
+        };
+    }
+
     let session_id_str = require_str(args, "session_id")?;
     let session_id = jx_core::SessionId::parse(session_id_str)
         .ok_or_else(|| jx_core::JxError::invalid_argument("invalid session_id"))?;
@@ -691,6 +763,17 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             browser.get(&session_id, &agent, Operation::ManageSession)?;
             browser.save_auth_profile(&session_id, &agent, &name)?;
             Ok(text(format!("profile {name} saved for {agent}")))
+        }
+        "browser_checkpoint_session" => {
+            browser.get(&session_id, &agent, Operation::ManageSession)?;
+            let name = args.get("name").and_then(Value::as_str);
+            let ttl = args.get("ttl_seconds").and_then(Value::as_u64);
+            Ok(json_text(&browser.create_checkpoint(
+                &session_id,
+                &agent,
+                name,
+                ttl,
+            )?))
         }
         "browser_close" => {
             browser.get(&session_id, &agent, Operation::ManageSession)?;
@@ -1956,6 +2039,10 @@ mod tests {
             "browser_reset_permissions",
             "browser_tab_events",
             "browser_get_status",
+            "browser_checkpoint_session",
+            "browser_list_checkpoints",
+            "browser_restore_checkpoint",
+            "browser_delete_checkpoint",
         ] {
             assert!(names.contains(&required), "missing tool {required}");
         }

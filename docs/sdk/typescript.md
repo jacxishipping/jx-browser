@@ -40,7 +40,7 @@ await browser.close();
 
 ## API
 
-- `JXBrowser.launch(options)` / `newSession()` / `listSessions()` / `attach(id)` / `close()`
+- `JXBrowser.launch(options)` / `newSession()` / `listSessions()` / `attach(id)` / `listCheckpoints()` / `restoreCheckpoint(id)` / `deleteCheckpoint(id)` / `close()`
 - `Session`: `goto`, `back`, `forward`, `newPage`, `closePage`, `listTabs`, `focusTab`, `listPopups`, `waitForPopup`, `setPopupPolicy`, `tabEvents`, `setPermission` (ADMIN), `listPermissions`, `resetPermissions` (ADMIN),
   `click`, `doubleClick`, `fill`, `type`, `hover`, `press`, `scroll`,
   `selectOption`, `check`, `uncheck`, `dragAndDrop`, `uploadFiles`,
@@ -50,7 +50,7 @@ await browser.close();
   `accessibilityTree`, `ariaSnapshot`, `interactiveElements`, `links`, `tables`, `screenshot`,
   `fullPageScreenshot`, `elementScreenshot`, `pdf`, `evaluate` (ADMIN), `networkLogs`, `consoleLogs`, `addRouteRule`,
   `listFrames`, `waitForFrame` (plus `frame_id` options on `click`/`fill`/`text`/`compactPage`/`interactiveElements`), `listRouteRules`, `clearRouteRules`, `setBodyCapture`, `pageErrors`, `exportRecording`, `replay`, `captureFrames`, `reload`, `compactPage`,
-  `saveProfile`, `har`, `trace`, `status`, `close`
+  `saveProfile`, `checkpoint` (ADMIN), `har`, `trace`, `status`, `close`; `JXBrowser` also has `listCheckpoints` / `restoreCheckpoint` / `deleteCheckpoint` for resume after a server restart
 - Launch options include `profile`, `isolation` and `emulation`
   (viewport/locale/timezone/geolocation/user agent, also settable live
   via `setEmulation`).

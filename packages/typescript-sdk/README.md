@@ -35,4 +35,4 @@ Navigation/tabs: `goto`, `back`, `forward`, `newPage`, `closePage`,
 `interactiveElements`, `links`, `tables`, `compactPage`, `screenshot`,
 `fullPageScreenshot`, `elementScreenshot`, `pdf`, `evaluate` (ADMIN), `listFrames`, `waitForFrame`. Network: `networkLogs`, `consoleLogs`,
 `addRouteRule`, `listRouteRules`, `clearRouteRules`, `setBodyCapture`, `pageErrors`, `exportRecording`, `replay`, `captureFrames`, `reload`,
-`har`, `trace`. Plus `saveProfile`, `status`, `close`.
+`har`, `trace`. Plus `saveProfile`, `checkpoint` (ADMIN), `status`, `close`; browser-level `listCheckpoints` / `restoreCheckpoint` / `deleteCheckpoint` resume sessions after a server restart.

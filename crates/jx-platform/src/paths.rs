@@ -16,6 +16,9 @@ pub struct PlatformPaths {
     pub logs: PathBuf,
     /// Saved auth-state profiles, per owner: `auth-profiles/<owner>/<name>.json`.
     pub auth_profiles: PathBuf,
+    /// Session checkpoints, per owner: `checkpoints/<owner>/<id>.json`.
+    /// Credential files like auth profiles (cookies/storage/tab URLs).
+    pub checkpoints: PathBuf,
 }
 
 impl PlatformPaths {
@@ -25,6 +28,7 @@ impl PlatformPaths {
             downloads: root.join("downloads"),
             logs: root.join("logs"),
             auth_profiles: root.join("auth-profiles"),
+            checkpoints: root.join("checkpoints"),
             data: root,
         }
     }
@@ -42,6 +46,7 @@ impl PlatformPaths {
             &self.downloads,
             &self.logs,
             &self.auth_profiles,
+            &self.checkpoints,
         ] {
             std::fs::create_dir_all(d)?;
             restrict_permissions(d);

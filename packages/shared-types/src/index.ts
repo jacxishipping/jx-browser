@@ -634,3 +634,49 @@ export interface FrameBundle {
   frames: CapturedFrame[];
   notes: string;
 }
+
+/** Session checkpoint metadata (browser_checkpoint_session /
+ * browser_list_checkpoints). Tab URLs are redacted; the checkpoint
+ * file itself is a per-owner credential (cookies/storage). */
+export interface CheckpointMeta {
+  checkpoint_id: string;
+  name: string | null;
+  owner: string;
+  created_at_ms: number;
+  expires_at_ms: number;
+  mode: BrowserMode;
+  isolation: "process" | "context";
+  tabs: { url: string }[];
+  active_tab: number;
+  route_rules: number;
+  /** Fulfill rules whose bodies were dropped at capture (never persisted). */
+  fulfill_bodies_dropped: number;
+  bytes: number;
+  /** Present only on corrupt entries in a checkpoint list. */
+  corrupt?: boolean;
+  error?: string;
+}
+
+export interface CheckpointList {
+  owner: string;
+  checkpoints: CheckpointMeta[];
+}
+
+export interface CheckpointOptions {
+  /** Optional label [A-Za-z0-9._@-]{1,64}. */
+  name?: string;
+  /** 60..=2592000 (30 days). Default 7 days. */
+  ttl_seconds?: number;
+}
+
+/** Result of restoring a checkpoint into a new session. */
+export interface CheckpointRestoreReport {
+  session_id: string;
+  checkpoint_id: string;
+  owner: string;
+  mode: BrowserMode;
+  isolation: "process" | "context";
+  tabs_restored: number;
+  /** Parts not restored exactly (dropped fulfill bodies, refused URLs). */
+  warnings: string[];
+}

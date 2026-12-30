@@ -34,7 +34,7 @@ real Chromium on Linux (see `CHANGELOG.md`):
 | SSRF / private-network / metadata policy on every request (Fetch interception) | Implemented, unit + integration-tested |
 | Permissions (READ/INTERACT/DOWNLOAD/NETWORK/ADMIN) and ownership | Implemented, integration-tested |
 | Resource controller + background reaper (idle suspension, memory pressure, TTL, concurrency cap, warm pool) | Implemented, unit + integration-tested |
-| MCP server with 70 tools | Implemented, e2e-tested through the shipped binary |
+| MCP server with 74 tools | Implemented, e2e-tested through the shipped binary |
 | REST/WebSocket API service (`jx-browser serve`) | Implemented, e2e-tested against real Chromium |
 | Browserless-compatible raw CDP endpoint (`/cdp`, `/json/version`; opt-in) | Implemented, Puppeteer + Playwright verified |
 | TypeScript SDK `@jx-browser/sdk` | Implemented, e2e-tested against real Chromium |
@@ -44,6 +44,7 @@ real Chromium on Linux (see `CHANGELOG.md`):
 | Wait primitives (selector state, text, URL glob, load/network-idle), dialog policy + records, download listing | Implemented, integration-tested |
 | Context-mode sessions (`isolation: "context"`, shared process) | Implemented, integration-tested; 10 sessions 1.05 s / 1242 MB vs 2.33 s / 3889 MB process mode on the dev host |
 | Named auth-state profiles (cookies + localStorage) | Implemented, integration-tested |
+| Session checkpoints (tabs, cookies/localStorage, emulation, dialog/popup policy, route rules) with restore after server restart | Implemented, integration-tested; per-owner 0600 credential files, TTL + caps, fulfill bodies/headers, typed text, permission grants and body capture never persisted |
 | Scoped per-agent API tokens (ceiling, quota, domains, TTL) | Implemented, integration-tested |
 | HAR export, trace bundle, Prometheus `/metrics` | Implemented |
 | Recording export (replayable steps + generated TS/Python SDK code, sensitive values as placeholders), validated replay (no evaluate steps), timed JPEG frame bundles | Implemented, integration-tested; frame bundle is not an encoded video container |

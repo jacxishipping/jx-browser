@@ -23,6 +23,10 @@ import type {
   AriaSnapshot,
   BodyCaptureState,
   CaptureFramesOptions,
+  CheckpointList,
+  CheckpointMeta,
+  CheckpointOptions,
+  CheckpointRestoreReport,
   BrowserPermission,
   BrowserMode,
   ClearRouteRulesResult,
@@ -342,6 +346,49 @@ export class JXBrowser {
     const session = new Session(this, this.client, sessionId);
     this.sessions.add(session);
     return session;
+  }
+
+  /** List this browser owner's session checkpoints (metadata only). */
+  async listCheckpoints(owner?: string): Promise<CheckpointList> {
+    const args = { ...(owner ?? this.launchArgs.owner ? { owner: owner ?? this.launchArgs.owner } : {}) };
+    return jsonOf(await this.client.callTool("browser_list_checkpoints", args));
+  }
+
+  /**
+   * Restore a checkpoint into a new session (resume after a server
+   * restart). Owner defaults to the launch owner; mode/isolation
+   * default to the checkpoint's. Returns the session plus the
+   * restore report (warnings for parts not restored exactly).
+   */
+  async restoreCheckpoint(
+    checkpointId: string,
+    overrides: Partial<LaunchOptions> = {},
+  ): Promise<{ session: Session; report: CheckpointRestoreReport }> {
+    if (this.closed) throw new JXError("browser is closed");
+    const args = {
+      checkpoint_id: checkpointId,
+      ...(overrides.owner ?? this.launchArgs.owner
+        ? { owner: overrides.owner ?? this.launchArgs.owner }
+        : {}),
+      ...(overrides.mode ? { mode: overrides.mode } : {}),
+      ...(overrides.permission ? { permission: overrides.permission } : {}),
+      ...(overrides.isolation ? { isolation: overrides.isolation } : {}),
+    };
+    const report = jsonOf<CheckpointRestoreReport>(
+      await this.client.callTool("browser_restore_checkpoint", args),
+    );
+    const session = new Session(this, this.client, report.session_id);
+    this.sessions.add(session);
+    return { session, report };
+  }
+
+  /** Delete one of the owner's session checkpoints. */
+  async deleteCheckpoint(checkpointId: string, owner?: string): Promise<{ deleted: string; owner: string }> {
+    const args = {
+      checkpoint_id: checkpointId,
+      ...(owner ?? this.launchArgs.owner ? { owner: owner ?? this.launchArgs.owner } : {}),
+    };
+    return jsonOf(await this.client.callTool("browser_delete_checkpoint", args));
   }
 
   /** The raw MCP client, for tools not wrapped by the SDK. */
@@ -812,6 +859,16 @@ export class Session {
   async compactPage(options: { since?: number; max_elements?: number; format?: "json" | "markdown"; frame_id?: string } = {}): Promise<unknown> {
     const blocks = await this.call("browser_get_compact_page", options);
     return options.format === "markdown" ? textOf(blocks) : jsonOf(blocks);
+  }
+
+  /**
+   * Checkpoint this session for resume after a server restart
+   * (ADMIN session). Captures tabs, cookies/localStorage, emulation,
+   * dialog/popup policy and route rules; typed text, permission
+   * grants, body capture and fulfill bodies are never persisted.
+   */
+  async checkpoint(options: CheckpointOptions = {}): Promise<CheckpointMeta> {
+    return jsonOf(await this.call("browser_checkpoint_session", { ...options }));
   }
 
   /** Save auth state under a named profile for this session's owner. */
