@@ -5,6 +5,39 @@ workspace and both SDKs; bump them together (workspace `Cargo.toml`,
 `packages/typescript-sdk/package.json`, `packages/shared-types/package.json`,
 `packages/python-sdk/pyproject.toml`, and the SDK `clientInfo` strings).
 
+## [Unreleased]
+
+Wave-2 agent feature pass (four parallel branches, MCP tools 51 → 58):
+
+- Output: PDF printing (`browser_pdf`), element and clip
+  screenshots, `browser_evaluate` (ADMIN permission; result
+  size-capped), and `browser_get_emulation` state getter.
+- Iframes: frame listing/wait (`browser_list_frames`,
+  `browser_wait_for_frame`) and `frame_id` scoping on click, fill,
+  compact page, interactive elements and text, via isolated-world
+  execution contexts.
+- Semantic locators: role/accessible-name, label, placeholder and
+  test-id strategies with `exact` and `nth`, plus **strict mode** —
+  a locator matching more than one element now fails with
+  `ambiguous_locator` instead of silently taking the first match
+  (behavior change; refine the locator or set `nth`). ARIA snapshot
+  (`browser_aria_snapshot`, bounded indented role/name/state text).
+- Service-worker/worker interception: auto-attached child targets
+  get Fetch interception on their own sessions, so their requests
+  pass the same SSRF policy and route rules as page requests.
+  Opt-in response-body capture (`browser_set_body_capture`, NETWORK
+  permission, off by default, text/JSON/XML only, per-body and
+  per-page caps) in network logs and HAR.
+- SDK parity: TypeScript and Python SDKs expose all of the above,
+  with wire types in `packages/shared-types` and e2e coverage.
+
+Known residuals: true cross-site (OOPIF) frames are untested;
+frame-scoped actions cover click/fill only; worker WebSockets and
+nested workers are not intercepted; body capture happens at
+event-drain time, so very fast responses may be missed; PDF has no
+page ranges or header/footer templates; the evaluate result cap is
+applied after serialization.
+
 ## [0.4.0] - 2026-12-30
 
 Agent feature pass (four parallel branches, MCP tools 29 → 51):

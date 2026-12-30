@@ -291,6 +291,9 @@ impl WebSocket {
             let mut chunk = [0u8; 16 * 1024];
             let n = match self.stream.read(&mut chunk) {
                 Ok(n) => n,
+                // Signals (e.g. SIGCHLD from a reaped Chromium child)
+                // interrupt the read; that is not a connection failure.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 // A read timeout is not a failure: callers use it to poll.
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock

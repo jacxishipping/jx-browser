@@ -34,12 +34,52 @@ pub struct CdpTarget {
     pub web_socket_debugger_url: Option<String>,
 }
 
-/// Event interceptor: given an event, optionally return a command to send
-/// back immediately (fire-and-forget). Used for Fetch-domain request
+/// One fire-and-forget command an interceptor wants sent immediately.
+/// `session_id` targets a flat-mode child session (service worker,
+/// worker) attached via `Target.setAutoAttach`; `None` uses the
+/// connection's own session.
+#[derive(Debug, Clone)]
+pub struct InterceptorCommand {
+    pub method: String,
+    pub params: Value,
+    pub session_id: Option<String>,
+}
+
+impl InterceptorCommand {
+    pub fn new(method: impl Into<String>, params: Value) -> Self {
+        Self {
+            method: method.into(),
+            params,
+            session_id: None,
+        }
+    }
+    pub fn to_session(
+        method: impl Into<String>,
+        params: Value,
+        session_id: Option<String>,
+    ) -> Self {
+        Self {
+            method: method.into(),
+            params,
+            session_id,
+        }
+    }
+}
+
+/// Event interceptor: given an event, return commands to send back
+/// immediately (fire-and-forget). Used for Fetch-domain request
 /// interception, where a paused request must be continued or failed as
 /// soon as it is seen — including while another call is waiting for its
 /// response, which is exactly when redirects and subresources arrive.
-pub type EventInterceptor = Box<dyn FnMut(&CdpEvent) -> Option<(String, Value)> + Send>;
+/// Also used to arm interception on auto-attached child targets
+/// (service workers / workers) before they are released to run.
+pub type EventInterceptor = Box<dyn FnMut(&CdpEvent) -> Vec<InterceptorCommand> + Send>;
+
+/// Cap on auto-attached child sessions tracked per connection. A page
+/// spawning workers without bound must not grow this set forever;
+/// children past the cap are not tracked (their events are dropped in
+/// flat mode, and the interceptor still sees the attach event).
+const MAX_CHILD_SESSIONS: usize = 128;
 
 /// Buffered events are capped: a page flooding console/network events
 /// during a long call must not grow memory without bound. Oldest events
@@ -59,6 +99,10 @@ pub struct CdpConnection {
     /// a browser context. Outgoing commands carry it; incoming events
     /// for other sessions are dropped.
     session_id: Option<String>,
+    /// Flat-mode child sessions (service workers, workers, iframes)
+    /// auto-attached under this connection's session. Their events are
+    /// ours; other sessions' events are dropped.
+    child_sessions: std::collections::HashSet<String>,
 }
 
 impl std::fmt::Debug for CdpConnection {
@@ -80,6 +124,7 @@ impl CdpConnection {
             interceptor: None,
             dropped_events: 0,
             session_id: None,
+            child_sessions: std::collections::HashSet::new(),
         })
     }
 
@@ -116,11 +161,82 @@ impl CdpConnection {
     }
 
     fn envelope(&self, id: u64, method: &str, params: &Value) -> String {
+        self.envelope_to(id, method, params, None)
+    }
+
+    fn envelope_to(
+        &self,
+        id: u64,
+        method: &str,
+        params: &Value,
+        session_id: Option<&str>,
+    ) -> String {
         let mut msg = json!({ "id": id, "method": method, "params": params });
-        if let Some(sid) = &self.session_id {
+        if let Some(sid) = session_id.or(self.session_id.as_deref()) {
             msg["sessionId"] = json!(sid);
         }
         msg.to_string()
+    }
+
+    /// Send a command to a specific flat-mode session (e.g. an
+    /// auto-attached service worker) and wait for its response.
+    /// `None` uses the connection's own session.
+    pub fn call_to(
+        &mut self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> JxResult<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let msg = self.envelope_to(id, method, &params, session_id);
+        self.ws.send_text(&msg)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let text = match self.ws.read_text() {
+                Ok(Some(text)) => text,
+                Ok(None) => {
+                    return Err(JxError::new(
+                        ErrorKind::BrowserUnavailable,
+                        "CDP socket closed while waiting for a response",
+                    ))
+                }
+                Err(e) if e.kind == ErrorKind::Timeout && std::time::Instant::now() < deadline => {
+                    continue
+                }
+                Err(e) => return Err(e),
+            };
+            let value: Value = serde_json::from_str(&text)?;
+            if value.get("id").and_then(Value::as_u64) == Some(id) {
+                if let Some(err) = value.get("error") {
+                    return Err(JxError::protocol(format!(
+                        "{method} failed: {}",
+                        err.get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown CDP error")
+                    ))
+                    .with_details(err.clone()));
+                }
+                return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+            }
+            if value.get("id").is_none() {
+                self.push_event_value(&value);
+            }
+            // Responses to fire-and-forget commands are ignored.
+        }
+    }
+
+    /// Fire-and-forget command to a specific flat-mode session.
+    pub fn send_raw_to(
+        &mut self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> JxResult<()> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let msg = self.envelope_to(id, method, &params, session_id);
+        self.ws.send_text(&msg)
     }
 
     /// Send a CDP command and wait for its response.
@@ -232,19 +348,43 @@ impl CdpConnection {
                 .and_then(Value::as_str)
                 .map(str::to_string),
         };
-        // Flat mode: browser-level events for other sessions are not ours.
+        // Track auto-attached children before filtering: the attach
+        // event itself arrives on the parent session and names the
+        // child session in its params.
+        match event.method.as_str() {
+            "Target.attachedToTarget" => {
+                if let Some(child) = event.params.get("sessionId").and_then(Value::as_str) {
+                    if self.child_sessions.len() < MAX_CHILD_SESSIONS {
+                        self.child_sessions.insert(child.to_string());
+                    }
+                }
+            }
+            "Target.detachedFromTarget" => {
+                if let Some(child) = event.params.get("sessionId").and_then(Value::as_str) {
+                    self.child_sessions.remove(child);
+                }
+            }
+            _ => {}
+        }
+        // Flat mode: events for other sessions are not ours, except
+        // our own auto-attached children (service workers, workers).
         if let Some(sid) = &self.session_id {
-            if event.session_id.as_deref() != Some(sid.as_str()) {
+            let ev_sid = event.session_id.as_deref();
+            if ev_sid != Some(sid.as_str())
+                && !ev_sid
+                    .map(|c| self.child_sessions.contains(c))
+                    .unwrap_or(false)
+            {
                 return;
             }
         }
         if let Some(interceptor) = self.interceptor.as_mut() {
-            if let Some((method, params)) = interceptor(&event) {
+            for cmd in interceptor(&event) {
                 // Fire-and-forget: the response (if any) is ignored by the
                 // call loop as an unknown id.
                 let id = self.next_id;
                 self.next_id += 1;
-                let msg = self.envelope(id, &method, &params);
+                let msg = self.envelope_to(id, &cmd.method, &cmd.params, cmd.session_id.as_deref());
                 let _ = self.ws.send_text(&msg);
             }
         }

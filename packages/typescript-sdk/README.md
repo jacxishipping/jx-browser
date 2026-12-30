@@ -34,5 +34,5 @@ Navigation/tabs: `goto`, `back`, `forward`, `newPage`, `closePage`,
 `clearStorage`. Inspection: `content`, `text`, `accessibilityTree`, `ariaSnapshot`,
 `interactiveElements`, `links`, `tables`, `compactPage`, `screenshot`,
 `fullPageScreenshot`, `elementScreenshot`, `pdf`, `evaluate` (ADMIN), `listFrames`, `waitForFrame`. Network: `networkLogs`, `consoleLogs`,
-`addRouteRule`, `listRouteRules`, `clearRouteRules`, `pageErrors`,
+`addRouteRule`, `listRouteRules`, `clearRouteRules`, `setBodyCapture`, `pageErrors`,
 `har`, `trace`. Plus `saveProfile`, `status`, `close`.

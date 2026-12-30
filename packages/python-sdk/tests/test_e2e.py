@@ -355,3 +355,19 @@ def test_actions_waits_dialogs_downloads_emulation_cookies_routes_errors(
     assert session.text("#ko", frame_id=kid["id"]) == "kid:sdk"
     kid_compact = session.compact_page(frame_id=kid["id"])
     assert any("Kid Go" in e["label"] for e in kid_compact["elements"])
+    # Opt-in response-body capture.
+    capture = session.set_body_capture(True, 1024)
+    assert capture["enabled"] is True
+    assert capture["max_body_bytes"] == 1024
+    session.click({"css": "#fetch"})
+    session.wait_for_text("fetch:200:real-api", selector="#fetchout")
+    logs = session.network_logs()
+    for _ in range(50):
+        if any(e.get("body") == "real-api" for e in logs):
+            break
+        time.sleep(0.1)
+        logs = session.network_logs()
+    assert any(
+        e.get("body") == "real-api" and e.get("body_encoding") == "utf-8" for e in logs
+    ), logs
+    assert session.set_body_capture(False)["enabled"] is False

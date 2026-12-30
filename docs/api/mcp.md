@@ -113,6 +113,7 @@ filename/bytes/state only, never paths.
 | `browser_add_route_rule` | NETWORK | `session_id`, `pattern`, `action` (`fulfill`/`abort`/`continue`), `status?`, `headers?`, `content_type?`, `body?`, `error_reason?` |
 | `browser_list_route_rules` | NETWORK | `session_id` (bodies not echoed, sensitive headers redacted) |
 | `browser_clear_route_rules` | NETWORK | `session_id`, `rule_id?` (omit to clear all) |
+| `browser_set_body_capture` | NETWORK | `session_id`, `enabled`, `max_body_bytes?` (1–262144, default 65536) |
 
 Route patterns are anchored globs over the whole URL (`*` any sequence,
 `?` one character, rest literal, case-sensitive); first match wins,
@@ -123,6 +124,15 @@ still obey CORS, so add `Access-Control-Allow-Origin` when mocking an
 API from another origin. `continue` (and no match) must still pass the
 SSRF policy — a rule can never allowlist a private address. Routing
 is NETWORK, not ADMIN: unlike raw CDP it cannot bypass interception.
+Rules and the SSRF policy also apply to service-worker and worker
+requests: child targets are auto-attached paused, armed with Fetch
+interception, then released, so their first fetch is already checked.
+
+Response-body capture is off by default. When enabled, bodies for
+text/JSON/XML content types only are stored on network-log response
+events (`body`, `body_encoding`, `body_truncated`, `body_bytes`) and
+in HAR `content.text`, capped per body and at 4 MiB total per page
+(oldest evicted). Bodies can contain secrets the page received.
 | `browser_download` | DOWNLOAD | `session_id`, `locator` |
 | `browser_list_downloads` | DOWNLOAD | `session_id` (see above) |
 | `browser_get_har` | NETWORK | `session_id` |

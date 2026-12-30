@@ -49,7 +49,7 @@ await browser.close();
   `cookies`, `setCookie`, `deleteCookies`, `clearStorage`, `content`, `text`,
   `accessibilityTree`, `ariaSnapshot`, `interactiveElements`, `links`, `tables`, `screenshot`,
   `fullPageScreenshot`, `elementScreenshot`, `pdf`, `evaluate` (ADMIN), `networkLogs`, `consoleLogs`, `addRouteRule`,
-  `listFrames`, `waitForFrame` (plus `frame_id` options on `click`/`fill`/`text`/`compactPage`/`interactiveElements`), `listRouteRules`, `clearRouteRules`, `pageErrors`, `compactPage`,
+  `listFrames`, `waitForFrame` (plus `frame_id` options on `click`/`fill`/`text`/`compactPage`/`interactiveElements`), `listRouteRules`, `clearRouteRules`, `setBodyCapture`, `pageErrors`, `compactPage`,
   `saveProfile`, `har`, `trace`, `status`, `close`
 - Launch options include `profile`, `isolation` and `emulation`
   (viewport/locale/timezone/geolocation/user agent, also settable live

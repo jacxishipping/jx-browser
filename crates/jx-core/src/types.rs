@@ -521,6 +521,23 @@ pub struct NetworkEvent {
     /// Redacted headers, safe to log.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub headers: std::collections::BTreeMap<String, String>,
+    /// Captured response body. Only present when body capture was
+    /// explicitly enabled for the session (off by default) and the
+    /// content type is on the capture allowlist. Bodies can contain
+    /// secrets the page received; treat like cookie values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// `utf-8` or `base64` for `body`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_encoding: Option<String>,
+    /// True when `body` was truncated to the per-body cap, or evicted
+    /// by the recorder's total body budget (then `body` is absent).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub body_truncated: bool,
+    /// Original body size in bytes when known (encoded length from
+    /// `Network.loadingFinished`, or the decoded length).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_bytes: Option<u64>,
 }
 
 #[cfg(test)]

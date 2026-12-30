@@ -91,6 +91,26 @@ the session, die with it, and are never shared across sessions.
 Listing rules does not echo fulfilled bodies and redacts sensitive
 header values.
 
+Service-worker and worker requests do not bypass this: each page
+auto-attaches its child targets paused (`Target.setAutoAttach` with
+`waitForDebuggerOnStart`), arms Fetch interception (plus Network and
+Runtime recording) on service-worker/worker sessions, and only then
+releases them — so a service worker's first fetch is policy-checked
+and route-ruled exactly like a page fetch (verified against Chrome
+159: a service worker and a dedicated worker fetching a
+non-allowlisted loopback origin are blocked, allowlisted and
+route-fulfilled fetches succeed). Iframes are released without
+arming: their requests already pause in the page's Fetch session.
+
+Response bodies are not recorded by default. An operator/agent with
+NETWORK permission may opt a session into body capture; only
+text/JSON/XML content types are stored, capped per body (64 KiB
+default, 256 KiB hard) and at 4 MiB total per page with oldest-first
+eviction, and header redaction is unchanged (Authorization/Cookie
+values are never stored). Captured bodies can contain secrets the
+page received — treat network logs/HAR from such a session as
+credential-bearing.
+
 WebSocket handshakes are not paused by Fetch interception or
 `Network.setBlockedURLs` (verified against Chrome 159), so the
 page-context `WebSocket` constructor is wrapped by an init script:

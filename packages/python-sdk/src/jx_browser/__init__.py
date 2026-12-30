@@ -624,6 +624,21 @@ class Session:
         args = {"rule_id": rule_id} if rule_id is not None else {}
         return _json_of(self._call("browser_clear_route_rules", args))
 
+    def set_body_capture(
+        self, enabled: bool, max_body_bytes: Optional[int] = None
+    ) -> dict[str, Any]:
+        """Enable/disable opt-in response-body capture (off by default).
+
+        Captured bodies (text/JSON/XML only, per-body cap default
+        64KiB / hard cap 256KiB, 4MiB total per page) appear on
+        network_logs() events and in HAR content.text. Bodies can
+        contain secrets the page received; NETWORK permission.
+        """
+        args: dict[str, Any] = {"enabled": enabled}
+        if max_body_bytes is not None:
+            args["max_body_bytes"] = max_body_bytes
+        return _json_of(self._call("browser_set_body_capture", args))
+
     def page_errors(self, clear: bool = False) -> dict[str, Any]:
         """Captured page errors (uncaught exceptions + Log errors, redacted)."""
         return _json_of(self._call("browser_get_page_errors", {"clear": clear}))

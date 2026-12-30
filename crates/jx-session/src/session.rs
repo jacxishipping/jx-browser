@@ -182,6 +182,9 @@ pub struct Session {
     /// Rules die with the session; they are never shared across
     /// sessions or agents.
     pub routes: RouteRuleSet,
+    /// Opt-in response-body capture state (off by default), applied
+    /// to every tab; new tabs inherit it.
+    pub body_capture: (bool, usize),
 }
 
 /// Maximum tabs per session. Each tab is a renderer; uncapped tab
@@ -247,6 +250,7 @@ impl Session {
             emulation: crate::emulation::EmulationOptions::default(),
             permission_conn: None,
             routes: RouteRuleSet::new(),
+            body_capture: (false, jx_network::recorder::DEFAULT_MAX_BODY_BYTES),
         };
         session.new_page_with(&opts)?;
         if let Some(state) = &opts.auth_profile {
@@ -334,6 +338,7 @@ impl Session {
             emulation: crate::emulation::EmulationOptions::default(),
             permission_conn: None,
             routes: RouteRuleSet::new(),
+            body_capture: (false, jx_network::recorder::DEFAULT_MAX_BODY_BYTES),
         };
         session.attach_target(&opts, &target_id)?;
         if let Some(state) = &opts.auth_profile {
@@ -543,6 +548,10 @@ impl Session {
         }
         // Tabs opened later inherit the session's emulation state.
         self.apply_stored_emulation()?;
+        let (enabled, max) = self.body_capture;
+        if enabled {
+            self.active()?.set_body_capture(true, max)?;
+        }
         Ok(())
     }
 
@@ -594,6 +603,35 @@ impl Session {
             "prompt_text_set": self.dialog_prompt_text.is_some(),
             "dialogs": all,
             "dropped": dropped,
+        })
+    }
+
+    /// Configure opt-in response-body capture for the whole session
+    /// (all current tabs; new tabs inherit). Off by default: bodies
+    /// can contain secrets the page received, so enabling is an
+    /// explicit operator/agent choice at NETWORK permission.
+    /// `max_body_bytes` is clamped to the recorder hard cap.
+    pub fn set_body_capture(
+        &mut self,
+        enabled: bool,
+        max_body_bytes: Option<usize>,
+    ) -> JxResult<serde_json::Value> {
+        let max = max_body_bytes
+            .unwrap_or(jx_network::recorder::DEFAULT_MAX_BODY_BYTES)
+            .clamp(1, jx_network::recorder::MAX_BODY_BYTES);
+        self.body_capture = (enabled, max);
+        for page in &mut self.pages {
+            page.set_body_capture(enabled, max)?;
+        }
+        self.touch();
+        Ok(self.body_capture_state())
+    }
+
+    pub fn body_capture_state(&self) -> serde_json::Value {
+        serde_json::json!({
+            "enabled": self.body_capture.0,
+            "max_body_bytes": self.body_capture.1,
+            "max_total_body_bytes": jx_network::recorder::MAX_TOTAL_BODY_BYTES,
         })
     }
 

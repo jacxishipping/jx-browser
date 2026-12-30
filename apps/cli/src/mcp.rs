@@ -263,8 +263,13 @@ pub fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "browser_get_har",
-            description: "Network activity as HAR 1.2 JSON (redacted headers/URLs, no bodies).",
+            description: "Network activity as HAR 1.2 JSON (redacted headers/URLs; bodies only when body capture was explicitly enabled).",
             input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_set_body_capture",
+            description: "Enable/disable opt-in response-body capture for the session (NETWORK permission; off by default). When enabled, response bodies for text/JSON/XML content types are stored (per-body cap max_body_bytes, default 64KiB, hard cap 256KiB; 4MiB total per page, oldest evicted) and appear in browser_get_network_logs and HAR content.text. Bodies can contain secrets the page received — enable only when needed. Returns the capture state.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "enabled": { "type": "boolean" }, "max_body_bytes": { "type": "integer", "minimum": 1, "maximum": 262144 } }), &["session_id", "enabled"]),
         },
         ToolDef {
             name: "browser_get_trace",
@@ -1018,6 +1023,30 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             }
             Ok(json_text(&serde_json::to_value(events)?))
         }
+        "browser_set_body_capture" => {
+            // Bodies can carry secrets the page received, so toggling
+            // capture sits at NETWORK like reading the logs themselves.
+            let enabled = args
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| {
+                    jx_core::JxError::invalid_argument("enabled (boolean) is required")
+                })?;
+            let max_body_bytes = match args.get("max_body_bytes") {
+                None => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .filter(|n| (1..=262_144).contains(n))
+                        .ok_or_else(|| {
+                            jx_core::JxError::invalid_argument("max_body_bytes must be 1..=262144")
+                        })? as usize,
+                ),
+            };
+            let handle = browser.get(&session_id, &agent, Operation::GetNetworkLogs)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let state = s.set_body_capture(enabled, max_body_bytes)?;
+            Ok(json_text(&state))
+        }
         "browser_get_har" => {
             let handle = browser.get(&session_id, &agent, Operation::GetNetworkLogs)?;
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
@@ -1714,6 +1743,7 @@ mod tests {
             "browser_list_route_rules",
             "browser_clear_route_rules",
             "browser_get_page_errors",
+            "browser_set_body_capture",
             "browser_get_console_logs",
             "browser_download",
             "browser_wait_for_selector",

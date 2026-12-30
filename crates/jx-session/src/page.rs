@@ -1,6 +1,6 @@
 //! One CDP page: navigation, inspection, actions, screenshot, network.
 
-use jx_cdp::CdpConnection;
+use jx_cdp::{CdpConnection, InterceptorCommand};
 use jx_core::{
     BoundingBox, ElementInfo, ErrorKind, InteractiveQuery, JxError, JxResult, Locator,
     NetworkEvent, PdfOptions, ScreenshotFormat, ScreenshotOptions, TabId,
@@ -102,6 +102,27 @@ fn validate_clip(clip: &BoundingBox) -> JxResult<()> {
             "screenshot clip must be finite with width/height in (0, {MAX_CLIP_PX}]"
         )))
     }
+}
+
+/// Auto-attached child targets (service workers / workers) of this
+/// page, shared with the CDP event interceptor. The interceptor arms
+/// Fetch/Network/Runtime on each child before releasing it to run, so
+/// service-worker and worker requests get the same SSRF policy and
+/// route rules as page requests. `interception` mirrors
+/// `set_fetch_interception` (raw-CDP trusted mode turns it off).
+#[derive(Debug)]
+struct ChildTargets {
+    /// Child session ids with interception armed (bounded by the
+    /// connection's child-session cap).
+    armed: std::collections::HashSet<String>,
+    interception: bool,
+}
+
+/// Child target types whose requests Fetch interception must cover.
+/// Iframes are excluded: their requests already pause in the page's
+/// Fetch session, and arming both would double-pause them.
+fn child_needs_interception(target_type: &str) -> bool {
+    matches!(target_type, "service_worker" | "worker" | "shared_worker")
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -237,6 +258,8 @@ pub struct Page {
     /// frame-tree cap; entries die with their frame and are recreated
     /// on demand after navigation).
     frame_contexts: std::collections::HashMap<String, i64>,
+    /// Auto-attached service-worker/worker sessions (see ChildTargets).
+    children: Arc<Mutex<ChildTargets>>,
 }
 
 /// Page-error ring capacity; oldest drop past this.
@@ -283,6 +306,11 @@ impl Page {
         }));
         let intercept_dialog = Arc::clone(&dialog);
         let intercept_routes = routes.clone();
+        let children = Arc::new(Mutex::new(ChildTargets {
+            armed: std::collections::HashSet::new(),
+            interception: true,
+        }));
+        let intercept_children = Arc::clone(&children);
         conn.set_interceptor(Box::new(move |ev| {
             if ev.method == "Page.javascriptDialogOpening" {
                 // Answer immediately, whatever call is in flight: an
@@ -324,12 +352,81 @@ impl Page {
                     "at_ms": state.started.elapsed().as_millis() as u64,
                 });
                 state.records.push(record);
-                return Some(("Page.handleJavaScriptDialog".to_string(), params));
+                return vec![InterceptorCommand::new(
+                    "Page.handleJavaScriptDialog",
+                    params,
+                )];
+            }
+            if ev.method == "Target.attachedToTarget" {
+                // A child target (service worker, worker, iframe) is
+                // paused waiting for the debugger (waitForDebuggerOnStart).
+                // Arm interception on service workers/workers BEFORE
+                // releasing them, so their very first fetch is already
+                // policy-checked; release everything else immediately.
+                let child_sid = ev
+                    .params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let target_type = ev
+                    .params
+                    .pointer("/targetInfo/type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mut cmds = Vec::new();
+                if let Some(sid) = &child_sid {
+                    if child_needs_interception(target_type) {
+                        let mut state =
+                            intercept_children.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.armed.len() < 128 {
+                            state.armed.insert(sid.clone());
+                        }
+                        if state.interception {
+                            cmds.push(InterceptorCommand::to_session(
+                                "Fetch.enable",
+                                json!({ "patterns": [{ "urlPattern": "*" }] }),
+                                Some(sid.clone()),
+                            ));
+                        }
+                        // Network/Runtime on the child: its requests and
+                        // exceptions land in the same recorder/page-error
+                        // stores as the page's.
+                        cmds.push(InterceptorCommand::to_session(
+                            "Network.enable",
+                            json!({}),
+                            Some(sid.clone()),
+                        ));
+                        cmds.push(InterceptorCommand::to_session(
+                            "Runtime.enable",
+                            json!({}),
+                            Some(sid.clone()),
+                        ));
+                    }
+                    cmds.push(InterceptorCommand::to_session(
+                        "Runtime.runIfWaitingForDebugger",
+                        json!({}),
+                        Some(sid.clone()),
+                    ));
+                }
+                return cmds;
+            }
+            if ev.method == "Target.detachedFromTarget" {
+                if let Some(sid) = ev.params.get("sessionId").and_then(Value::as_str) {
+                    intercept_children
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .armed
+                        .remove(sid);
+                }
+                return Vec::new();
             }
             if ev.method != "Fetch.requestPaused" {
-                return None;
+                return Vec::new();
             }
-            let request_id = ev.params.get("requestId")?.as_str()?.to_string();
+            let Some(request_id) = ev.params.get("requestId").and_then(Value::as_str) else {
+                return Vec::new();
+            };
+            let request_id = request_id.to_string();
             let url = ev
                 .params
                 .get("request")
@@ -340,11 +437,16 @@ impl Page {
             // fulfill/abort are answered locally (no network), while
             // continue/no-match must still pass the policy check. A
             // route rule can therefore never allowlist a private URL.
+            // The paused request may belong to the page or to an
+            // auto-attached service worker/worker; answer on the
+            // session it arrived on.
+            let ev_sid = ev.session_id.clone();
             match intercept_routes.decide(url, &intercept_policy) {
-                RouteDecision::Continue => Some((
-                    "Fetch.continueRequest".to_string(),
+                RouteDecision::Continue => vec![InterceptorCommand::to_session(
+                    "Fetch.continueRequest",
                     json!({ "requestId": request_id }),
-                )),
+                    ev_sid,
+                )],
                 RouteDecision::Blocked(reason) => {
                     jx_core::log::warn(
                         "jx-session",
@@ -353,21 +455,25 @@ impl Page {
                             jx_network::redact::redact_url(url)
                         ),
                     );
-                    Some((
-                        "Fetch.failRequest".to_string(),
+                    vec![InterceptorCommand::to_session(
+                        "Fetch.failRequest",
                         json!({
                             "requestId": request_id,
                             "errorReason": "BlockedByClient",
                         }),
-                    ))
+                        ev_sid,
+                    )]
                 }
-                RouteDecision::Abort { error_reason } => Some((
-                    "Fetch.failRequest".to_string(),
-                    json!({
-                        "requestId": request_id,
-                        "errorReason": error_reason,
-                    }),
-                )),
+                RouteDecision::Abort { error_reason } => {
+                    vec![InterceptorCommand::to_session(
+                        "Fetch.failRequest",
+                        json!({
+                            "requestId": request_id,
+                            "errorReason": error_reason,
+                        }),
+                        ev_sid,
+                    )]
+                }
                 RouteDecision::Fulfill {
                     status,
                     headers,
@@ -386,15 +492,16 @@ impl Page {
                             "value": "text/plain; charset=utf-8"
                         }));
                     }
-                    Some((
-                        "Fetch.fulfillRequest".to_string(),
+                    vec![InterceptorCommand::to_session(
+                        "Fetch.fulfillRequest",
                         json!({
                             "requestId": request_id,
                             "responseCode": status,
                             "responseHeaders": hdrs,
                             "body": jx_core::hash::base64(body.as_bytes()),
                         }),
-                    ))
+                        ev_sid,
+                    )]
                 }
             }
         }));
@@ -416,6 +523,7 @@ impl Page {
             page_errors_dropped: 0,
             console_pending: Vec::new(),
             frame_contexts: std::collections::HashMap::new(),
+            children,
         }
     }
 
@@ -430,6 +538,19 @@ impl Page {
             (
                 "Fetch.enable",
                 json!({ "patterns": [{ "urlPattern": "*" }] }),
+            ),
+            // Auto-attach child targets (service workers, workers,
+            // iframes) paused at start; the interceptor arms Fetch
+            // interception on service workers/workers and releases
+            // them, so SW/worker requests are SSRF-policy-checked and
+            // route-ruled like page requests instead of bypassing both.
+            (
+                "Target.setAutoAttach",
+                json!({
+                    "autoAttach": true,
+                    "waitForDebuggerOnStart": true,
+                    "flatten": true,
+                }),
             ),
         ])?;
         // Fetch does not pause WebSocket handshakes (verified Chrome
@@ -452,15 +573,66 @@ impl Page {
     /// client's navigation would stall. Raw CDP mode is therefore
     /// trusted-operator mode without policy interception.
     pub fn set_fetch_interception(&mut self, enabled: bool) -> JxResult<()> {
+        let armed: Vec<String> = {
+            let mut state = self.children.lock().unwrap_or_else(|e| e.into_inner());
+            state.interception = enabled;
+            state.armed.iter().cloned().collect()
+        };
         if enabled {
             self.conn.call(
                 "Fetch.enable",
                 json!({ "patterns": [{ "urlPattern": "*" }] }),
             )?;
+            for sid in armed {
+                let _ = self.conn.send_raw_to(
+                    Some(&sid),
+                    "Fetch.enable",
+                    json!({ "patterns": [{ "urlPattern": "*" }] }),
+                );
+            }
         } else {
             self.conn.call("Fetch.disable", json!({}))?;
+            for sid in armed {
+                let _ = self
+                    .conn
+                    .send_raw_to(Some(&sid), "Fetch.disable", json!({}));
+            }
         }
         Ok(())
+    }
+
+    /// Configure opt-in response-body capture for this page.
+    /// Enabling also raises Chromium's Network buffer bounds (8 MiB
+    /// total / 1 MiB per resource) so bodies survive until read;
+    /// stored bodies are capped per-body and in total by the
+    /// recorder (see `jx_network::recorder`).
+    pub fn set_body_capture(&mut self, enabled: bool, max_body_bytes: usize) -> JxResult<()> {
+        self.recorder.set_body_capture(enabled, max_body_bytes);
+        if enabled {
+            let params = json!({
+                "maxTotalBufferSize": 8 * 1024 * 1024,
+                "maxResourceBufferSize": 1024 * 1024,
+            });
+            self.conn.call("Network.enable", params.clone())?;
+            let armed: Vec<String> = self
+                .children
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .armed
+                .iter()
+                .cloned()
+                .collect();
+            for sid in armed {
+                let _ = self
+                    .conn
+                    .send_raw_to(Some(&sid), "Network.enable", params.clone());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn body_capture(&self) -> (bool, usize) {
+        self.recorder.body_capture()
     }
 
     /// Append to the bounded action trace (oldest entries drop past 1000).
@@ -482,7 +654,7 @@ impl Page {
 
     /// HAR 1.2 export of recorded network activity (redacted).
     pub fn har(&mut self) -> Value {
-        self.drain_buffered();
+        self.drain_pumped();
         self.recorder.to_har()
     }
 
@@ -2126,11 +2298,77 @@ impl Page {
         for ev in self.conn.take_buffered_events() {
             self.observe_event(&ev);
         }
+        self.fetch_pending_bodies();
+    }
+
+    /// Drain buffered events and briefly pump the socket: a request
+    /// paused in Fetch interception (or a just-finished response
+    /// whose body is pending) only progresses while some call reads
+    /// the socket, so a pure buffered drain can report a request as
+    /// forever in-flight. Bounded: stop after `quiet` with no event,
+    /// or `max` total.
+    fn drain_pumped(&mut self) {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            self.drain_buffered();
+            if Instant::now() >= deadline {
+                break;
+            }
+            match self.conn.next_event(Duration::from_millis(25)) {
+                Ok(Some(ev)) => self.observe_event(&ev),
+                _ => break,
+            }
+        }
+        self.drain_buffered();
+    }
+
+    /// Fetch captured response bodies for finished requests. Runs on
+    /// drain paths (network logs / HAR / trace reads), not in the
+    /// event interceptor: `Network.getResponseBody` is a request/
+    /// response call and must not block paused-request handling.
+    /// Failures (redirects, no-body responses, evicted buffers) leave
+    /// the event bodyless.
+    fn fetch_pending_bodies(&mut self) {
+        for pending in self.recorder.take_pending_bodies() {
+            // Child-session bodies must be fetched on that session;
+            // page bodies on the page session (None = own session,
+            // which also covers flat-mode context pages).
+            let sid = pending.session_id.as_deref().filter(|sid| {
+                self.children
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .armed
+                    .contains(*sid)
+            });
+            if let Ok(result) = self.conn.call_to(
+                sid,
+                "Network.getResponseBody",
+                json!({ "requestId": pending.request_id }),
+            ) {
+                if let Some(body) = result.get("body").and_then(Value::as_str) {
+                    let base64_encoded = result
+                        .get("base64Encoded")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    self.recorder.attach_body(
+                        &pending.request_id,
+                        body,
+                        base64_encoded,
+                        pending.encoded_bytes,
+                    );
+                }
+            }
+            // Events that arrived during the fetch are observed now so
+            // a body read cannot discard console/page errors.
+            for ev in self.conn.take_buffered_events() {
+                self.observe_event(&ev);
+            }
+        }
     }
 
     /// Drain recorded CDP events into the recorder and return all events so far.
     pub fn network_events(&mut self) -> Vec<NetworkEvent> {
-        self.drain_buffered();
+        self.drain_pumped();
         self.recorder.events().to_vec()
     }
 

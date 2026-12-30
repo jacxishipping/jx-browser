@@ -31,4 +31,4 @@ Emulation/cookies: `set_emulation` (also a launch option), `get_emulation`, `coo
 `text`, `accessibility_tree`, `aria_snapshot`, `interactive_elements`, `links`, `tables`,
 `compact_page`, `screenshot`, `element_screenshot`, `pdf`, `evaluate` (ADMIN). Network: `network_logs`, `console_logs`,
 `add_route_rule`, `list_route_rules`, `clear_route_rules`,
-`page_errors`, `har`, `trace`. Plus `save_profile`, `status`, `close`.
+`set_body_capture`, `page_errors`, `har`, `trace`. Plus `save_profile`, `status`, `close`.
