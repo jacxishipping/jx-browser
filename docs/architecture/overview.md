@@ -97,6 +97,12 @@ Locators support CSS, XPath, text, role, accessible name, label, placeholder,
 result reports which strategy matched. Nothing is assumed to exist: a
 missing element is an `element_not_found` error listing every strategy tried.
 
+Snapshots, locators (except XPath), and text extraction traverse the
+composed tree, piercing open shadow roots (nested, depth-bounded);
+strict-mode counting spans shadow boundaries. Closed shadow roots
+stay inaccessible to those surfaces (the CDP accessibility tree still
+names their controls).
+
 ## Network intelligence
 
 `NetworkRecorder` consumes CDP `Network.*` events into bounded, redacted

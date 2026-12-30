@@ -3196,3 +3196,264 @@ fn pipe_mode_popups_are_adopted_and_policy_checked() {
     drop(s);
     b.shutdown();
 }
+
+#[test]
+fn shadow_dom_snapshot_locators_actions_and_closed_root() {
+    let Some(b) = browser("shadow") else { return };
+    let base = serve(&[
+        (
+            "/shadow",
+            r#"<!doctype html><html><head><title>Shadow</title></head><body>
+            <h1>Components</h1>
+            <button id="light-save" onclick="window.__out='light-save'">Save</button>
+            <x-login></x-login>
+            <x-outer></x-outer>
+            <x-dup></x-dup>
+            <x-closed></x-closed>
+            <x-slot><button id="slotted" onclick="window.__out='slotted'">Slotted Go</button></x-slot>
+            <iframe name="shadow-frame" width="400" height="200" src="/frame"></iframe>
+            <script>
+            class XLogin extends HTMLElement { connectedCallback() {
+              const r = this.attachShadow({mode:'open'});
+              r.innerHTML = '<label for="email">Shadow Email</label>' +
+                '<input id="email" placeholder="shadow@example.com">' +
+                '<input id="agree" type="checkbox">' +
+                '<select id="plan"><option value="free">Free</option><option value="pro">Pro</option></select>' +
+                '<input id="up" type="file">' +
+                '<a href="/shadow">Shadow Link</a>' +
+                '<button id="go">Shadow Go</button><p>shadow body text</p>';
+              r.getElementById('go').onclick = () => {
+                window.__out = 'shadow:' + r.getElementById('email').value + ':' +
+                  r.getElementById('agree').checked + ':' + r.getElementById('plan').value;
+              };
+              r.getElementById('up').addEventListener('change', e => {
+                window.__files = Array.from(e.target.files).map(f => f.name).join(',');
+              });
+            }}
+            class XInner extends HTMLElement { connectedCallback() {
+              const r = this.attachShadow({mode:'open'});
+              r.innerHTML = '<input placeholder="nested field">' +
+                '<button onclick="window.__out=\'nested-go\'">Nested Go</button>';
+            }}
+            class XOuter extends HTMLElement { connectedCallback() {
+              const r = this.attachShadow({mode:'open'});
+              r.innerHTML = '<x-inner></x-inner>';
+            }}
+            class XDup extends HTMLElement { connectedCallback() {
+              const r = this.attachShadow({mode:'open'});
+              r.innerHTML = '<button onclick="window.__out=\'shadow-save\'">Save</button>';
+            }}
+            class XClosed extends HTMLElement { connectedCallback() {
+              const r = this.attachShadow({mode:'closed'});
+              r.innerHTML = '<button>Closed Go</button><p>closed body text</p>';
+            }}
+            class XSlot extends HTMLElement { connectedCallback() {
+              const r = this.attachShadow({mode:'open'});
+              r.innerHTML = '<div><slot></slot></div>';
+            }}
+            customElements.define('x-login', XLogin);
+            customElements.define('x-inner', XInner);
+            customElements.define('x-outer', XOuter);
+            customElements.define('x-dup', XDup);
+            customElements.define('x-closed', XClosed);
+            customElements.define('x-slot', XSlot);
+            </script></body></html>"#,
+        ),
+        (
+            "/frame",
+            r#"<!doctype html><html><head><title>Frame</title></head><body>
+            <x-frame></x-frame>
+            <script>
+            class XFrame extends HTMLElement { connectedCallback() {
+              const r = this.attachShadow({mode:'open'});
+              r.innerHTML = '<input id="name" placeholder="frame shadow name">' +
+                '<button id="go">Frame Shadow Go</button><div id="out"></div>';
+              r.getElementById('go').onclick = () => {
+                r.getElementById('out').innerText = 'frame:' + r.getElementById('name').value;
+              };
+            }}
+            customElements.define('x-frame', XFrame);
+            </script></body></html>"#,
+        ),
+    ]);
+    let handle = b.new_session("agent-shadow").unwrap();
+    let mut s = handle.lock().unwrap();
+    let page = s.active().unwrap();
+    page.goto(&format!("{base}/shadow")).unwrap();
+
+    // Snapshot pierces open + nested roots; closed root stays invisible.
+    let snap = page.snapshot().unwrap();
+    let names: Vec<&str> = snap
+        .elements
+        .iter()
+        .filter_map(|e| e.accessible_name.as_deref())
+        .collect();
+    for want in ["Shadow Go", "Shadow Email", "Nested Go", "Slotted Go"] {
+        assert!(names.contains(&want), "snapshot missing {want}: {names:?}");
+    }
+    assert!(
+        !names.contains(&"Closed Go"),
+        "closed shadow leaked into snapshot: {names:?}"
+    );
+    let go = snap
+        .elements
+        .iter()
+        .find(|e| e.accessible_name.as_deref() == Some("Shadow Go"))
+        .expect("shadow button in snapshot");
+    assert!(
+        go.selector.as_deref().unwrap_or("").contains(" >> "),
+        "shadow selector should show the boundary: {:?}",
+        go.selector
+    );
+    let go_ref = go.reference.clone();
+    // Refs are stable across snapshots, including inside shadow roots.
+    let snap2 = page.snapshot().unwrap();
+    let go2 = snap2
+        .elements
+        .iter()
+        .find(|e| e.accessible_name.as_deref() == Some("Shadow Go"))
+        .expect("shadow button in second snapshot");
+    assert_eq!(go_ref, go2.reference);
+
+    // Compact + aria + text + links all see open shadow content.
+    let compact = page
+        .get_compact_page(&jx_compress::CompressOptions::default())
+        .unwrap();
+    assert!(
+        compact
+            .elements
+            .iter()
+            .any(|e| e.label.contains("Nested Go")),
+        "compact: {compact:?}"
+    );
+    let aria = page.aria_snapshot(None).unwrap();
+    let aria_text = aria["snapshot"].as_str().unwrap();
+    assert!(aria_text.contains("- button \"Shadow Go\""), "{aria_text}");
+    assert!(aria_text.contains("- button \"Nested Go\""), "{aria_text}");
+    // Closed roots: Chromium's AX tree still names their controls
+    // (documented), but no locator/snapshot/text surface can reach them.
+    assert!(aria_text.contains("- button \"Closed Go\""), "{aria_text}");
+    let text = page.text().unwrap();
+    assert!(text.contains("shadow body text"), "{text}");
+    assert!(text.contains("Nested Go"), "{text}");
+    assert!(!text.contains("closed body text"), "{text}");
+    assert_eq!(text.matches("Slotted Go").count(), 1, "{text}");
+    let links = page.get_links().unwrap();
+    assert!(
+        links.iter().any(|l| l["text"] == "Shadow Link"),
+        "links: {links:?}"
+    );
+
+    // Strict mode counts across the shadow boundary: light "Save" +
+    // shadow "Save" is ambiguous; nth picks in composed order.
+    let err = page
+        .click(&Locator {
+            role: Some("button".into()),
+            accessible_name: Some("Save".into()),
+            exact: Some(true),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.kind, jx_core::ErrorKind::AmbiguousLocator, "{err}");
+    assert!(err.message.contains("matched 2"), "{err}");
+    page.click(&Locator {
+        role: Some("button".into()),
+        accessible_name: Some("Save".into()),
+        exact: Some(true),
+        nth: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        page.evaluate("window.__out").unwrap().as_str(),
+        Some("shadow-save")
+    );
+
+    // Fill by label (inside shadow), check, select, upload, then click
+    // by snapshot ref with real mouse events.
+    page.fill(
+        &Locator {
+            label: Some("Shadow Email".into()),
+            exact: Some(true),
+            ..Default::default()
+        },
+        "ada@example.com",
+    )
+    .unwrap();
+    page.check(&Locator::css("#agree")).unwrap();
+    page.select_option(&Locator::css("#plan"), "pro").unwrap();
+    let upload = std::env::temp_dir().join(format!("jx-shadow-upload-{}.txt", std::process::id()));
+    std::fs::write(&upload, b"hello").unwrap();
+    page.upload_files(
+        &Locator::css("#up"),
+        &[upload.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(&upload);
+    page.wait_for_function("window.__files && window.__files.length > 0")
+        .unwrap();
+    page.click(&Locator {
+        reference: Some(go_ref),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        page.evaluate("window.__out").unwrap().as_str(),
+        Some("shadow:ada@example.com:true:pro")
+    );
+
+    // Nested shadow: placeholder fill + role/name click.
+    page.fill(
+        &Locator {
+            placeholder: Some("nested field".into()),
+            ..Default::default()
+        },
+        "deep",
+    )
+    .unwrap();
+    page.click(&Locator {
+        role: Some("button".into()),
+        accessible_name: Some("Nested Go".into()),
+        exact: Some(true),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        page.evaluate("window.__out").unwrap().as_str(),
+        Some("nested-go")
+    );
+
+    // Waits pierce too; closed-root content is not findable.
+    page.wait_for_selector(
+        "#go",
+        jx_session::page::SelectorState::Visible,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    page.wait_for_text("Nested Go", None, false, Duration::from_secs(5))
+        .unwrap();
+    let err = page.resolve(&Locator::text("Closed Go")).unwrap_err();
+    assert_eq!(err.kind, jx_core::ErrorKind::ElementNotFound, "{err}");
+
+    // Frame + shadow combined.
+    page.wait_for_frame(None, Some("/frame"), Duration::from_secs(10))
+        .unwrap();
+    let listing = page.frames().unwrap();
+    let frame_id = listing["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "shadow-frame")
+        .expect("shadow frame")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    page.fill_frame(&frame_id, &Locator::css("#name"), "grace")
+        .unwrap();
+    page.click_frame(&frame_id, &Locator::css("#go")).unwrap();
+    let frame_text = page.text_frame(&frame_id, None).unwrap();
+    assert!(frame_text.contains("frame:grace"), "{frame_text}");
+
+    drop(s);
+    b.shutdown();
+}
