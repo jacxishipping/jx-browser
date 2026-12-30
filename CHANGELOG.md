@@ -7,6 +7,69 @@ workspace and both SDKs; bump them together (workspace `Cargo.toml`,
 
 ## [Unreleased]
 
+Wave-6 agent feature pass (four parallel branches, MCP tools 81 → 91):
+
+- Accessibility + console + clipboard: `browser_a11y_audit`
+  (READ) runs a labelled subset of checks — AX-tree unnamed
+  interactive controls plus composed-DOM checks (alt text, labels,
+  heading order, generic link text, duplicate ids, `lang`,
+  positive `tabindex`, aria-hidden focusables, contrast only
+  where solid colors make it computable) — with bounded findings
+  and totals; it is explicitly not a WCAG verdict. The console
+  buffer is now a 500-entry ring with sequence numbers, normalized
+  levels, bounded scrubbed text and redacted sources, queryable
+  by level/`since_seq`/limit/clear; the result shape changed to
+  `{logs, dropped, total, next_seq}` (trace bundle and SDKs
+  updated). `browser_clipboard_write` (INTERACT) /
+  `browser_clipboard_read` (ADMIN — it may hold copied secrets),
+  256 KiB caps, content never logged/traced/recorded; permission
+  descriptor names fixed for `Browser.setPermission`
+  (`camera`/`clipboard-read`, not the `grantPermissions` enum
+  names it rejects), consistent with the permissions API.
+  Residual: headless `writeText`/`readText` throw
+  `NotAllowedError` even when granted and focused (Chrome 159),
+  so a real Ctrl+C/Ctrl+V scratch-textarea fallback backs the
+  async API.
+- Page-change watching: `browser_start_watch` /
+  `browser_list_watches` / `browser_wait_for_change` /
+  `browser_stop_watch` (start/stop NETWORK, list/wait READ) poll
+  a locator/text/URL condition in the background (250 ms–60 s
+  interval, TTL, max 16 active per session); changes become
+  events with hashes and state (bounded text only on request).
+  Optional webhook POSTs each event HMAC-SHA256 signed, only to
+  operator-allowlisted hosts (`watch.webhook_allowed_hosts`;
+  private destinations need an exact allowlist entry). Watches
+  are not persisted in checkpoints — poll threads and webhook
+  destinations die with the session. Residuals: polling, not
+  push, so detection latency is the poll interval; webhook
+  delivery is best-effort with counted failures.
+- Playwright compatibility: `browser_export_storage_state`
+  (ADMIN, like save-profile) / `browser_import_storage_state`
+  (NETWORK) move Playwright `storageState` JSON in and out, also
+  accepted as `storage_state` on launch (mutually exclusive with
+  `profile`); the whole document is strictly validated before
+  anything applies (exact fields, canonical origins, caps,
+  sessionStorage/IndexedDB keys rejected, never silently
+  dropped), and imported localStorage applies on navigation in
+  current and future tabs. `browser_import_har` (NETWORK) turns
+  a HAR 1.1/1.2 document into exact-URL fulfill route rules with
+  sensitive/framing headers dropped and counted skip reasons.
+  Residuals: export captures localStorage for origins of open
+  top-level tabs only (origins navigated away from are not
+  retained); HAR import is GET-only with UTF-8 text bodies.
+- Locator performance: semantic locator scans use native
+  composed traversal (`querySelectorAll` per root, identical
+  order and caps), per-evaluate visibility/name/label caches,
+  streaming text/accessible-name matching with early exit, and
+  O(n) smallest-text filtering; candidate infos are enriched
+  only for the chosen element and ambiguous-error examples.
+  Heavy corpus fixture (10k composed elements, release, p50):
+  role+name 40.3 → ~16.3 ms, accessible_name 101 → ~38.5 ms,
+  text 107.3 → ~23.3 ms, label 69 → ~7.6 ms, snapshot
+  203.6 → ~110 ms (`docs/benchmarks.md`). Residual:
+  accessible-name computation remains the slowest locator path
+  on very large pages.
+
 Wave-5 agent feature pass (four parallel branches, MCP tools 78 → 81):
 
 - Distribution: `install.sh` / `install.ps1` download the latest or
