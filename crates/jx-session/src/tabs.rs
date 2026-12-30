@@ -1257,7 +1257,12 @@ impl Session {
             "(async () => {{ try {{ window.focus(); const t = await navigator.clipboard.readText(); return {{ ok: true, text: t.slice(0, {MAX_CLIPBOARD_CHARS}), chars: t.length }}; }} catch (e) {{ return {{ ok: false, error: String(e && e.name || 'Error') }}; }} }})()"
         );
         let mut result = page.evaluate(&expr)?;
-        if result.get("ok").and_then(Value::as_bool) != Some(true) {
+        // macOS headless: readText can succeed with empty text even
+        // after a successful write; treat empty as "try fallback"
+        // and keep whichever returns content.
+        let async_empty = result.get("ok").and_then(Value::as_bool) == Some(true)
+            && result.get("chars").and_then(Value::as_u64) == Some(0);
+        if result.get("ok").and_then(Value::as_bool) != Some(true) || async_empty {
             // Same headless NotAllowedError as write: paste into a
             // scratch textarea with a real Ctrl+V and read it back.
             page.evaluate(
