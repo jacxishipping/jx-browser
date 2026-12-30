@@ -11,7 +11,175 @@ use jx_dom::snapshot::{
 };
 use jx_network::{policy::NavigationPolicy, recorder::NetworkRecorder};
 use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Longest wait a caller may request. Waits hold the session lock, so
+/// an unbounded timeout would wedge the session for every other call.
+pub const MAX_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Recent-dialog ring size per page.
+const MAX_DIALOG_RECORDS: usize = 100;
+/// Dialog message / prompt truncation (chars) in records.
+const MAX_DIALOG_TEXT_CHARS: usize = 500;
+
+/// Resolve an optional caller timeout against a default, bounded.
+pub fn wait_timeout(timeout_ms: Option<u64>, default: Duration) -> JxResult<Duration> {
+    match timeout_ms {
+        None => Ok(default.min(MAX_WAIT_TIMEOUT)),
+        Some(0) => Err(JxError::invalid_argument("timeout_ms must be at least 1")),
+        Some(ms) if ms > MAX_WAIT_TIMEOUT.as_millis() as u64 => {
+            Err(JxError::invalid_argument(format!(
+                "timeout_ms must be at most {}",
+                MAX_WAIT_TIMEOUT.as_millis()
+            )))
+        }
+        Some(ms) => Ok(Duration::from_millis(ms)),
+    }
+}
+
+/// What to do when a page opens a JavaScript dialog
+/// (`alert`/`confirm`/`prompt`/`beforeunload`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DialogPolicy {
+    /// Accept: confirm returns true, prompt returns the configured
+    /// prompt text (or the page's default), beforeunload leaves.
+    Accept,
+    /// Dismiss (default): confirm/prompt return false/null,
+    /// beforeunload stays. A dialog never blocks the agent either
+    /// way; it is answered as soon as Chromium reports it.
+    #[default]
+    Dismiss,
+}
+
+impl DialogPolicy {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "accept" => Some(Self::Accept),
+            "dismiss" => Some(Self::Dismiss),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Dismiss => "dismiss",
+        }
+    }
+}
+
+/// Shared with the CDP event interceptor, which answers dialogs the
+/// moment they open — including mid-click/evaluate, where no agent
+/// call is pumping events explicitly.
+#[derive(Debug)]
+struct DialogState {
+    policy: DialogPolicy,
+    prompt_text: Option<String>,
+    records: Vec<Value>,
+    dropped: u64,
+    started: Instant,
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max).collect();
+        format!("{cut}…")
+    }
+}
+
+/// Element state awaited by `wait_for_selector`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectorState {
+    Visible,
+    Hidden,
+    Attached,
+    Detached,
+}
+
+impl SelectorState {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "visible" => Some(Self::Visible),
+            "hidden" => Some(Self::Hidden),
+            "attached" => Some(Self::Attached),
+            "detached" => Some(Self::Detached),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Visible => "visible",
+            Self::Hidden => "hidden",
+            Self::Attached => "attached",
+            Self::Detached => "detached",
+        }
+    }
+    fn matches(self, observed: &str) -> bool {
+        match self {
+            Self::Visible => observed == "visible",
+            // Playwright semantics: hidden includes absent.
+            Self::Hidden => observed == "hidden" || observed == "absent",
+            Self::Attached => observed != "absent",
+            Self::Detached => observed == "absent",
+        }
+    }
+}
+
+/// Page lifecycle state awaited by `wait_for_load_state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadState {
+    DomContentLoaded,
+    Load,
+    NetworkIdle,
+}
+
+impl LoadState {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "domcontentloaded" | "dom_content_loaded" => Some(Self::DomContentLoaded),
+            "load" => Some(Self::Load),
+            "networkidle" | "network_idle" => Some(Self::NetworkIdle),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DomContentLoaded => "domcontentloaded",
+            Self::Load => "load",
+            Self::NetworkIdle => "networkidle",
+        }
+    }
+}
+
+/// `*`-glob match over the whole string (URL patterns). Iterative
+/// two-pointer matcher; inputs are length-bounded by callers.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut mark) = (usize::MAX, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = pi;
+            mark = ti;
+            pi += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
 
 /// A page (one CDP target).
 #[derive(Debug)]
@@ -25,7 +193,7 @@ pub struct Page {
     pub policy: NavigationPolicy,
     pub navigation_timeout: Duration,
     pub action_timeout: Duration,
-    next_dialog_handler: bool,
+    dialog: Arc<Mutex<DialogState>>,
     /// Last compact snapshot and its id, for `since` diffs. Bounded:
     /// only the most recent snapshot is retained.
     last_compact: Option<jx_compress::CompactPage>,
@@ -63,7 +231,57 @@ impl Page {
         // pumping the socket simply stays paused (fail-closed) until the
         // next call processes it.
         let intercept_policy = policy.clone();
+        let dialog = Arc::new(Mutex::new(DialogState {
+            policy: DialogPolicy::default(),
+            prompt_text: None,
+            records: Vec::new(),
+            dropped: 0,
+            started: Instant::now(),
+        }));
+        let intercept_dialog = Arc::clone(&dialog);
         conn.set_interceptor(Box::new(move |ev| {
+            if ev.method == "Page.javascriptDialogOpening" {
+                // Answer immediately, whatever call is in flight: an
+                // unanswered dialog freezes the renderer and every
+                // later evaluate/click with it.
+                let kind = ev
+                    .params
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("alert")
+                    .to_string();
+                let mut state = intercept_dialog.lock().unwrap_or_else(|e| e.into_inner());
+                let accept = state.policy == DialogPolicy::Accept;
+                let mut params = json!({ "accept": accept });
+                if accept && kind == "prompt" {
+                    if let Some(text) = &state.prompt_text {
+                        params["promptText"] = json!(text);
+                    }
+                }
+                if state.records.len() >= MAX_DIALOG_RECORDS {
+                    state.records.remove(0);
+                    state.dropped += 1;
+                }
+                let record = json!({
+                    "type": kind,
+                    "message": truncate_chars(
+                        ev.params.get("message").and_then(Value::as_str).unwrap_or(""),
+                        MAX_DIALOG_TEXT_CHARS,
+                    ),
+                    "default_prompt": ev.params.get("defaultPrompt").and_then(Value::as_str)
+                        .map(|d| truncate_chars(d, MAX_DIALOG_TEXT_CHARS)),
+                    "url": truncate_chars(
+                        &jx_network::redact::redact_url(
+                            ev.params.get("url").and_then(Value::as_str).unwrap_or(""),
+                        ),
+                        MAX_DIALOG_TEXT_CHARS,
+                    ),
+                    "action": if accept { "accept" } else { "dismiss" },
+                    "at_ms": state.started.elapsed().as_millis() as u64,
+                });
+                state.records.push(record);
+                return Some(("Page.handleJavaScriptDialog".to_string(), params));
+            }
             if ev.method != "Fetch.requestPaused" {
                 return None;
             }
@@ -103,7 +321,7 @@ impl Page {
             policy,
             navigation_timeout,
             action_timeout,
-            next_dialog_handler: false,
+            dialog,
             last_compact: None,
             next_snapshot_id: 1,
             trace: Vec::new(),
@@ -238,23 +456,10 @@ impl Page {
             match self.conn.next_event(remaining) {
                 Ok(Some(ev)) => {
                     self.recorder.handle(&ev);
-                    match ev.method.as_str() {
-                        "Page.loadEventFired" => ready = true,
-                        "Page.javascriptDialogOpening" => {
-                            // Auto-dismiss unless the caller opted into handling.
-                            if !self.next_dialog_handler {
-                                let kind = ev
-                                    .params
-                                    .get("type")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("alert");
-                                let _ = self.conn.call(
-                                    "Page.handleJavaScriptDialog",
-                                    json!({ "accept": kind != "beforeunload" }),
-                                );
-                            }
-                        }
-                        _ => {}
+                    // Dialogs are answered by the event interceptor
+                    // the moment they open; nothing to do here.
+                    if ev.method == "Page.loadEventFired" {
+                        ready = true;
                     }
                 }
                 Ok(None) => {}
@@ -393,10 +598,316 @@ impl Page {
         }
     }
 
-    /// Wait until the URL matches `pattern` (substring or prefix).
+    /// Wait until the URL matches `pattern` (substring, or `*`-glob
+    /// over the whole URL when it contains `*`).
     pub fn wait_for_url(&mut self, pattern: &str) -> JxResult<()> {
-        let pat = serde_json::to_string(pattern)?;
-        self.wait_for_function(&format!("location.href.includes({pat})"))
+        self.wait_for_url_timeout(pattern, self.action_timeout)
+            .map(|_| ())
+    }
+
+    fn bounded_input(value: &str, what: &str, max_chars: usize) -> JxResult<()> {
+        if value.is_empty() {
+            return Err(JxError::invalid_argument(format!(
+                "{what} must not be empty"
+            )));
+        }
+        if value.chars().count() > max_chars {
+            return Err(JxError::invalid_argument(format!(
+                "{what} must be at most {max_chars} chars"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Poll `probe` until it reports a match or `timeout` expires.
+    /// Probe returns (matched, last observed state, extra fields).
+    /// Transient page errors (navigation destroying the context)
+    /// become the last observed state instead of failing the wait;
+    /// invalid arguments and a dead browser fail immediately. The
+    /// timeout error names what was awaited and the last state.
+    fn wait_poll<F>(&mut self, awaited: &str, timeout: Duration, mut probe: F) -> JxResult<Value>
+    where
+        F: FnMut(&mut Self) -> JxResult<(bool, String, Value)>,
+    {
+        let started = Instant::now();
+        let deadline = started + timeout;
+        let mut last_state: String;
+        loop {
+            match probe(self) {
+                Ok((true, state, extra)) => {
+                    let mut out = json!({
+                        "matched": true,
+                        "awaited": awaited,
+                        "state": state,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                        "timeout_ms": timeout.as_millis() as u64,
+                    });
+                    if let (Some(out), Some(extra)) = (out.as_object_mut(), extra.as_object()) {
+                        for (k, v) in extra {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                    return Ok(out);
+                }
+                Ok((false, state, _)) => last_state = state,
+                Err(e)
+                    if matches!(
+                        e.kind,
+                        ErrorKind::InvalidArgument | ErrorKind::BrowserUnavailable
+                    ) =>
+                {
+                    return Err(e)
+                }
+                Err(e) => last_state = truncate_chars(&format!("error: {}", e.message), 200),
+            }
+            if Instant::now() >= deadline {
+                return Err(JxError::new(
+                    ErrorKind::Timeout,
+                    format!(
+                        "timed out after {}ms waiting for {awaited}; last observed state: {}",
+                        timeout.as_millis(),
+                        if last_state.is_empty() {
+                            "not yet observed"
+                        } else {
+                            &last_state
+                        }
+                    ),
+                )
+                .with_details(json!({
+                    "awaited": awaited,
+                    "last_state": last_state,
+                    "timeout_ms": timeout.as_millis() as u64,
+                })));
+            }
+            std::thread::sleep(
+                Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+    }
+
+    /// Wait for a CSS selector to reach `state`
+    /// (visible/hidden/attached/detached; hidden includes absent).
+    pub fn wait_for_selector(
+        &mut self,
+        selector: &str,
+        state: SelectorState,
+        timeout: Duration,
+    ) -> JxResult<Value> {
+        Self::bounded_input(selector, "selector", 2048)?;
+        self.record(
+            "wait_for_selector",
+            json!({ "selector": selector, "state": state.as_str() }),
+        );
+        let expr = format!(
+            "(() => {{ let el; try {{ el = document.querySelector({sel}); }} catch (e) {{ return {{ error: 'invalid_selector' }}; }} \
+             if (!el) return {{ state: 'absent' }}; \
+             const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); \
+             const visible = r.width > 0 && r.height > 0 && cs.display !== 'none' \
+               && cs.visibility !== 'hidden' && cs.opacity !== '0'; \
+             return {{ state: visible ? 'visible' : 'hidden', tag: el.tagName.toLowerCase() }}; }})()",
+            sel = serde_json::to_string(selector)?
+        );
+        let awaited = format!("selector {selector:?} to be {}", state.as_str());
+        self.wait_poll(&awaited, timeout, |page| {
+            let v = jx_dom::dom::evaluate(&mut page.conn, &expr)?;
+            if v.get("error").and_then(Value::as_str) == Some("invalid_selector") {
+                return Err(JxError::invalid_argument(format!(
+                    "invalid CSS selector: {selector}"
+                )));
+            }
+            let observed = v
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("absent")
+                .to_string();
+            let extra = json!({ "selector": selector, "tag": v.get("tag").cloned().unwrap_or(Value::Null) });
+            Ok((state.matches(&observed), observed, extra))
+        })
+    }
+
+    /// Wait for visible text to appear (substring; case-insensitive
+    /// unless `case_sensitive`), optionally scoped to a selector.
+    pub fn wait_for_text(
+        &mut self,
+        text: &str,
+        selector: Option<&str>,
+        case_sensitive: bool,
+        timeout: Duration,
+    ) -> JxResult<Value> {
+        Self::bounded_input(text, "text", 4096)?;
+        if let Some(sel) = selector {
+            Self::bounded_input(sel, "selector", 2048)?;
+        }
+        // Never record the awaited text itself: it may be sensitive.
+        self.record(
+            "wait_for_text",
+            json!({ "chars": text.chars().count(), "selector": selector }),
+        );
+        let expr = format!(
+            "(() => {{ let el = document.body; \
+             if ({sel} !== null) {{ try {{ el = document.querySelector({sel}); }} catch (e) {{ return {{ error: 'invalid_selector' }}; }} \
+               if (!el) return {{ state: 'scope_absent' }}; }} \
+             const hay = el ? (el.innerText || '') : ''; \
+             const found = {cs} ? hay.includes({needle}) \
+               : hay.toLowerCase().includes({needle}.toLowerCase()); \
+             return {{ state: found ? 'present' : 'absent', text_length: hay.length }}; }})()",
+            sel = serde_json::to_string(&selector)?,
+            needle = serde_json::to_string(text)?,
+            cs = case_sensitive,
+        );
+        let awaited = match selector {
+            Some(sel) => format!("text ({} chars) within {sel:?}", text.chars().count()),
+            None => format!("text ({} chars) on the page", text.chars().count()),
+        };
+        self.wait_poll(&awaited, timeout, |page| {
+            let v = jx_dom::dom::evaluate(&mut page.conn, &expr)?;
+            if v.get("error").and_then(Value::as_str) == Some("invalid_selector") {
+                return Err(JxError::invalid_argument(format!(
+                    "invalid CSS selector: {}",
+                    selector.unwrap_or_default()
+                )));
+            }
+            let observed = v
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("absent")
+                .to_string();
+            let extra =
+                json!({ "text_length": v.get("text_length").cloned().unwrap_or(Value::Null) });
+            Ok((observed == "present", observed, extra))
+        })
+    }
+
+    /// Wait for the URL to match `pattern`: substring, or `*`-glob
+    /// over the whole URL when the pattern contains `*`.
+    pub fn wait_for_url_timeout(&mut self, pattern: &str, timeout: Duration) -> JxResult<Value> {
+        Self::bounded_input(pattern, "url pattern", 2048)?;
+        // Patterns can carry tokens; record length only.
+        self.record(
+            "wait_for_url",
+            json!({ "pattern_chars": pattern.chars().count() }),
+        );
+        let glob = pattern.contains('*');
+        let awaited = format!(
+            "url to match {} pattern ({} chars)",
+            if glob { "glob" } else { "substring" },
+            pattern.chars().count()
+        );
+        self.wait_poll(&awaited, timeout, |page| {
+            let url = page.url()?;
+            let matched = if glob {
+                glob_match(pattern, &url)
+            } else {
+                url.contains(pattern)
+            };
+            let state = truncate_chars(&jx_network::redact::redact_url(&url), 300);
+            Ok((
+                matched,
+                state,
+                json!({ "url": jx_network::redact::redact_url(&url) }),
+            ))
+        })
+    }
+
+    /// Wait for a lifecycle state. `networkidle` means no in-flight
+    /// requests observed by the network recorder for a continuous
+    /// 500 ms (requests that started before the recorder saw them,
+    /// and long-lived WebSockets, do not count).
+    pub fn wait_for_load_state_timeout(
+        &mut self,
+        state: LoadState,
+        timeout: Duration,
+    ) -> JxResult<Value> {
+        self.record("wait_for_load_state", json!({ "state": state.as_str() }));
+        let awaited = format!("load state {}", state.as_str());
+        let mut idle_since: Option<Instant> = None;
+        self.wait_poll(&awaited, timeout, |page| {
+            let ready = jx_dom::dom::evaluate(&mut page.conn, "document.readyState")?
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            match state {
+                LoadState::DomContentLoaded => Ok((
+                    ready == "interactive" || ready == "complete",
+                    ready.clone(),
+                    json!({ "ready_state": ready }),
+                )),
+                LoadState::Load => Ok((
+                    ready == "complete",
+                    ready.clone(),
+                    json!({ "ready_state": ready }),
+                )),
+                LoadState::NetworkIdle => {
+                    // Events buffered during the evaluate above carry
+                    // request starts/finishes; fold them in first.
+                    for ev in page.conn.take_buffered_events() {
+                        page.recorder.handle(&ev);
+                    }
+                    let inflight = page.recorder.inflight_count();
+                    let now = Instant::now();
+                    if inflight == 0 {
+                        let since = *idle_since.get_or_insert(now);
+                        let idle_ms = now.duration_since(since).as_millis() as u64;
+                        Ok((
+                            idle_ms >= 500,
+                            format!("{ready}, 0 in-flight for {idle_ms}ms"),
+                            json!({ "ready_state": ready, "inflight": 0, "idle_ms": idle_ms }),
+                        ))
+                    } else {
+                        idle_since = None;
+                        Ok((
+                            false,
+                            format!("{ready}, {inflight} in-flight"),
+                            json!({ "ready_state": ready, "inflight": inflight }),
+                        ))
+                    }
+                }
+            }
+        })
+    }
+
+    // ----- JavaScript dialogs -----
+
+    /// Set how dialogs on this page are answered. `prompt_text`
+    /// replaces any previous one (None clears it) and is used only
+    /// when accepting a `prompt`. The text itself is never returned
+    /// by [`Page::dialogs`] or recorded in the trace.
+    pub fn set_dialog_policy(&mut self, policy: DialogPolicy, prompt_text: Option<String>) {
+        self.record(
+            "set_dialog_policy",
+            json!({ "policy": policy.as_str(), "prompt_text": prompt_text.is_some() }),
+        );
+        let mut state = self.dialog.lock().unwrap_or_else(|e| e.into_inner());
+        state.policy = policy;
+        state.prompt_text = prompt_text;
+    }
+
+    pub fn dialog_policy(&self) -> DialogPolicy {
+        self.dialog.lock().unwrap_or_else(|e| e.into_inner()).policy
+    }
+
+    /// Recent dialogs on this page (bounded ring), oldest first, with
+    /// the current policy. Pumps the socket briefly first so a dialog
+    /// that opened while no call was in flight is answered/recorded.
+    pub fn dialogs(&mut self) -> Value {
+        for ev in self.conn.take_buffered_events() {
+            self.recorder.handle(&ev);
+        }
+        for _ in 0..20 {
+            match self.conn.next_event(Duration::from_millis(10)) {
+                Ok(Some(ev)) => {
+                    self.recorder.handle(&ev);
+                }
+                _ => break,
+            }
+        }
+        let state = self.dialog.lock().unwrap_or_else(|e| e.into_inner());
+        json!({
+            "policy": state.policy.as_str(),
+            "prompt_text_set": state.prompt_text.is_some(),
+            "dialogs": state.records,
+            "dropped": state.dropped,
+        })
     }
 
     // ----- Inspection -----
@@ -987,6 +1498,30 @@ pub fn base64_decode(s: &str) -> JxResult<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::base64_decode;
+
+    #[test]
+    fn glob_patterns() {
+        assert!(super::glob_match("https://*/done", "https://x.test/done"));
+        assert!(super::glob_match("*/a/*/c", "http://h/a/b/c"));
+        assert!(super::glob_match("*", "anything"));
+        assert!(!super::glob_match("https://*/done", "https://x.test/other"));
+        assert!(!super::glob_match("/done", "http://h/done"));
+    }
+
+    #[test]
+    fn wait_timeout_is_bounded() {
+        use std::time::Duration;
+        assert_eq!(
+            super::wait_timeout(None, Duration::from_secs(10)).unwrap(),
+            Duration::from_secs(10)
+        );
+        assert!(super::wait_timeout(Some(0), Duration::from_secs(10)).is_err());
+        assert!(super::wait_timeout(Some(120_001), Duration::from_secs(10)).is_err());
+        assert_eq!(
+            super::wait_timeout(Some(250), Duration::from_secs(10)).unwrap(),
+            Duration::from_millis(250)
+        );
+    }
 
     #[test]
     fn base64_roundtrip_known_vector() {

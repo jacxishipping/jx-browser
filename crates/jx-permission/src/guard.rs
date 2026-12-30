@@ -15,6 +15,8 @@ pub enum Operation {
     Screenshot,
     GetText,
     GetStatus,
+    Wait,
+    GetDialogs,
     // INTERACT
     Navigate,
     Click,
@@ -26,6 +28,7 @@ pub enum Operation {
     SelectOption,
     Check,
     DragAndDrop,
+    SetDialogPolicy,
     // DOWNLOAD
     Download,
     /// Setting files on a file input exposes local files to the page,
@@ -50,9 +53,11 @@ impl Operation {
             | GetCompactPage
             | Screenshot
             | GetText
-            | GetStatus => Permission::Read,
+            | GetStatus
+            | Wait
+            | GetDialogs => Permission::Read,
             Navigate | Click | Type | Fill | Press | Hover | Scroll | SelectOption | Check
-            | DragAndDrop => Permission::Interact,
+            | DragAndDrop | SetDialogPolicy => Permission::Interact,
             Download | UploadFile => Permission::Download,
             GetNetworkLogs | InterceptNetwork => Permission::Network,
             ManageSession | ConfigureRuntime | ManagePermissions => Permission::Admin,
@@ -69,6 +74,8 @@ impl Operation {
             Screenshot => "screenshot",
             GetText => "get_text",
             GetStatus => "get_status",
+            Wait => "wait",
+            GetDialogs => "get_dialogs",
             Navigate => "navigate",
             Click => "click",
             Type => "type",
@@ -80,6 +87,7 @@ impl Operation {
             Check => "check",
             DragAndDrop => "drag_and_drop",
             UploadFile => "upload_file",
+            SetDialogPolicy => "set_dialog_policy",
             Download => "download",
             GetNetworkLogs => "get_network_logs",
             InterceptNetwork => "intercept_network",

@@ -755,6 +755,109 @@ impl Api {
                 Ok(Response::json(200, &bundle))
             }
 
+            ["v1", "sessions", id, "wait"] => {
+                if req.method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                // {"kind": "selector"|"text"|"url"|"load_state", ...}
+                // with the same fields as the MCP wait tools.
+                let kind = required_str(&body, "kind")?;
+                let handle = self.session(id, Operation::Wait, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let page = s.active()?;
+                let timeout_ms = body.get("timeout_ms").and_then(Value::as_u64);
+                let result = match kind.as_str() {
+                    "selector" => {
+                        let selector = required_str(&body, "selector")?;
+                        let state = match body.get("state").and_then(Value::as_str) {
+                            None => jx_session::SelectorState::Visible,
+                            Some(v) => jx_session::SelectorState::parse(v).ok_or_else(|| {
+                                JxError::invalid_argument(format!("unknown state {v}"))
+                            })?,
+                        };
+                        let timeout =
+                            jx_session::page::wait_timeout(timeout_ms, page.action_timeout)?;
+                        page.wait_for_selector(&selector, state, timeout)?
+                    }
+                    "text" => {
+                        let text = required_str(&body, "text")?;
+                        let selector = body.get("selector").and_then(Value::as_str);
+                        let case_sensitive = body
+                            .get("case_sensitive")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let timeout =
+                            jx_session::page::wait_timeout(timeout_ms, page.action_timeout)?;
+                        page.wait_for_text(&text, selector, case_sensitive, timeout)?
+                    }
+                    "url" => {
+                        let pattern = required_str(&body, "pattern")?;
+                        let timeout =
+                            jx_session::page::wait_timeout(timeout_ms, page.action_timeout)?;
+                        page.wait_for_url_timeout(&pattern, timeout)?
+                    }
+                    "load_state" => {
+                        let state = match body.get("state").and_then(Value::as_str) {
+                            None => jx_session::LoadState::Load,
+                            Some(v) => jx_session::LoadState::parse(v).ok_or_else(|| {
+                                JxError::invalid_argument(format!("unknown load state {v}"))
+                            })?,
+                        };
+                        let timeout =
+                            jx_session::page::wait_timeout(timeout_ms, page.navigation_timeout)?;
+                        page.wait_for_load_state_timeout(state, timeout)?
+                    }
+                    other => {
+                        return Err(JxError::invalid_argument(format!(
+                            "unknown wait kind {other}: use selector, text, url or load_state"
+                        )))
+                    }
+                };
+                Ok(Response::json(200, &result))
+            }
+
+            ["v1", "sessions", id, "dialog-policy"] => {
+                if req.method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let policy_str = required_str(&body, "policy")?;
+                let policy = jx_session::DialogPolicy::parse(&policy_str).ok_or_else(|| {
+                    JxError::invalid_argument(format!("unknown dialog policy {policy_str}"))
+                })?;
+                let prompt_text = body
+                    .get("prompt_text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let handle = self.session(id, Operation::SetDialogPolicy, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                s.set_dialog_policy(policy, prompt_text)?;
+                Ok(Response::json(
+                    200,
+                    &json!({
+                        "policy": policy.as_str(),
+                        "prompt_text_set": s.dialog_prompt_text.is_some(),
+                    }),
+                ))
+            }
+
+            ["v1", "sessions", id, "dialogs"] => {
+                if req.method != "GET" {
+                    return Ok(method_not_allowed("GET"));
+                }
+                let handle = self.session(id, Operation::GetDialogs, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(Response::json(200, &s.dialogs()))
+            }
+
+            ["v1", "sessions", id, "downloads"] => {
+                if req.method != "GET" {
+                    return Ok(method_not_allowed("GET"));
+                }
+                let handle = self.session(id, Operation::Download, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(Response::json(200, &s.downloads()))
+            }
+
             ["v1", "sessions", id, "console"] => {
                 let handle = self.session(id, Operation::GetStatus, &agent)?;
                 let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());

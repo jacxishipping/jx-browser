@@ -80,7 +80,7 @@ impl SessionProcess {
     }
 }
 
-use crate::page::Page;
+use crate::page::{DialogPolicy, Page};
 
 /// How to create a session.
 #[derive(Debug, Clone)]
@@ -155,6 +155,17 @@ pub struct Session {
     pub download_dir: Option<PathBuf>,
     /// Per-session TTL cap in seconds; 0 = manager default only.
     pub ttl_seconds: u64,
+    /// JavaScript dialog policy for every tab in the session
+    /// (new tabs inherit it). Default dismiss; dialogs are always
+    /// answered immediately, never left to freeze the renderer.
+    pub dialog_policy: DialogPolicy,
+    /// Text returned for an accepted `prompt` (never logged/returned).
+    pub dialog_prompt_text: Option<String>,
+    /// Browser-level connection holding the download behavior.
+    /// `Browser.setDownloadBehavior` is scoped to the connection
+    /// that set it; closing it silently reverts to the default, so
+    /// the connection must stay alive while downloads are enabled.
+    download_conn: Option<CdpConnection>,
 }
 
 /// Maximum tabs per session. Each tab is a renderer; uncapped tab
@@ -214,6 +225,9 @@ impl Session {
             suspended: false,
             download_dir: opts.download_dir.clone(),
             ttl_seconds: opts.ttl_seconds,
+            dialog_policy: DialogPolicy::default(),
+            dialog_prompt_text: None,
+            download_conn: None,
         };
         session.new_page_with(&opts)?;
         if let Some(state) = &opts.auth_profile {
@@ -292,6 +306,9 @@ impl Session {
             suspended: false,
             download_dir: opts.download_dir.clone(),
             ttl_seconds: opts.ttl_seconds,
+            dialog_policy: DialogPolicy::default(),
+            dialog_prompt_text: None,
+            download_conn: None,
         };
         session.attach_target(&opts, &target_id)?;
         if let Some(state) = &opts.auth_profile {
@@ -320,6 +337,7 @@ impl Session {
             opts.action_timeout,
         );
         page.enable_domains()?;
+        page.set_dialog_policy(self.dialog_policy, self.dialog_prompt_text.clone());
         self.pages.push(page);
         self.active_page = self.pages.len() - 1;
         Ok(())
@@ -355,6 +373,7 @@ impl Session {
             opts.action_timeout,
         );
         page.enable_domains()?;
+        page.set_dialog_policy(self.dialog_policy, self.dialog_prompt_text.clone());
         self.pages.push(page);
         self.active_page = self.pages.len() - 1;
         Ok(self.pages.last().expect("just pushed"))
@@ -422,7 +441,6 @@ impl Session {
     /// Allow or deny downloads browser-wide for this session. When allowed,
     /// files land in the per-session download directory.
     pub fn set_download_behavior(&mut self, allow: bool) -> JxResult<()> {
-        let mut conn = self.browser_conn()?;
         let mut params = serde_json::json!({
             "behavior": if allow { "allow" } else { "deny" },
             "eventsEnabled": true,
@@ -435,7 +453,34 @@ impl Session {
         if let Some(ctx) = self.process.context_id() {
             params["browserContextId"] = serde_json::json!(ctx);
         }
-        conn.call("Browser.setDownloadBehavior", params)?;
+        // Headless shell honors the page-level call; full Chromium
+        // the browser-level one (which also covers context mode).
+        // Apply both; each is best-effort on the other runtime.
+        let mut page_params = serde_json::json!({
+            "behavior": if allow { "allow" } else { "deny" },
+        });
+        if allow {
+            if let Some(dir) = &self.download_dir {
+                page_params["downloadPath"] = serde_json::json!(dir.display().to_string());
+            }
+        }
+        for page in &mut self.pages {
+            let _ = page
+                .conn
+                .call("Page.setDownloadBehavior", page_params.clone());
+        }
+        if allow {
+            let mut conn = self.browser_conn()?;
+            conn.call("Browser.setDownloadBehavior", params)?;
+            // Keep the connection: the behavior dies with it.
+            self.download_conn = Some(conn);
+        } else if let Some(mut conn) = self.download_conn.take() {
+            let _ = conn.call("Browser.setDownloadBehavior", params);
+            conn.close();
+        } else {
+            let mut conn = self.browser_conn()?;
+            conn.call("Browser.setDownloadBehavior", params)?;
+        }
         Ok(())
     }
 
@@ -467,6 +512,119 @@ impl Session {
             self.new_page_with(opts)?;
         }
         Ok(())
+    }
+
+    /// Set the JavaScript dialog policy for the whole session
+    /// (all current tabs; new tabs inherit it). `prompt_text`
+    /// replaces any previous one and is never logged or returned.
+    pub fn set_dialog_policy(
+        &mut self,
+        policy: DialogPolicy,
+        prompt_text: Option<String>,
+    ) -> JxResult<()> {
+        if let Some(text) = &prompt_text {
+            if text.chars().count() > 4096 {
+                return Err(JxError::invalid_argument(
+                    "prompt_text must be at most 4096 chars",
+                ));
+            }
+        }
+        self.dialog_policy = policy;
+        self.dialog_prompt_text = prompt_text;
+        for page in &mut self.pages {
+            page.set_dialog_policy(policy, self.dialog_prompt_text.clone());
+        }
+        self.touch();
+        Ok(())
+    }
+
+    /// Recent dialogs across the session's tabs, oldest first per
+    /// tab, each tagged with its tab id. Bounded per tab.
+    pub fn dialogs(&mut self) -> serde_json::Value {
+        let mut all = Vec::new();
+        let mut dropped = 0u64;
+        for page in &mut self.pages {
+            let view = page.dialogs();
+            dropped += view
+                .get("dropped")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            if let Some(records) = view.get("dialogs").and_then(serde_json::Value::as_array) {
+                for record in records {
+                    let mut record = record.clone();
+                    record["tab_id"] = serde_json::json!(page.id.to_string());
+                    all.push(record);
+                }
+            }
+        }
+        serde_json::json!({
+            "policy": self.dialog_policy.as_str(),
+            "prompt_text_set": self.dialog_prompt_text.is_some(),
+            "dialogs": all,
+            "dropped": dropped,
+        })
+    }
+
+    /// Downloads in this session's download directory: filename,
+    /// size and state only — never a path, and nothing outside the
+    /// session directory is ever listed (symlinks and subdirectories
+    /// are skipped, the scan and result are bounded).
+    /// `*.crdownload` files are Chromium's in-progress downloads.
+    pub fn downloads(&mut self) -> serde_json::Value {
+        // Pump each page briefly: a download request pauses in Fetch
+        // interception until some call reads the socket, so polling
+        // the directory alone can wait forever on a paused request.
+        for page in &mut self.pages {
+            for ev in page.conn.take_buffered_events() {
+                page.recorder.handle(&ev);
+            }
+            for _ in 0..20 {
+                match page.conn.next_event(Duration::from_millis(10)) {
+                    Ok(Some(ev)) => {
+                        page.recorder.handle(&ev);
+                    }
+                    _ => break,
+                }
+            }
+        }
+        const MAX_SCANNED: usize = 1000;
+        const MAX_RETURNED: usize = 200;
+        let mut files = Vec::new();
+        let mut truncated = false;
+        if let Some(dir) = &self.download_dir {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for (scanned, entry) in entries.enumerate() {
+                    if scanned >= MAX_SCANNED {
+                        truncated = true;
+                        break;
+                    }
+                    let Ok(entry) = entry else { continue };
+                    // symlink_metadata: a symlink planted in the dir
+                    // must not leak metadata about its target.
+                    let Ok(meta) = entry.metadata() else { continue };
+                    if !meta.file_type().is_file() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let in_progress = name.ends_with(".crdownload");
+                    files.push(serde_json::json!({
+                        "filename": name,
+                        "bytes": meta.len(),
+                        "state": if in_progress { "in_progress" } else { "completed" },
+                    }));
+                }
+            }
+        }
+        files.sort_by(|a, b| {
+            a.get("filename")
+                .and_then(serde_json::Value::as_str)
+                .cmp(&b.get("filename").and_then(serde_json::Value::as_str))
+        });
+        if files.len() > MAX_RETURNED {
+            files.truncate(MAX_RETURNED);
+            truncated = true;
+        }
+        serde_json::json!({ "downloads": files, "truncated": truncated })
     }
 
     /// The active page, mutably.

@@ -34,13 +34,14 @@ real Chromium on Linux (see `CHANGELOG.md`):
 | SSRF / private-network / metadata policy on every request (Fetch interception) | Implemented, unit + integration-tested |
 | Permissions (READ/INTERACT/DOWNLOAD/NETWORK/ADMIN) and ownership | Implemented, integration-tested |
 | Resource controller + background reaper (idle suspension, memory pressure, TTL, concurrency cap, warm pool) | Implemented, unit + integration-tested |
-| MCP server with 35 tools | Implemented, e2e-tested through the shipped binary |
+| MCP server with 42 tools | Implemented, e2e-tested through the shipped binary |
 | REST/WebSocket API service (`jx-browser serve`) | Implemented, e2e-tested against real Chromium |
 | Browserless-compatible raw CDP endpoint (`/cdp`, `/json/version`; opt-in) | Implemented, Puppeteer + Playwright verified |
 | TypeScript SDK `@jx-browser/sdk` | Implemented, e2e-tested against real Chromium |
 | Python SDK `jx-browser` | Implemented, e2e-tested against real Chromium |
 | Benchmark harness with JSON output | Implemented, measured on Linux x64 |
 | Auto-wait actions, stable refs, snapshot diffs (`since`) | Implemented, integration-tested |
+| Wait primitives (selector state, text, URL glob, load/network-idle), dialog policy + records, download listing | Implemented, integration-tested |
 | Context-mode sessions (`isolation: "context"`, shared process) | Implemented, integration-tested; 10 sessions 1.05 s / 1242 MB vs 2.33 s / 3889 MB process mode on the dev host |
 | Named auth-state profiles (cookies + localStorage) | Implemented, integration-tested |
 | Scoped per-agent API tokens (ceiling, quota, domains, TTL) | Implemented, integration-tested |

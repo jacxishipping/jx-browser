@@ -39,6 +39,16 @@ impl NetworkRecorder {
         &self.events
     }
 
+    /// Requests started but not yet finished/failed, as observed so
+    /// far. Stale entries (page navigated away mid-request, recorder
+    /// missed the finish) older than 120 s are pruned so network-idle
+    /// waits cannot wedge on ghosts.
+    pub fn inflight_count(&mut self) -> usize {
+        self.inflight
+            .retain(|_, (_, _, started)| started.elapsed() < std::time::Duration::from_secs(120));
+        self.inflight.len()
+    }
+
     /// Clear recorded events but keep in-flight requests.
     pub fn clear(&mut self) {
         self.events.clear();
