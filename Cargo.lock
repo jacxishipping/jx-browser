@@ -47,6 +47,7 @@ name = "jx-cdp"
 version = "0.5.0"
 dependencies = [
  "jx-core",
+ "libc",
  "serde",
  "serde_json",
 ]
@@ -122,6 +123,7 @@ dependencies = [
  "jx-cdp",
  "jx-core",
  "jx-platform",
+ "libc",
  "serde",
  "serde_json",
 ]

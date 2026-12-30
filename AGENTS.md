@@ -79,8 +79,11 @@ no test may require public internet or DNS.
 - Linux x64 is the tested platform. Windows/macOS code exists behind
   `jx-platform`; Windows has a known session-info CDP hang (see
   `docs/troubleshooting/`).
-- Chromium's DevTools endpoint is unauthenticated loopback; same-user
-  local processes are inside the trust boundary (see `SECURITY.md`).
+- Chromium's DevTools endpoint is unauthenticated loopback in the
+  default `tcp` transport; same-user local processes are inside the
+  trust boundary (see `SECURITY.md`). The opt-in `pipe` transport
+  (`cdp_transport: "pipe"`, `--remote-debugging-pipe`) removes the
+  listener; raw CDP endpoint and Windows require `tcp`.
 - Fetch interception checks each request, but Chromium resolves DNS
   independently — a narrow rebinding TOCTOU remains. WebSocket
   handshakes from pages are not Fetch-intercepted.

@@ -51,6 +51,7 @@ real Chromium on Linux (see `CHANGELOG.md`):
 | Iframe support: frame listing/wait, frame-scoped compact page, text, interactive elements, click and fill via isolated-world contexts (cross-origin frames included; ids change on navigation) | Implemented, integration-tested |
 | Request routing rules (fulfill/abort/continue, NETWORK permission) + page-error capture | Implemented, integration-tested; rules compose with the SSRF policy and cannot allowlist private addresses; service-worker/worker requests are intercepted on their own sessions (auto-attach) and get the same policy + rules |
 | Opt-in response-body capture (off by default, NETWORK permission) | Implemented, integration-tested; text/JSON/XML only, per-body cap 64 KiB default / 256 KiB hard, 4 MiB total per page, in network logs + HAR |
+| CDP pipe transport (`"cdp_transport": "pipe"`, `--remote-debugging-pipe`, no DevTools TCP listener) | Implemented, integration-tested; Unix only, opt-in, incompatible with the raw CDP endpoint |
 | Release workflow, Docker image (GHCR), `install --download` | Implemented; releases published by the workflow |
 | Desktop UI, installers | Not built yet (see `ROADMAP.md`) |
 

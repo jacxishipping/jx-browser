@@ -3,7 +3,8 @@
 
 use jx_cdp::{CdpConnection, CdpTarget};
 use jx_core::{
-    BrowserMode, ErrorKind, JxError, JxResult, Permission, SessionId, SessionInfo, TabInfo,
+    BrowserMode, CdpTransport, ErrorKind, JxError, JxResult, Permission, SessionId, SessionInfo,
+    TabInfo,
 };
 use jx_network::policy::NavigationPolicy;
 use jx_network::routing::RouteRuleSet;
@@ -28,7 +29,7 @@ pub enum SessionProcess {
 }
 
 impl SessionProcess {
-    pub fn addr(&self) -> std::net::SocketAddr {
+    pub fn addr(&self) -> Option<std::net::SocketAddr> {
         match self {
             SessionProcess::Own(p) => p.addr(),
             SessionProcess::Shared { process, .. } => {
@@ -72,6 +73,23 @@ impl SessionProcess {
     }
     pub fn is_shared(&self) -> bool {
         matches!(self, SessionProcess::Shared { .. })
+    }
+    pub fn transport(&self) -> CdpTransport {
+        match self {
+            SessionProcess::Own(p) => p.transport(),
+            SessionProcess::Shared { process, .. } => process
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .transport(),
+        }
+    }
+    pub fn pipe_hub(&self) -> Option<std::sync::Arc<jx_cdp::PipeHub>> {
+        match self {
+            SessionProcess::Own(p) => p.pipe_hub(),
+            SessionProcess::Shared { process, .. } => {
+                process.lock().unwrap_or_else(|e| e.into_inner()).pipe_hub()
+            }
+        }
     }
     pub fn context_id(&self) -> Option<&str> {
         match self {
@@ -117,6 +135,9 @@ pub struct SessionOptions {
     /// Test emulation to apply to the initial page (viewport, locale,
     /// timezone, geolocation, user agent). See `crate::emulation`.
     pub emulation: Option<crate::emulation::EmulationOptions>,
+    /// CDP transport for the spawned Chromium (`tcp` default, or
+    /// `pipe` for `--remote-debugging-pipe` with no TCP listener).
+    pub transport: CdpTransport,
 }
 
 impl SessionOptions {
@@ -138,6 +159,7 @@ impl SessionOptions {
             auth_profile: None,
             ttl_seconds: 0,
             emulation: None,
+            transport: CdpTransport::Tcp,
         }
     }
 }
@@ -191,6 +213,30 @@ pub struct Session {
 /// creation is a memory-exhaustion vector for a prompt-injected agent.
 pub const MAX_TABS: usize = 32;
 
+/// Browser-level CDP connection for a process, over whichever
+/// transport it was spawned with: a fresh WebSocket to the DevTools
+/// port, or a fresh endpoint on the pipe multiplexer.
+fn browser_conn_for(process: &SessionProcess) -> JxResult<CdpConnection> {
+    if let Some(hub) = process.pipe_hub() {
+        return Ok(CdpConnection::from_pipe(hub.endpoint()?));
+    }
+    let addr = process.addr().ok_or_else(|| {
+        JxError::new(
+            ErrorKind::BrowserUnavailable,
+            "browser has no DevTools address",
+        )
+    })?;
+    let ws = jx_cdp::http::version(addr, Duration::from_secs(5))?
+        .web_socket_debugger_url
+        .ok_or_else(|| JxError::new(ErrorKind::Protocol, "browser has no webSocketDebuggerUrl"))?;
+    let path = ws
+        .strip_prefix("ws://")
+        .and_then(|rest| rest.find('/').map(|i| &rest[i..]))
+        .ok_or_else(|| JxError::new(ErrorKind::Protocol, "unsupported browser ws url"))?
+        .to_string();
+    CdpConnection::connect(addr, &path, Duration::from_secs(5))
+}
+
 impl Session {
     /// Spawn a browser for this session and open an initial page.
     ///
@@ -227,6 +273,7 @@ impl Session {
         proc_opts.headless = opts.mode.headless() && !is_shell;
         proc_opts.no_sandbox = opts.no_sandbox;
         proc_opts.extra_args = opts.extra_args.clone();
+        proc_opts.transport = opts.transport;
         let process = BrowserProcess::spawn(&proc_opts)?;
         let id = opts.id.clone();
         let owner = opts.owner.clone();
@@ -281,20 +328,15 @@ impl Session {
             std::fs::create_dir_all(dir)?;
             jx_platform::restrict_permissions(dir);
         }
-        let addr = shared.lock().unwrap_or_else(|e| e.into_inner()).addr();
-        // Create the context and its first target over the browser-level
-        // connection, then connect to the target like a normal page.
+        // Create the context and its first target over a browser-level
+        // connection (TCP WebSocket or a pipe endpoint, whichever
+        // transport the shared process was spawned with).
         let (context_id, target_id) = {
-            let version = jx_cdp::http::version(addr, Duration::from_secs(5))?;
-            let ws = version.web_socket_debugger_url.ok_or_else(|| {
-                JxError::new(ErrorKind::Protocol, "browser has no webSocketDebuggerUrl")
-            })?;
-            let path = ws
-                .strip_prefix("ws://")
-                .and_then(|rest| rest.find('/').map(|i| &rest[i..]))
-                .ok_or_else(|| JxError::new(ErrorKind::Protocol, "unsupported browser ws url"))?
-                .to_string();
-            let mut conn = CdpConnection::connect(addr, &path, Duration::from_secs(5))?;
+            let probe = SessionProcess::Shared {
+                process: Arc::clone(&shared),
+                context_id: String::new(),
+            };
+            let mut conn = browser_conn_for(&probe)?;
             let ctx = conn.call("Target.createBrowserContext", serde_json::json!({}))?;
             let context_id = ctx
                 .get("browserContextId")
@@ -378,7 +420,50 @@ impl Session {
     }
 
     fn new_page_with(&mut self, opts: &SessionOptions) -> JxResult<&Page> {
-        let targets = jx_cdp::http::list(self.process.addr(), Duration::from_secs(5))?;
+        if self.process.transport() == CdpTransport::Pipe {
+            // No /json/list in pipe mode: enumerate targets over CDP
+            // and attach flat, like a context-mode page.
+            let mut conn = self.browser_conn()?;
+            let result = conn.call("Target.getTargets", serde_json::json!({}))?;
+            drop(conn);
+            let open: Vec<&str> = self.pages.iter().map(|p| p.target_id.as_str()).collect();
+            let target_id = result
+                .get("targetInfos")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|infos| {
+                    infos
+                        .iter()
+                        .filter(|t| {
+                            t.get("type").and_then(serde_json::Value::as_str) == Some("page")
+                        })
+                        .filter(|t| {
+                            t.get("targetId")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|id| !open.contains(&id))
+                        })
+                        .min_by_key(|t| {
+                            // Prefer the initial blank page.
+                            usize::from(
+                                t.get("url").and_then(serde_json::Value::as_str)
+                                    != Some("about:blank"),
+                            )
+                        })
+                        .and_then(|t| t.get("targetId").and_then(serde_json::Value::as_str))
+                        .map(str::to_string)
+                })
+                .ok_or_else(|| {
+                    JxError::new(ErrorKind::BrowserUnavailable, "browser has no page target")
+                })?;
+            self.attach_target(opts, &target_id)?;
+            return Ok(self.pages.last().expect("just pushed"));
+        }
+        let addr = self.process.addr().ok_or_else(|| {
+            JxError::new(
+                ErrorKind::BrowserUnavailable,
+                "browser has no DevTools address",
+            )
+        })?;
+        let targets = jx_cdp::http::list(addr, Duration::from_secs(5))?;
         // Prefer a blank page target; Chromium may already have one.
         let target = targets
             .iter()
@@ -394,11 +479,7 @@ impl Session {
             title: target.title.clone(),
             web_socket_debugger_url: target.web_socket_debugger_url.clone(),
         };
-        let conn = CdpConnection::connect_to_target(
-            &cdp_target,
-            self.process.addr(),
-            Duration::from_secs(5),
-        )?;
+        let conn = CdpConnection::connect_to_target(&cdp_target, addr, Duration::from_secs(5))?;
         let mut page = Page::new(
             target.id.clone(),
             conn,
@@ -426,7 +507,21 @@ impl Session {
                 "raw CDP endpoint is not available for context-mode sessions",
             ));
         }
-        let addr = self.process.addr();
+        if self.process.transport() == CdpTransport::Pipe {
+            // The raw CDP proxy forwards an external client's
+            // WebSocket to Chromium's DevTools socket. Pipe mode
+            // deliberately has no such socket; inventing one would
+            // undo the point of the transport.
+            return Err(JxError::permission_denied(
+                "raw CDP endpoint is not available in pipe transport mode (no DevTools TCP listener); use cdp_transport=tcp for Puppeteer/Playwright clients",
+            ));
+        }
+        let addr = self.process.addr().ok_or_else(|| {
+            JxError::new(
+                ErrorKind::BrowserUnavailable,
+                "browser has no DevTools address",
+            )
+        })?;
         let browser_ws = jx_cdp::http::version(addr, Duration::from_secs(5))?
             .web_socket_debugger_url
             .ok_or_else(|| {
@@ -443,7 +538,31 @@ impl Session {
     /// This Chromium's `/json/version` payload (for the
     /// Browserless-compatible discovery endpoint).
     pub fn devtools_version(&self) -> JxResult<jx_cdp::http::DevToolsVersion> {
-        jx_cdp::http::version(self.process.addr(), Duration::from_secs(5))
+        match self.process.addr() {
+            Some(addr) => jx_cdp::http::version(addr, Duration::from_secs(5)),
+            None => {
+                // Pipe mode: no /json/version; ask over CDP and map
+                // onto the same shape (no webSocketDebuggerUrl —
+                // there is no socket to point at).
+                let mut conn = self.browser_conn()?;
+                let result = conn.call("Browser.getVersion", serde_json::json!({}))?;
+                let get = |k: &str| {
+                    result
+                        .get(k)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                Ok(jx_cdp::http::DevToolsVersion {
+                    browser: get("product"),
+                    protocol_version: get("protocolVersion"),
+                    user_agent: get("userAgent"),
+                    v8_version: get("jsVersion"),
+                    webkit_version: String::new(),
+                    web_socket_debugger_url: None,
+                })
+            }
+        }
     }
 
     /// Enable/disable Fetch SSRF interception on every page we hold a
@@ -459,18 +578,7 @@ impl Session {
     /// Internal use only; external raw-CDP access goes through
     /// `cdp_browser_endpoint`, which refuses context-mode sessions.
     pub(crate) fn browser_conn(&self) -> JxResult<CdpConnection> {
-        let addr = self.process.addr();
-        let ws = jx_cdp::http::version(addr, Duration::from_secs(5))?
-            .web_socket_debugger_url
-            .ok_or_else(|| {
-                JxError::new(ErrorKind::Protocol, "browser has no webSocketDebuggerUrl")
-            })?;
-        let path = ws
-            .strip_prefix("ws://")
-            .and_then(|rest| rest.find('/').map(|i| &rest[i..]))
-            .ok_or_else(|| JxError::new(ErrorKind::Protocol, "unsupported browser ws url"))?
-            .to_string();
-        CdpConnection::connect(addr, &path, Duration::from_secs(5))
+        browser_conn_for(&self.process)
     }
 
     /// Allow or deny downloads browser-wide for this session. When allowed,
@@ -536,7 +644,7 @@ impl Session {
         }
         let created = browser_conn.call("Target.createTarget", params)?;
         drop(browser_conn);
-        if self.process.is_shared() {
+        if self.process.is_shared() || self.process.transport() == CdpTransport::Pipe {
             let target_id = created
                 .get("targetId")
                 .and_then(serde_json::Value::as_str)
@@ -831,6 +939,7 @@ impl Session {
             } else {
                 "process".into()
             },
+            transport: self.process.transport().as_str().into(),
             created_at_ms: self
                 .created_at
                 .elapsed()

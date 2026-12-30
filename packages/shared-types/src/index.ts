@@ -160,6 +160,8 @@ export interface SessionInfo {
   mode: BrowserMode;
   /** "process" (dedicated Chromium) or "context" (shared process). */
   isolation?: string;
+  /** "tcp" (loopback DevTools port) or "pipe" (no DevTools listener). */
+  transport?: string;
   created_at_ms: number;
   tabs: TabInfo[];
   suspended: boolean;

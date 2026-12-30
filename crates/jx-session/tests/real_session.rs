@@ -233,6 +233,7 @@ fn browser_with_warm(name: &str, warm_pool_size: usize) -> Option<Browser> {
         default_mode: jx_core::BrowserMode::Lightweight,
         headless_shell: None,
         extra_args: Vec::new(),
+        transport: jx_core::CdpTransport::Tcp,
     };
     Some(Browser::new(handle).expect("browser"))
 }
@@ -685,6 +686,15 @@ fn browser_custom(
     policy: NavigationPolicy,
     optimization: OptimizationConfig,
 ) -> Option<Browser> {
+    browser_custom_transport(name, policy, optimization, jx_core::CdpTransport::Tcp)
+}
+
+fn browser_custom_transport(
+    name: &str,
+    policy: NavigationPolicy,
+    optimization: OptimizationConfig,
+    transport: jx_core::CdpTransport,
+) -> Option<Browser> {
     let path = ensure_chromium()?;
     let binary = discover_chromium(Some(&path)).ok()?;
     let paths = PlatformPaths::new(
@@ -702,6 +712,7 @@ fn browser_custom(
         default_mode: jx_core::BrowserMode::Lightweight,
         headless_shell: None,
         extra_args: Vec::new(),
+        transport,
     };
     Some(Browser::new(handle).expect("browser"))
 }
@@ -2719,5 +2730,108 @@ fn recording_export_replay_and_frame_bundle() {
             .capture_frame_bundle(1000, 10_000, 60, 800, 600)
             .is_err());
     }
+    b.shutdown();
+}
+
+#[test]
+#[cfg(unix)]
+fn pipe_transport_session_end_to_end_and_context_mode() {
+    // Pipe mode: no DevTools TCP listener; navigate/snapshot/click,
+    // a second tab, raw-CDP refusal, and context mode on the shared
+    // pipe process must all work (or fail explicitly).
+    let policy = NavigationPolicy::new(NetworkPolicy {
+        block_private_addresses: false,
+        ..Default::default()
+    });
+    let Some(b) = browser_custom_transport(
+        "pipe",
+        policy,
+        OptimizationConfig {
+            max_concurrent_sessions: 4,
+            ..Default::default()
+        },
+        jx_core::CdpTransport::Pipe,
+    ) else {
+        return;
+    };
+    let base = serve(ROUTES);
+    {
+        let handle = b.new_session("agent-a").expect("pipe session");
+        let mut s = handle.lock().unwrap();
+        assert_eq!(s.process.addr(), None, "pipe mode has no DevTools port");
+        assert_eq!(s.info().transport, "pipe");
+        // Raw CDP endpoint needs the TCP socket pipe mode removes.
+        let err = s.cdp_browser_endpoint().unwrap_err();
+        assert!(
+            err.message.contains("pipe transport"),
+            "explicit pipe refusal: {}",
+            err.message
+        );
+        // devtools_version still answers, without a ws URL.
+        let version = s.devtools_version().unwrap();
+        assert!(version.browser.contains("Chrome"));
+        assert!(version.web_socket_debugger_url.is_none());
+        let page = s.active().expect("page");
+        page.goto(&format!("{base}/form")).expect("goto");
+        assert_eq!(page.title().unwrap(), "Form Page");
+        let elements = page
+            .get_interactive_elements(&InteractiveQuery::default())
+            .unwrap();
+        assert!(!elements.is_empty(), "snapshot over pipe");
+        page.fill(&Locator::css("#email"), "ada@example.com")
+            .unwrap();
+        page.click(&Locator::css("#submit")).unwrap();
+        let out = page
+            .evaluate("document.getElementById('out').innerText")
+            .unwrap();
+        assert_eq!(out.as_str(), Some("submitted:ada@example.com:free"));
+        // Second tab over the same pipe.
+        let mut opts = jx_session::SessionOptions::new(
+            "agent-a",
+            std::path::PathBuf::from("/bin/true"),
+            std::path::PathBuf::from("/tmp"),
+        );
+        opts.policy = NavigationPolicy::new(NetworkPolicy {
+            block_private_addresses: false,
+            ..Default::default()
+        });
+        s.new_page(&opts).expect("second tab over pipe");
+        assert_eq!(s.pages.len(), 2);
+        let page = s.active().expect("page");
+        page.goto(&format!("{base}/other")).expect("goto tab 2");
+        assert_eq!(page.title().unwrap(), "Other Page");
+    }
+    // Context mode over a shared pipe process: cookies stay isolated.
+    let mut pids = Vec::new();
+    for owner in ["agent-a", "agent-b"] {
+        let handle = b
+            .new_session_context(
+                owner,
+                jx_core::BrowserMode::Lightweight,
+                Permission::Interact,
+                None,
+                &[],
+                0,
+            )
+            .expect("pipe context session");
+        let mut s = handle.lock().unwrap();
+        assert_eq!(s.process.addr(), None);
+        assert_eq!(s.info().transport, "pipe");
+        pids.push(s.process.pid());
+        let page = s.active().expect("page");
+        page.goto(&format!("{base}/form")).expect("goto");
+        if owner == "agent-a" {
+            page.evaluate("document.cookie = 'who=a; path=/'; 'ok'")
+                .unwrap();
+        } else {
+            let cookie = page.evaluate("document.cookie").unwrap();
+            assert_eq!(
+                cookie.as_str(),
+                Some(""),
+                "context cookies isolated over pipe"
+            );
+        }
+    }
+    assert_eq!(pids[0], pids[1], "contexts share the pipe process");
     b.shutdown();
 }

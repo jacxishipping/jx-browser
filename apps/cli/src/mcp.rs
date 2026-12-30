@@ -1907,6 +1907,7 @@ mod tests {
             default_mode: jx_core::BrowserMode::Lightweight,
             headless_shell: None,
             extra_args: Vec::new(),
+            transport: jx_core::CdpTransport::Tcp,
         };
         Browser::new(handle).unwrap()
     }

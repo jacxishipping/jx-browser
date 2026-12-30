@@ -51,6 +51,7 @@ fn browser(name: &str) -> Option<Browser> {
         default_mode: jx_core::BrowserMode::Lightweight,
         headless_shell: None,
         extra_args: Vec::new(),
+        transport: jx_core::CdpTransport::Tcp,
     };
     let _ = LaunchOptions::default();
     Some(Browser::new(handle).expect("browser"))
