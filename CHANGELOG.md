@@ -7,6 +7,53 @@ workspace and both SDKs; bump them together (workspace `Cargo.toml`,
 
 ## [Unreleased]
 
+Wave-5 agent feature pass (four parallel branches, MCP tools 78 → 81):
+
+- Distribution: `install.sh` / `install.ps1` download the latest or
+  a pinned release binary and verify it against the release
+  `SHA256SUMS`, failing closed on missing sums/entry or mismatch,
+  installing without sudo/admin; unsupported platforms error
+  explicitly. The release workflow now generates a CycloneDX 1.5
+  SBOM from `Cargo.lock` (`scripts/generate-sbom.py`, no new
+  dependencies) into the artifacts before checksumming, so the
+  SBOM is covered by `SHA256SUMS`, and attests build provenance
+  for all artifacts. Residuals: attestation is `continue-on-error`
+  with a loud warning step — OIDC/attestations support is unproven
+  on the release runner until a real release run exercises it
+  (verify with `gh attestation verify`); `install.ps1` is
+  fixture-reviewed but not executed on a Windows host.
+- Structured extraction: `browser_extract` (+ REST `POST /extract`,
+  SDK `extract()`, `frame_id`) evaluates a declarative field
+  schema (text/number/bool/url/attr/html/table/object/list,
+  required, multiple, `max_items`) with a fixed in-page program —
+  READ permission, no arbitrary JS, locators pierce open shadow
+  roots, per-field errors with JSON paths never fail the call,
+  password values never extracted, `url` rejects
+  script/data/file schemes. Counted as snapshot bytes for usage
+  accounting and quotas. Residual: the result-size cap fails
+  closed (explicit error) rather than truncating.
+- Real-site corpus + snapshot performance: loopback corpus
+  fixtures (SPA re-render, infinite scroll, cookie wall, heavy
+  DOM, shadow+iframe, tables/forms) with snapshot/locator/action
+  and payload-bound assertions, plus an ignored `corpus_perf`
+  timing harness. Snapshot script does one composed-tree
+  traversal with a read-only visibility phase, per-parent
+  nth-of-type caching, and null fields omitted from the CDP
+  payload; heavy fixture (5000 interactive, 2000 cap) snapshot
+  p50 2102 ms → ~254 ms, compact 2266 ms → ~241 ms (release,
+  loaded host; `docs/benchmarks.md`). Residuals: the corpus is
+  simulated, not recorded real sites; the locator scan remains
+  the next hot path on very large pages.
+- Server hardening: per-principal rate limits, live config reload
+  (`browser_reload_config` + REST) for scoped-token
+  rotation/revocation (revoked principals' sessions are closed),
+  rate limits, trusted proxies, audit and quotas — applied
+  atomically, a broken edit changes nothing; a content-free audit
+  log (`browser_get_audit_log` + REST) covering gated REST and
+  MCP calls including `browser_extract`. Residuals: rotating the
+  operator token still requires a restart; raw-CDP connections
+  are rate-limited at connect, not per CDP message.
+
 Wave-4 agent feature pass (four parallel branches, MCP tools 70 → 78):
 
 - Shadow DOM: snapshots (compact/interactive), every locator
