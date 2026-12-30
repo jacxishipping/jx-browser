@@ -1395,7 +1395,7 @@ fn hardening_rate_limit_audit_and_live_revocation() {
         session_ttl_seconds: None,
         max_actions_per_session: None,
         max_snapshot_bytes_per_session: None,
-        rate_limit_per_minute: burst.map(|_| 60),
+        rate_limit_per_minute: burst.map(|_| 20),
         rate_limit_burst: burst,
     };
     let mut cfg = jx_core::BrowserConfig {
@@ -1424,8 +1424,9 @@ fn hardening_rate_limit_audit_and_live_revocation() {
     // Operator has its own bucket and is unaffected.
     let (status, _) = request(addr, "GET", "/v1/status", Some(TOKEN), None);
     assert_eq!(status, 200);
-    // Recovery: 60/min refills one token per second.
-    std::thread::sleep(Duration::from_millis(1100));
+    // Recovery: 20/min refills one token per 3s (margin for slow runners:
+    // the burst sequence above must finish well inside one refill).
+    std::thread::sleep(Duration::from_millis(3200));
     let (status, _) = request(addr, "GET", "/v1/status", Some("a-secret-v1"), None);
     assert_eq!(status, 200, "bucket refilled");
 
@@ -1518,7 +1519,7 @@ fn hardening_rate_limit_audit_and_live_revocation() {
     let (status, body) = request(addr, "GET", "/v1/sessions", Some(TOKEN), None);
     assert_eq!(status, 200);
     assert!(!body.contains(&b_session), "revoked session closed: {body}");
-    std::thread::sleep(Duration::from_millis(1100));
+    std::thread::sleep(Duration::from_millis(3200));
     let (status, _) = request(addr, "GET", "/v1/status", Some("a-secret-v2"), None);
     assert_eq!(status, 200, "rotated-in token works");
 
@@ -1532,7 +1533,7 @@ fn hardening_rate_limit_audit_and_live_revocation() {
         Some("{}"),
     );
     assert_eq!(status, 409, "{body}");
-    std::thread::sleep(Duration::from_millis(1100));
+    std::thread::sleep(Duration::from_millis(3200));
     let (status, _) = request(addr, "GET", "/v1/status", Some("a-secret-v2"), None);
     assert_eq!(status, 200, "previous configuration kept after bad reload");
 

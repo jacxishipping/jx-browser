@@ -110,7 +110,9 @@ try {
     Copy-Item -Path $BinSrc -Destination $Dest -Force
 
     Write-Host "Installed $Dest"
-    & $Dest --version
+    # Version probe is informational: a nonzero exit (or a host that
+    # turns native failures into errors) must not fail the install.
+    try { & $Dest --version } catch { Write-Host '(version probe failed)' }
 
     $pathDirs = $env:Path -split ';'
     if ($pathDirs -notcontains $InstallDir) {

@@ -136,7 +136,7 @@ jobs:
           # GNU timeout is absent on macOS runners; job timeout still caps.
           TIMEOUT="$(command -v timeout || command -v gtimeout || true)"
           ${TIMEOUT:+$TIMEOUT -k 10s 1200} cargo test --workspace -- --test-threads=2 2>&1 | tee /tmp/cargo-test.log || {
-            { grep -E "FAILED|panicked at" -B 2 -A 10 /tmp/cargo-test.log | head -60; echo ---tail---; tail -30 /tmp/cargo-test.log; } |
+            { grep -E "panicked at|assertion" -A 8 /tmp/cargo-test.log | head -60; echo ---failed---; grep -E "FAILED" /tmp/cargo-test.log | head -20; echo ---tail---; tail -20 /tmp/cargo-test.log; } |
               while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           }

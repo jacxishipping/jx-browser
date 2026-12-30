@@ -26,7 +26,7 @@ function Ok([string]$Name) {
 }
 function Fail([string]$Name) {
     Write-Host "FAIL - $Name" -ForegroundColor Red
-    if ($env:GITHUB_ACTIONS) { Write-Host "::error::test-install.ps1: $Name" }
+    if ($env:GITHUB_ACTIONS) { Write-Host "::error file=scripts/test-install.ps1::$Name" }
     exit 1
 }
 
