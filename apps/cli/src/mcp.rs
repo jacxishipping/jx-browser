@@ -32,7 +32,8 @@ fn spawn_stdin_reader() -> std::sync::mpsc::Receiver<StdinEvent> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<StdinEvent>(64);
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
-        let mut reader = std::io::BufReader::new(stdin.lock());
+        // StdinLock is already buffered (clippy::bufreader_stdin).
+        let mut reader = stdin.lock();
         loop {
             let mut buf: Vec<u8> = Vec::new();
             let mut oversized = false;
