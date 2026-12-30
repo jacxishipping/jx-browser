@@ -56,7 +56,8 @@ real Chromium on Linux (see `CHANGELOG.md`):
 | Human-in-the-loop takeover: agent requests help (captcha/login/2FA), operator drives the page in the authenticated viewer (mouse/keyboard), marks done, agent resumes; audit without input content; agent cannot self-approve | Implemented, integration-tested |
 | Popups (`target=_blank`/`window.open`) captured with opener, SSRF-intercepted before first navigation, adopted as tabs or auto-closed by policy; tab focus + lifecycle events; browser permissions API (grant/deny/reset per origin, ADMIN) | Implemented, integration-tested |
 | Release workflow, Docker image (GHCR), `install --download` | Implemented; releases published by the workflow |
-| Desktop UI, installers | Not built yet (see `ROADMAP.md`) |
+| Install scripts (`install.sh`/`install.ps1`, SHA256SUMS-verified, fail-closed), CycloneDX SBOM + build-provenance attestation in releases | Implemented; install.sh fixture-tested (`scripts/test-install.sh`), attestation first exercised on the next tag |
+| Desktop UI, packaged installers (msi/pkg) | Not built yet (see `ROADMAP.md`) |
 
 Windows and macOS support is written behind the platform abstraction but has
 not been executed on those hosts yet; only Linux x64 has been tested.
@@ -97,17 +98,41 @@ stderr logging. `jx-browser doctor` checks the host end to end.
 
 ## Install
 
+Linux/macOS (installs the latest release to `~/.local/bin`, no sudo;
+the download is verified against the release `SHA256SUMS` and the
+install aborts on any mismatch):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jacxishipping/jx-browser/master/install.sh | sh
+# pinned version / custom dir:
+curl -fsSL https://raw.githubusercontent.com/jacxishipping/jx-browser/master/install.sh \
+  | sh -s -- --version v0.5.0 --install-dir "$HOME/bin"
+```
+
+Windows PowerShell (installs to `%LOCALAPPDATA%\Programs\jx-browser`,
+same checksum verification):
+
+```powershell
+irm https://raw.githubusercontent.com/jacxishipping/jx-browser/master/install.ps1 | iex
+```
+
 Release binaries for Linux x86_64 (musl), macOS arm64/x86_64 and
 Windows x86_64 are attached to each
 [GitHub release](https://github.com/jacxishipping/jx-browser/releases)
-with `SHA256SUMS`, alongside the TypeScript SDK tarball and Python
-wheel/sdist. JX Browser drives your Chromium — it bundles none:
+with `SHA256SUMS` and a CycloneDX SBOM (`jx-browser-v<version>.cdx.json`,
+generated from `Cargo.lock`), alongside the TypeScript SDK tarball and
+Python wheel/sdist. Build provenance is attested in the release
+workflow; verify a downloaded artifact with
+`gh attestation verify <file> --repo jacxishipping/jx-browser`.
+Manual install:
 
 ```bash
 tar -xzf jx-browser-v<version>-x86_64-unknown-linux-musl.tar.gz
 ./jx-browser-v<version>-x86_64-unknown-linux-musl/jx-browser install --download
 ./jx-browser-v<version>-x86_64-unknown-linux-musl/jx-browser doctor
 ```
+
+JX Browser drives your Chromium — it bundles none.
 
 `install --download` fetches the pinned Chrome for Testing build
 (full + headless shell) into `JX_BROWSER_HOME`; it is explicit
