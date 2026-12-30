@@ -1218,6 +1218,9 @@ impl Session {
             );
             page.evaluate(&setup)?;
             let copied = super::actions::press_key(&mut page.conn, copy_chord());
+            // Let the renderer apply the shortcut before removing the
+            // scratch element (macOS clipboard sync lags the key event).
+            std::thread::sleep(std::time::Duration::from_millis(200));
             let _ = page.evaluate(
                 "(() => { if (window.__jxClipTa) { window.__jxClipTa.remove(); delete window.__jxClipTa; } })()",
             );
@@ -1259,6 +1262,7 @@ impl Session {
                 "(() => { const ta = document.createElement('textarea'); ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta); ta.focus(); window.__jxClipTa = ta; })()",
             )?;
             let pasted = super::actions::press_key(&mut page.conn, paste_chord());
+            std::thread::sleep(std::time::Duration::from_millis(200));
             let read_back = page.evaluate(&format!(
                 "(() => {{ const ta = window.__jxClipTa; const t = ta ? ta.value : ''; if (ta) {{ ta.remove(); delete window.__jxClipTa; }} return {{ ok: true, text: t.slice(0, {MAX_CLIPBOARD_CHARS}), chars: t.length }}; }})()"
             ));
