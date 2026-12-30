@@ -1217,7 +1217,7 @@ impl Session {
                 serde_json::to_string(text)?
             );
             page.evaluate(&setup)?;
-            let copied = super::actions::press_key(&mut page.conn, "Control+C");
+            let copied = super::actions::press_key(&mut page.conn, copy_chord());
             let _ = page.evaluate(
                 "(() => { if (window.__jxClipTa) { window.__jxClipTa.remove(); delete window.__jxClipTa; } })()",
             );
@@ -1258,7 +1258,7 @@ impl Session {
             page.evaluate(
                 "(() => { const ta = document.createElement('textarea'); ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta); ta.focus(); window.__jxClipTa = ta; })()",
             )?;
-            let pasted = super::actions::press_key(&mut page.conn, "Control+V");
+            let pasted = super::actions::press_key(&mut page.conn, paste_chord());
             let read_back = page.evaluate(&format!(
                 "(() => {{ const ta = window.__jxClipTa; const t = ta ? ta.value : ''; if (ta) {{ ta.remove(); delete window.__jxClipTa; }} return {{ ok: true, text: t.slice(0, {MAX_CLIPBOARD_CHARS}), chars: t.length }}; }})()"
             ));
@@ -1290,6 +1290,25 @@ impl Session {
             "chars": chars,
             "truncated": chars as usize > MAX_CLIPBOARD_CHARS,
         }))
+    }
+}
+
+/// Copy/paste shortcut for the host Chromium runs on: macOS uses
+/// Cmd, other platforms Ctrl. The fallback key event must match the
+/// browser's own shortcut or it silently does nothing.
+fn copy_chord() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Meta+C"
+    } else {
+        "Control+C"
+    }
+}
+
+fn paste_chord() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Meta+V"
+    } else {
+        "Control+V"
     }
 }
 

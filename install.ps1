@@ -113,6 +113,7 @@ try {
     # Version probe is informational: a nonzero exit (or a host that
     # turns native failures into errors) must not fail the install.
     try { & $Dest --version } catch { Write-Host '(version probe failed)' }
+    $global:LASTEXITCODE = 0
 
     $pathDirs = $env:Path -split ';'
     if ($pathDirs -notcontains $InstallDir) {

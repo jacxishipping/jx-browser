@@ -309,8 +309,10 @@ jobs:
       - name: install.ps1 fixture test
         shell: pwsh
         run: |
+          Write-Host "::notice::install-windows fixture starting"
           try {
             ./scripts/test-install.ps1
+            Write-Host "::notice::install-windows fixture exit=$LASTEXITCODE"
           } catch {
             Write-Host "::error::test-install.ps1 threw: $($_.Exception.Message)"
             Write-Host "::error::$($_.ScriptStackTrace -replace "`n", ' | ')"

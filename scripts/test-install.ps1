@@ -117,6 +117,7 @@ try {
     Ok 'missing SHA256SUMS entry installs nothing'
 
     Write-Host "PASS: $Pass checks"
+    if ($env:GITHUB_ACTIONS) { Write-Host "::notice::test-install.ps1 passed $Pass checks" }
 } finally {
     if ($Server -and -not $Server.HasExited) {
         Stop-Process -Id $Server.Id -Force -ErrorAction SilentlyContinue
