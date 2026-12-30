@@ -99,6 +99,8 @@ fn start_server_tokens(
         shutdown: Some(shutdown.clone()),
         cdp_endpoint_enabled: false,
         api_tokens,
+        config: None,
+        config_path: None,
     };
     std::thread::spawn(move || {
         let _ = serve_on(b, listener, cfg);
@@ -117,6 +119,8 @@ fn start_server_cdp(b: Browser, token: Option<&str>, cdp: bool) -> ServerHandle 
         shutdown: Some(shutdown.clone()),
         cdp_endpoint_enabled: cdp,
         api_tokens: Vec::new(),
+        config: None,
+        config_path: None,
     };
     std::thread::spawn(move || {
         let _ = serve_on(b, listener, cfg);
@@ -735,6 +739,8 @@ fn scoped_token_is_confined() {
         session_ttl_seconds: Some(600),
         max_actions_per_session: None,
         max_snapshot_bytes_per_session: None,
+        rate_limit_per_minute: None,
+        rate_limit_burst: None,
     };
     let server = start_server_tokens(b, Some(TOKEN), vec![scoped]);
     let addr = server.addr;
@@ -940,6 +946,8 @@ fn usage_accounting_quotas_and_owner_metrics() {
         session_ttl_seconds: None,
         max_actions_per_session: Some(10),
         max_snapshot_bytes_per_session: Some(10),
+        rate_limit_per_minute: None,
+        rate_limit_burst: None,
     };
     let token_b = jx_core::ApiTokenConfig {
         name: "agent-b".into(),
@@ -950,6 +958,8 @@ fn usage_accounting_quotas_and_owner_metrics() {
         session_ttl_seconds: None,
         max_actions_per_session: Some(3),
         max_snapshot_bytes_per_session: None,
+        rate_limit_per_minute: None,
+        rate_limit_burst: None,
     };
     let server = start_server_tokens(b, Some(TOKEN), vec![token_a, token_b]);
     let addr = server.addr;
@@ -1098,6 +1108,8 @@ fn human_takeover_flow() {
         session_ttl_seconds: Some(600),
         max_actions_per_session: None,
         max_snapshot_bytes_per_session: None,
+        rate_limit_per_minute: None,
+        rate_limit_burst: None,
     };
     let server = start_server_tokens(b, Some(TOKEN), vec![scoped]);
     let addr = server.addr;
@@ -1296,4 +1308,267 @@ fn human_takeover_flow() {
         None,
     );
     assert_eq!(status, 200);
+}
+
+/// Start a server with a full config + config file (hardening state
+/// installed from it, reload reads the file).
+fn start_server_config(
+    b: Browser,
+    token: Option<&str>,
+    config: jx_core::BrowserConfig,
+    config_path: std::path::PathBuf,
+) -> ServerHandle {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cfg = ServerConfig {
+        addr,
+        token: token.map(str::to_string),
+        shutdown: Some(shutdown.clone()),
+        cdp_endpoint_enabled: false,
+        api_tokens: Vec::new(),
+        config: Some(config),
+        config_path: Some(config_path),
+    };
+    std::thread::spawn(move || {
+        let _ = serve_on(b, listener, cfg);
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    ServerHandle { addr, shutdown }
+}
+
+/// One HTTP exchange with extra headers; returns (status, raw response).
+fn request_headers(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    extra_headers: &str,
+    body: Option<&str>,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    let body = body.unwrap_or("");
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}{extra_headers}\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    (status, text)
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "session info CDP round trip hangs on Windows"
+)]
+fn hardening_rate_limit_audit_and_live_revocation() {
+    let Some(b) = browser("hardening") else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("jx-hardening-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_path = dir.join("jx-browser.json");
+
+    let token = |name: &str, secret: &str, burst: Option<u64>| jx_core::ApiTokenConfig {
+        name: name.into(),
+        token_sha256: jx_api::auth::sha256_hex(secret.as_bytes()),
+        permission: "READ".into(),
+        max_sessions: Some(2),
+        allowed_domains: vec![],
+        session_ttl_seconds: None,
+        max_actions_per_session: None,
+        max_snapshot_bytes_per_session: None,
+        rate_limit_per_minute: burst.map(|_| 60),
+        rate_limit_burst: burst,
+    };
+    let mut cfg = jx_core::BrowserConfig {
+        api_tokens: vec![
+            token("agent-a", "a-secret-v1", Some(2)),
+            token("agent-b", "b-secret", None),
+        ],
+        trusted_proxies: vec!["127.0.0.1".into()],
+        ..Default::default()
+    };
+    cfg.rate_limit.auth_failures_per_minute = 600;
+    cfg.rate_limit.auth_failure_burst = 2;
+    std::fs::write(&config_path, serde_json::to_string(&cfg).unwrap()).unwrap();
+    let server = start_server_config(b, Some(TOKEN), cfg.clone(), config_path.clone());
+    let addr = server.addr;
+
+    // Per-principal bucket: burst 2, then explicit 429 + Retry-After.
+    for _ in 0..2 {
+        let (status, _) = request(addr, "GET", "/v1/status", Some("a-secret-v1"), None);
+        assert_eq!(status, 200);
+    }
+    let (status, raw) = request_headers(addr, "GET", "/v1/status", Some("a-secret-v1"), "", None);
+    assert_eq!(status, 429, "{raw}");
+    assert!(raw.contains("Retry-After:"), "{raw}");
+    assert!(raw.contains("retry_after_ms"), "{raw}");
+    // Operator has its own bucket and is unaffected.
+    let (status, _) = request(addr, "GET", "/v1/status", Some(TOKEN), None);
+    assert_eq!(status, 200);
+    // Recovery: 60/min refills one token per second.
+    std::thread::sleep(Duration::from_millis(1100));
+    let (status, _) = request(addr, "GET", "/v1/status", Some("a-secret-v1"), None);
+    assert_eq!(status, 200, "bucket refilled");
+
+    // Failed-auth brake: burst 2 failures answer 403, then 429.
+    for _ in 0..2 {
+        let (status, _) = request(addr, "GET", "/v1/status", Some("wrong-secret"), None);
+        assert_eq!(status, 403);
+    }
+    let (status, raw) = request_headers(addr, "GET", "/v1/status", Some("wrong-secret"), "", None);
+    assert_eq!(status, 429, "{raw}");
+
+    // Audit: operator reads it; entries name principals/outcomes and
+    // carry no secrets, digests, or raw query strings.
+    let (status, body) = request(addr, "GET", "/v1/admin/audit?limit=100", Some(TOKEN), None);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"principal\":\"agent-a\""), "{body}");
+    assert!(body.contains("\"principal\":\"anonymous\""), "{body}");
+    assert!(body.contains("\"outcome\":\"rate_limited\""), "{body}");
+    assert!(body.contains("\"route\":\"/v1/status\""), "{body}");
+    for secret in ["a-secret-v1", "b-secret", "wrong-secret", TOKEN] {
+        assert!(!body.contains(secret), "audit leaked {secret}");
+    }
+    assert!(
+        !body.contains(&jx_api::auth::sha256_hex(b"a-secret-v1")),
+        "audit leaked a digest"
+    );
+    // Scoped non-ADMIN token cannot read the audit log or reload.
+    let (status, _) = request(addr, "GET", "/v1/admin/audit", Some("b-secret"), None);
+    assert_eq!(status, 403);
+    let (status, _) = request(
+        addr,
+        "POST",
+        "/v1/admin/reload-config",
+        Some("b-secret"),
+        Some("{}"),
+    );
+    assert_eq!(status, 403);
+
+    // Metrics expose the hardening counters.
+    let (status, body) = request(addr, "GET", "/metrics", Some(TOKEN), None);
+    assert_eq!(status, 200);
+    assert!(
+        body.contains("jx_rate_limited_total{scope=\"principal\"}"),
+        "{body}"
+    );
+    assert!(
+        body.contains("jx_rate_limited_total{scope=\"auth\"}"),
+        "{body}"
+    );
+    assert!(body.contains("jx_audit_entries"), "{body}");
+
+    // agent-b opens a session; then the config file revokes agent-b
+    // and rotates agent-a's credential.
+    let (status, body) = request(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some("b-secret"),
+        Some(r#"{"permission":"READ"}"#),
+    );
+    assert_eq!(status, 201, "{body}");
+    let b_session = body
+        .split("\"id\":\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("session id")
+        .to_string();
+
+    cfg.api_tokens = vec![token("agent-a", "a-secret-v2", Some(2))];
+    std::fs::write(&config_path, serde_json::to_string(&cfg).unwrap()).unwrap();
+    let (status, body) = request(
+        addr,
+        "POST",
+        "/v1/admin/reload-config",
+        Some(TOKEN),
+        Some("{}"),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"revoked\":[\"agent-b\"]"), "{body}");
+    assert!(body.contains("\"rotated\":[\"agent-a\"]"), "{body}");
+    assert!(body.contains("\"sessions_closed\":1"), "{body}");
+
+    // Revocation/rotation are live: old credentials die, new works,
+    // revoked principal's session is gone.
+    std::thread::sleep(Duration::from_millis(300));
+    let (status, _) = request(addr, "GET", "/v1/status", Some("b-secret"), None);
+    assert_eq!(status, 403, "revoked token rejected");
+    let (status, _) = request(addr, "GET", "/v1/status", Some("a-secret-v1"), None);
+    assert_eq!(status, 403, "rotated-out token rejected");
+    let (status, body) = request(addr, "GET", "/v1/sessions", Some(TOKEN), None);
+    assert_eq!(status, 200);
+    assert!(!body.contains(&b_session), "revoked session closed: {body}");
+    std::thread::sleep(Duration::from_millis(1100));
+    let (status, _) = request(addr, "GET", "/v1/status", Some("a-secret-v2"), None);
+    assert_eq!(status, 200, "rotated-in token works");
+
+    // Broken edit: reload conflicts and the live config is kept.
+    std::fs::write(&config_path, "{not json").unwrap();
+    let (status, body) = request(
+        addr,
+        "POST",
+        "/v1/admin/reload-config",
+        Some(TOKEN),
+        Some("{}"),
+    );
+    assert_eq!(status, 409, "{body}");
+    std::thread::sleep(Duration::from_millis(1100));
+    let (status, _) = request(addr, "GET", "/v1/status", Some("a-secret-v2"), None);
+    assert_eq!(status, 200, "previous configuration kept after bad reload");
+
+    // Trusted-proxy HTTPS guard, enabled by reload: a trusted peer
+    // reporting plain http is refused; https passes; no header
+    // (direct local call) passes.
+    cfg.require_forwarded_https = true;
+    std::fs::write(&config_path, serde_json::to_string(&cfg).unwrap()).unwrap();
+    let (status, _) = request(
+        addr,
+        "POST",
+        "/v1/admin/reload-config",
+        Some(TOKEN),
+        Some("{}"),
+    );
+    assert_eq!(status, 200);
+    let (status, _) = request_headers(
+        addr,
+        "GET",
+        "/v1/status",
+        Some(TOKEN),
+        "X-Forwarded-Proto: http\r\nX-Forwarded-For: 203.0.113.7\r\n",
+        None,
+    );
+    assert_eq!(status, 403, "forwarded http refused");
+    let (status, _) = request_headers(
+        addr,
+        "GET",
+        "/v1/status",
+        Some(TOKEN),
+        "X-Forwarded-Proto: https\r\nX-Forwarded-For: 203.0.113.7\r\n",
+        None,
+    );
+    assert_eq!(status, 200, "forwarded https passes");
+    let (status, _) = request(addr, "GET", "/v1/status", Some(TOKEN), None);
+    assert_eq!(status, 200, "direct local call unaffected");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

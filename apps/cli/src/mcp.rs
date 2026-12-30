@@ -89,6 +89,16 @@ pub fn tools() -> Vec<ToolDef> {
             input_schema: obj(json!({ "checkpoint_id": { "type": "string" }, "owner": { "type": "string" } }), &["checkpoint_id"]),
         },
         ToolDef {
+            name: "browser_get_audit_log",
+            description: "Read the content-free audit log (who/what/when/outcome for REST and MCP calls; never bodies, headers, tokens, typed text or raw URLs). Operator surface: the MCP caller is the local operator. limit 1..1000 (default 100), since_seq pages forward.",
+            input_schema: obj(json!({ "limit": { "type": "integer", "minimum": 1, "maximum": 1000 }, "since_seq": { "type": "integer", "minimum": 0 } }), &[]),
+        },
+        ToolDef {
+            name: "browser_reload_config",
+            description: "Live-reload the startup config file (JX_BROWSER_CONFIG) without restarting: scoped tokens (rotation/revocation — revoked principals' sessions are closed), rate limits, trusted proxies, audit and usage quotas apply atomically; a broken edit changes nothing. Sections needing restart are reported. Operator surface.",
+            input_schema: obj(json!({}), &[]),
+        },
+        ToolDef {
             name: "browser_close",
             description: "Close a session and shut down its browser process.",
             input_schema: obj(json!({ "session_id": sid }), &["session_id"]),
@@ -606,7 +616,28 @@ fn cookie_schema() -> Value {
 
 /// Handle one `tools/call` request. Returns (content blocks, is_error).
 pub fn call_tool(browser: &Browser, name: &str, args: &Value) -> (Vec<Value>, bool) {
+    let started = std::time::Instant::now();
     let result = call_tool_inner(browser, name, args);
+    // Content-free audit: tool name + session id + outcome only.
+    // Arguments (URLs, typed text, expressions) never recorded.
+    {
+        let (status, outcome) = match &result {
+            Ok(_) => (200, "ok"),
+            Err(e) if e.kind == jx_core::ErrorKind::PermissionDenied => (403, "denied"),
+            Err(_) => (500, "error"),
+        };
+        browser.audit().record(
+            "mcp",
+            "operator",
+            name,
+            name,
+            status,
+            outcome,
+            args.get("session_id").and_then(Value::as_str),
+            None,
+            started.elapsed(),
+        );
+    }
     // Usage accounting: returned-payload bytes by class + errors.
     // Action counting/quota gating happens in Browser::get; this
     // wrapper only knows the outcome and payload size. Sizes only.
@@ -884,6 +915,31 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
                 Ok(json_text(&report))
             }
         };
+    }
+
+    // Operator hardening surface: no session involved. The MCP
+    // caller is the local operator (stdio trust boundary); the REST
+    // equivalents require operator/ADMIN credentials.
+    if name == "browser_get_audit_log" {
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(100)
+            .clamp(1, 1000) as usize;
+        let since = args.get("since_seq").and_then(Value::as_u64).unwrap_or(0);
+        let entries = browser.audit().entries(since, limit);
+        let (held, dropped, file_errors, next_seq) = browser.audit().stats();
+        return Ok(json_text(&json!({
+            "entries": entries,
+            "held": held,
+            "dropped": dropped,
+            "file_errors": file_errors,
+            "next_seq": next_seq,
+        })));
+    }
+    if name == "browser_reload_config" {
+        let report = browser.reload_config()?;
+        return Ok(json_text(&serde_json::to_value(report)?));
     }
 
     let session_id_str = require_str(args, "session_id")?;
@@ -2045,6 +2101,8 @@ pub struct ViewerConfig {
     pub token: Option<String>,
     pub api_tokens: Vec<jx_core::ApiTokenConfig>,
     pub cdp_endpoint_enabled: bool,
+    pub config: Option<jx_core::BrowserConfig>,
+    pub config_path: Option<std::path::PathBuf>,
 }
 
 pub fn serve_stdio(viewer: Option<ViewerConfig>) -> JxResult<()> {
@@ -2068,6 +2126,8 @@ pub fn serve_stdio(viewer: Option<ViewerConfig>) -> JxResult<()> {
                 shutdown: Some(shutdown),
                 cdp_endpoint_enabled: viewer.cdp_endpoint_enabled,
                 api_tokens: viewer.api_tokens,
+                config: viewer.config,
+                config_path: viewer.config_path,
             };
             if let Err(e) = jx_api::serve_on(shared, listener, cfg) {
                 jx_core::log::error("jx-mcp", &format!("viewer server ended: {e}"));
@@ -2281,6 +2341,8 @@ mod tests {
             "browser_list_checkpoints",
             "browser_restore_checkpoint",
             "browser_delete_checkpoint",
+            "browser_get_audit_log",
+            "browser_reload_config",
         ] {
             assert!(names.contains(&required), "missing tool {required}");
         }

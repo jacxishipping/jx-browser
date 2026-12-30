@@ -62,6 +62,10 @@ pub struct Request {
     /// Header map with lowercased names.
     pub headers: BTreeMap<String, String>,
     pub body: Vec<u8>,
+    /// Direct TCP peer, set by the server after parsing (never from
+    /// headers). Forwarded headers are only believed from trusted
+    /// proxies; see `jx_core::hardening::client_ip`.
+    pub remote: Option<std::net::SocketAddr>,
 }
 
 impl Request {
@@ -153,6 +157,7 @@ impl Request {
             query_string,
             headers,
             body,
+            remote: None,
         }))
     }
 

@@ -159,6 +159,8 @@ Declarative schema in, typed JSON out — no arbitrary JS (that stays
 | `browser_request_human` | INTERACT | `session_id`, `reason` (`captcha`/`login`/`2fa`/`other`), `message?` (≤500 chars), `timeout_ms?` (≤1800000, default 300000) |
 | `browser_wait_for_human` | READ | `session_id`, `timeout_ms?` (bounds this wait only; returns still-awaiting state) |
 | `browser_get_takeover` | READ | `session_id` (state + audit: who/when/reason/outcome/input count, never content) |
+| `browser_get_audit_log` | operator | `limit?`, `since_seq?` (content-free audit: who/what/when/outcome) |
+| `browser_reload_config` | operator | live-reload config file: token rotation/revocation, rate limits, trusted proxies, audit, quotas |
 
 Popups are paused by a browser-level watcher before their first
 navigation, armed with the same Fetch SSRF policy + route rules as

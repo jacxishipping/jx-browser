@@ -133,6 +133,15 @@ fn load_config() -> JxResult<BrowserConfig> {
     Ok(load_config_with_source()?.0)
 }
 
+/// The explicit config file path, if one was given. Live reload
+/// re-reads exactly this file.
+fn config_path() -> Option<PathBuf> {
+    std::env::var("JX_BROWSER_CONFIG")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Load configuration and report where it came from.
 ///
 /// Only an explicit `$JX_BROWSER_CONFIG` is read. A `jx-browser.json` in
@@ -232,6 +241,8 @@ fn run(args: &[String]) -> JxResult<ExitCode> {
                             token,
                             api_tokens: cfg.api_tokens.clone(),
                             cdp_endpoint_enabled: cfg.cdp_endpoint_enabled,
+                            config: Some(cfg.clone()),
+                            config_path: config_path(),
                         })
                     }
                     None => None,
@@ -783,8 +794,10 @@ fn make_browser(cfg: &BrowserConfig) -> JxResult<jx_session::Browser> {
         extra_args: cfg.extra_args.clone(),
         transport: cfg.cdp_transport,
     };
-    let browser = jx_session::Browser::new(handle)?;
-    browser.set_default_quota(cfg.usage_quota());
+    let mut browser = jx_session::Browser::new(handle)?;
+    // Hardening state (tokens, rate limits, audit, trusted proxies)
+    // bound to the config file for live reload/rotation.
+    browser.set_live_auth(cfg, config_path());
     Ok(browser)
 }
 
@@ -862,6 +875,7 @@ fn serve(args: &[String]) -> JxResult<ExitCode> {
     install_shutdown_handlers();
     let cdp_endpoint_enabled = cfg.cdp_endpoint_enabled;
     let api_tokens = cfg.api_tokens.clone();
+    let full_config = cfg.clone();
     let browser = make_browser(&cfg)?;
     jx_api::serve(
         browser,
@@ -871,6 +885,8 @@ fn serve(args: &[String]) -> JxResult<ExitCode> {
             shutdown: None,
             cdp_endpoint_enabled,
             api_tokens,
+            config: Some(full_config),
+            config_path: config_path(),
         },
     )
     .map(|_| ExitCode::SUCCESS)

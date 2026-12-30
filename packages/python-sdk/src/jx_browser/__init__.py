@@ -292,6 +292,21 @@ class JXBrowser:
             args["owner"] = owner
         return _json_of(self._client.call_tool("browser_delete_checkpoint", args))
 
+    def audit_log(self, limit: int = 100, since_seq: int = 0) -> dict[str, Any]:
+        """Content-free audit log (operator surface): who/what/when/
+        outcome for REST and MCP calls. ``since_seq`` pages forward."""
+        return _json_of(
+            self._client.call_tool(
+                "browser_get_audit_log", {"limit": limit, "since_seq": since_seq}
+            )
+        )
+
+    def reload_config(self) -> dict[str, Any]:
+        """Live-reload the startup config file without restarting:
+        token rotation/revocation (revoked principals' sessions
+        close), rate limits, trusted proxies, audit, quotas."""
+        return _json_of(self._client.call_tool("browser_reload_config", {}))
+
     def close(self) -> None:
         if self._closed:
             return

@@ -509,6 +509,13 @@ test("actions, waits, dialogs, downloads, emulation, cookies, routes, page error
     assert.equal((await session.waitForHuman(50)).takeover.status, "awaiting_human");
     assert.equal((await session.waitForHuman()).takeover.status, "timeout");
     assert.equal((await session.takeoverState()).audit.length, 1);
+    // Audit log + live config reload (operator surface).
+    const audit = await browser.auditLog(1000);
+    assert.ok(audit.entries.some((e) => e.action === "browser_navigate" && e.surface === "mcp"));
+    assert.ok(audit.entries.every((e) => e.principal === "operator"));
+    const reload = await browser.reloadConfig();
+    assert.ok(reload.applied.includes("api_tokens"), JSON.stringify(reload));
+    assert.deepEqual(reload.revoked, []);
   } finally {
     await browser.close();
     page.close();

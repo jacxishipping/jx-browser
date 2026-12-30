@@ -168,10 +168,122 @@ pub struct ApiTokenConfig {
     /// `max_snapshot_bytes_per_session`.
     #[serde(default)]
     pub max_snapshot_bytes_per_session: Option<u64>,
+    /// Per-principal REST request rate (token bucket refill).
+    /// Intersected with the global `rate_limit.requests_per_minute`
+    /// (stricter wins). `None` = global only.
+    #[serde(default)]
+    pub rate_limit_per_minute: Option<u64>,
+    /// Per-principal burst capacity. Intersected with the global
+    /// `rate_limit.burst`. `None` = global only.
+    #[serde(default)]
+    pub rate_limit_burst: Option<u64>,
 }
 
 fn default_ceiling() -> String {
     "INTERACT".into()
+}
+
+/// REST rate limiting (token buckets). Defaults are flood brakes,
+/// not tight quotas: a busy agent loop stays well under them, while
+/// a runaway client or credential-stuffing source hits an explicit
+/// `429` with `Retry-After` instead of unbounded threads/sessions.
+/// `0` disables that bucket (explicit operator choice).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitConfig {
+    /// Sustained requests/minute per authenticated principal
+    /// (operator counts as one principal). Default 3000 (50/s).
+    #[serde(default = "default_rate_per_minute")]
+    pub requests_per_minute: u64,
+    /// Burst capacity per principal. Default 300.
+    #[serde(default = "default_rate_burst")]
+    pub burst: u64,
+    /// Sustained requests/minute per client IP (after trusted-proxy
+    /// resolution). Default 6000.
+    #[serde(default = "default_ip_rate_per_minute")]
+    pub per_ip_requests_per_minute: u64,
+    /// Burst capacity per client IP. Default 600.
+    #[serde(default = "default_ip_rate_burst")]
+    pub per_ip_burst: u64,
+    /// Failed-auth attempts/minute per client IP before further
+    /// failures answer `429` instead of `403`. Default 30.
+    #[serde(default = "default_auth_failures_per_minute")]
+    pub auth_failures_per_minute: u64,
+    /// Burst capacity for failed auth. Default 10.
+    #[serde(default = "default_auth_failure_burst")]
+    pub auth_failure_burst: u64,
+}
+
+fn default_rate_per_minute() -> u64 {
+    3000
+}
+fn default_rate_burst() -> u64 {
+    300
+}
+fn default_ip_rate_per_minute() -> u64 {
+    6000
+}
+fn default_ip_rate_burst() -> u64 {
+    600
+}
+fn default_auth_failures_per_minute() -> u64 {
+    30
+}
+fn default_auth_failure_burst() -> u64 {
+    10
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            requests_per_minute: default_rate_per_minute(),
+            burst: default_rate_burst(),
+            per_ip_requests_per_minute: default_ip_rate_per_minute(),
+            per_ip_burst: default_ip_rate_burst(),
+            auth_failures_per_minute: default_auth_failures_per_minute(),
+            auth_failure_burst: default_auth_failure_burst(),
+        }
+    }
+}
+
+/// Audit log: who/what/when/outcome for REST and MCP calls, never
+/// content (no bodies, headers, tokens, typed text, raw URLs).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditConfig {
+    /// Record audit entries. Default on; the ring is small and the
+    /// entries are content-free.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// In-memory ring capacity (oldest rotated out, counted).
+    /// Default 1000, max 100000.
+    #[serde(default = "default_audit_capacity")]
+    pub capacity: usize,
+    /// Optional append-only JSONL file sink (`0600` on Unix).
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    /// Rotate the file to `<file>.1` past this size. Default
+    /// 16 MiB; `0` disables rotation (operator-managed).
+    #[serde(default = "default_audit_file_max_bytes")]
+    pub file_max_bytes: u64,
+}
+
+fn default_audit_capacity() -> usize {
+    1000
+}
+fn default_audit_file_max_bytes() -> u64 {
+    16 * 1024 * 1024
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            capacity: default_audit_capacity(),
+            file: None,
+            file_max_bytes: default_audit_file_max_bytes(),
+        }
+    }
 }
 
 /// How JX Browser talks CDP to Chromium.
@@ -259,6 +371,26 @@ pub struct BrowserConfig {
     /// `None` = unlimited. Scoped-token quotas intersect with this.
     #[serde(default)]
     pub max_snapshot_bytes_per_session: Option<u64>,
+    /// REST rate limiting (token buckets per principal and per IP).
+    #[serde(default)]
+    pub rate_limit: RateLimitConfig,
+    /// Audit log settings (ring + optional JSONL file).
+    #[serde(default)]
+    pub audit: AuditConfig,
+    /// Reverse proxies whose `X-Forwarded-For` / `X-Forwarded-Proto`
+    /// headers may be believed, as IPs or CIDRs (e.g. `"127.0.0.1"`,
+    /// `"10.0.0.0/8"`). Empty (default) = forwarded headers are
+    /// always ignored, so clients cannot spoof their source IP.
+    /// Only list proxies that overwrite (not append-trust) these
+    /// headers. Native TLS is deliberately not implemented; see
+    /// docs/deployment for the reverse-proxy setup.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+    /// When true, requests arriving via a trusted proxy must carry
+    /// `X-Forwarded-Proto: https` or they are refused. Direct
+    /// (non-proxy) requests are unaffected. Default false.
+    #[serde(default)]
+    pub require_forwarded_https: bool,
 }
 
 impl Default for BrowserConfig {
@@ -277,6 +409,10 @@ impl Default for BrowserConfig {
             api_tokens: Vec::new(),
             max_actions_per_session: None,
             max_snapshot_bytes_per_session: None,
+            rate_limit: RateLimitConfig::default(),
+            audit: AuditConfig::default(),
+            trusted_proxies: Vec::new(),
+            require_forwarded_https: false,
         }
     }
 }
@@ -386,6 +522,21 @@ impl BrowserConfig {
                     t.name
                 ));
             }
+            for (what, v, cap) in [
+                (
+                    "rate_limit_per_minute",
+                    t.rate_limit_per_minute,
+                    1_000_000u64,
+                ),
+                ("rate_limit_burst", t.rate_limit_burst, 100_000),
+            ] {
+                if v == Some(0) || v.is_some_and(|n| n > cap) {
+                    return Err(format!(
+                        "api_tokens[{}].{what} must be between 1 and {cap}",
+                        t.name
+                    ));
+                }
+            }
             if t.max_sessions == Some(0) {
                 return Err(format!("api_tokens[{}].max_sessions must be >= 1", t.name));
             }
@@ -407,6 +558,91 @@ impl BrowserConfig {
                         t.name
                     ));
                 }
+            }
+        }
+        // Rate-limit bounds: 0 disables a bucket explicitly; anything
+        // else must be finite and sane (a typo must not become a
+        // self-DoS or an effectively-unlimited bucket).
+        for (what, v, cap) in [
+            (
+                "rate_limit.requests_per_minute",
+                self.rate_limit.requests_per_minute,
+                1_000_000u64,
+            ),
+            ("rate_limit.burst", self.rate_limit.burst, 100_000),
+            (
+                "rate_limit.per_ip_requests_per_minute",
+                self.rate_limit.per_ip_requests_per_minute,
+                1_000_000,
+            ),
+            (
+                "rate_limit.per_ip_burst",
+                self.rate_limit.per_ip_burst,
+                100_000,
+            ),
+            (
+                "rate_limit.auth_failures_per_minute",
+                self.rate_limit.auth_failures_per_minute,
+                100_000,
+            ),
+            (
+                "rate_limit.auth_failure_burst",
+                self.rate_limit.auth_failure_burst,
+                10_000,
+            ),
+        ] {
+            if v > cap {
+                return Err(format!("{what} must be <= {cap} (0 disables the bucket)"));
+            }
+        }
+        if (self.rate_limit.requests_per_minute == 0) != (self.rate_limit.burst == 0)
+            || (self.rate_limit.per_ip_requests_per_minute == 0)
+                != (self.rate_limit.per_ip_burst == 0)
+            || (self.rate_limit.auth_failures_per_minute == 0)
+                != (self.rate_limit.auth_failure_burst == 0)
+        {
+            return Err(
+                "rate_limit rate and burst must both be 0 (disabled) or both be >= 1".into(),
+            );
+        }
+        if self.audit.capacity == 0 || self.audit.capacity > 100_000 {
+            return Err("audit.capacity must be between 1 and 100000".into());
+        }
+        if self.audit.file_max_bytes > 1_099_511_627_776 {
+            return Err("audit.file_max_bytes must be <= 1099511627776 (1 TiB)".into());
+        }
+        if self.trusted_proxies.len() > 64 {
+            return Err("trusted_proxies must list at most 64 entries".into());
+        }
+        for proxy in &self.trusted_proxies {
+            if crate::hardening::IpNet::parse(proxy).is_none() {
+                return Err(format!(
+                    "invalid trusted_proxies entry {proxy:?}: use an IP or CIDR like \"127.0.0.1\" or \"10.0.0.0/8\""
+                ));
+            }
+        }
+        if self.require_forwarded_https && self.trusted_proxies.is_empty() {
+            return Err(
+                "require_forwarded_https needs trusted_proxies: without a trusted proxy the forwarded proto cannot be believed"
+                    .into(),
+            );
+        }
+        {
+            let mut names = std::collections::HashSet::new();
+            let mut digests = std::collections::HashSet::new();
+            for t in &self.api_tokens {
+                if !names.insert(t.name.as_str()) {
+                    return Err(format!("duplicate api_tokens name {:?}", t.name));
+                }
+                if !digests.insert(t.token_sha256.to_ascii_lowercase()) {
+                    return Err(format!(
+                        "api_tokens[{}].token_sha256 duplicates another token",
+                        t.name
+                    ));
+                }
+            }
+            if self.api_tokens.len() > 256 {
+                return Err("api_tokens must list at most 256 entries".into());
             }
         }
         for domain in self
@@ -509,6 +745,49 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.api_tokens[0].usage_quota().max_actions, Some(5));
         assert!(parsed.validate().is_ok());
+    }
+
+    #[test]
+    fn hardening_config_validates() {
+        let c = BrowserConfig::default();
+        assert_eq!(c.rate_limit.requests_per_minute, 3000);
+        assert_eq!(c.rate_limit.auth_failure_burst, 10);
+        assert!(c.audit.enabled);
+        assert_eq!(c.audit.capacity, 1000);
+        // Rate/burst must be paired; 0/0 disables explicitly.
+        assert!(
+            BrowserConfig::from_json(r#"{"rate_limit":{"requests_per_minute":0,"burst":0}}"#)
+                .is_ok()
+        );
+        assert!(
+            BrowserConfig::from_json(r#"{"rate_limit":{"requests_per_minute":0,"burst":5}}"#)
+                .is_err()
+        );
+        assert!(BrowserConfig::from_json(r#"{"audit":{"capacity":0}}"#).is_err());
+        assert!(BrowserConfig::from_json(r#"{"trusted_proxies":["bogus"]}"#).is_err());
+        assert!(
+            BrowserConfig::from_json(r#"{"trusted_proxies":["10.0.0.0/8","127.0.0.1"]}"#).is_ok()
+        );
+        // require_forwarded_https without a trusted proxy is a
+        // contradiction (the header could never be believed).
+        assert!(BrowserConfig::from_json(r#"{"require_forwarded_https":true}"#).is_err());
+        // Duplicate token names/digests rejected (rotation safety).
+        let digest = "a".repeat(64);
+        let dup_name = format!(
+            r#"{{"api_tokens":[{{"name":"a","token_sha256":"{digest}"}},{{"name":"a","token_sha256":"{}"}}]}}"#,
+            "b".repeat(64)
+        );
+        assert!(BrowserConfig::from_json(&dup_name).is_err());
+        let dup_digest = format!(
+            r#"{{"api_tokens":[{{"name":"a","token_sha256":"{digest}"}},{{"name":"b","token_sha256":"{digest}"}}]}}"#
+        );
+        assert!(BrowserConfig::from_json(&dup_digest).is_err());
+        // Per-token rate limits parse and validate.
+        let ok = format!(
+            r#"{{"api_tokens":[{{"name":"a","token_sha256":"{digest}","rate_limit_per_minute":60,"rate_limit_burst":5}}]}}"#
+        );
+        let parsed = BrowserConfig::from_json(&ok).unwrap();
+        assert_eq!(parsed.api_tokens[0].rate_limit_burst, Some(5));
     }
 
     #[test]

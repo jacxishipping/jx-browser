@@ -12,8 +12,10 @@ jx-browser serve --addr 127.0.0.1:8080 --token "$JX_API_TOKEN"
 - `--token` (or `JX_API_TOKEN`) is required for every `/v1` route. Serving on a
   non-loopback address without a token is refused.
 - `--no-sandbox` and `--executable` are accepted like the other commands.
-- There is no TLS: terminate it in front (reverse proxy) if the service is ever
-  reachable beyond loopback.
+- There is no native TLS (deliberate: no TLS dependency in the binary):
+  terminate it in front (reverse proxy) if the service is ever reachable
+  beyond loopback, list the proxy in `trusted_proxies`, and set
+  `require_forwarded_https` — see docs/deployment/linux.md.
 
 Requests authenticate with `Authorization: Bearer <token>`. `X-Agent` names the
 calling agent for the permission system (default `api-client`); the token, not
@@ -22,6 +24,41 @@ that header, is the security boundary.
 WebSocket clients (and any browser page) may instead pass `?token=<token>`,
 because a browser cannot set headers on a WebSocket handshake. Prefer the header
 where you can: URLs end up in logs and history.
+
+## Rate limits, audit, live token rotation
+
+Every gated route (`/v1/*`, `/metrics`, `/json/*`, WebSocket upgrades)
+passes a hardening gate; `/health`, `/ready` and the static viewer are
+exempt. Token buckets (config `rate_limit`, defaults in
+`jx-browser.example.json`): per authenticated principal (3000/min,
+burst 300; a scoped token's `rate_limit_per_minute`/`rate_limit_burst`
+intersect, stricter wins), per client IP (6000/min, burst 600), and a
+failed-auth brake per IP (30/min, burst 10) after which failures answer
+`429` instead of `403`. Refusals are explicit: `429` with `Retry-After`
+and `retry_after_ms`. `0` disables a bucket. Counters:
+`jx_rate_limited_total{scope}`, `jx_auth_failures_total` in `/metrics`.
+
+Client IP comes from the TCP peer. `X-Forwarded-For` /
+`X-Forwarded-Proto` are believed **only** when the peer is in
+`trusted_proxies` (IPs/CIDRs); otherwise clients cannot spoof their
+source. With `require_forwarded_https`, a trusted proxy reporting
+plain `http` is refused.
+
+The audit log records who/what/when/outcome for REST, WebSocket and
+MCP calls — route templates, never bodies, headers, tokens, typed
+text or raw URLs. Bounded ring (default 1000) plus optional JSONL
+file (`audit.file`, `0600`, rotated at `audit.file_max_bytes`).
+Read it via `GET /v1/admin/audit` (operator/ADMIN only) or the MCP
+`browser_get_audit_log` tool.
+
+Token rotation/revocation needs no restart: edit the config file the
+server was started with (`JX_BROWSER_CONFIG`), then
+`POST /v1/admin/reload-config` (or MCP `browser_reload_config`).
+Tokens, rate limits, trusted proxies, audit and usage quotas swap
+atomically after full validation — a broken edit changes nothing.
+Revoked principals' live sessions are closed; rotated credentials
+stop working immediately while their sessions continue. Sections
+that need a restart are named in the report's `requires_restart`.
 
 ## Live viewer
 
@@ -39,7 +76,9 @@ asks for the token itself and talks to the same API.
 | POST | `/v1/sessions` | Launch a session (`{"owner", "mode"?, "permission"?, "profile"?, "isolation"?, "emulation"?}`) |
 | GET | `/v1/sessions/{id}` | One session's info, tabs and `usage` counters |
 | GET | `/v1/sessions/{id}/usage` | Usage counters + quota (counts/bytes only) |
-| GET | `/metrics` | Prometheus exposition incl. per-owner usage gauges (auth) |
+| GET | `/metrics` | Prometheus exposition incl. per-owner usage gauges and hardening counters (auth) |
+| GET | `/v1/admin/audit?limit=&since_seq=` | Content-free audit log (**operator/ADMIN only**) |
+| POST | `/v1/admin/reload-config` | Live-reload the startup config file (**operator/ADMIN only**) |
 | DELETE | `/v1/sessions/{id}` | Close a session |
 | POST | `/v1/sessions/{id}/navigate` | `{"url"}` |
 | POST | `/v1/sessions/{id}/back` | History back |

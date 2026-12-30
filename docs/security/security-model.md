@@ -15,7 +15,8 @@ JX Browser treats every page as hostile and every agent as partially trusted.
 | Local attacker (other user) | Reads profile directories | Data/profile/download dirs forced to `0700` on Unix |
 | Local attacker (same user) | Connects to Chromium's DevTools port | Default `tcp` transport: **residual** — DevTools is unauthenticated loopback, same-user processes are inside the trust boundary. Opt-in `pipe` transport removes the listener entirely (see below); still run one service user per tenant |
 | Hostile website | DNS-rebinding / CSRF against loopback REST | Loopback `Host` required without a credential; cross-origin `Origin` rejected; query credentials only on WS upgrades |
-| Prompt-injected agent | Floods sessions/tabs/downloads, exfiltrates via page requests | Session/tab/connection/message caps, download denial by default, per-request SSRF policy, permission levels |
+| Prompt-injected agent | Floods sessions/tabs/downloads, exfiltrates via page requests | Session/tab/connection/message caps, per-principal/IP rate limits, download denial by default, per-request SSRF policy, permission levels |
+| Credential stuffer | Guesses API tokens against `serve` | Failed-auth token bucket per IP (429 after burst), audit log, live revocation without restart |
 
 ## Isolation
 
@@ -207,6 +208,35 @@ and public hostnames rebinding to private IPs over ws/wss are not
 caught by the constructor guard. For hostile multi-tenant hosting,
 put the browser behind an egress proxy/firewall that blocks private
 ranges at connect time.
+
+## Server hardening
+
+- **Rate limiting**: token buckets per principal, per client IP, and
+  for failed auth (config `rate_limit`; scoped tokens may tighten
+  their own). Refusals are explicit `429` + `Retry-After`. Health/
+  readiness and the static viewer shell are exempt; WebSocket
+  upgrades are gated at connect (per-message CDP traffic on an
+  established raw-CDP connection is not rate-limited — that surface
+  is ADMIN-only trusted-operator by design).
+- **Live rotation/revocation**: `POST /v1/admin/reload-config` (or
+  MCP `browser_reload_config`) re-reads the startup config file,
+  validates it fully, and swaps tokens/rate-limits/trusted-proxies/
+  audit/quotas atomically; a broken edit keeps the old state.
+  Revoked principals' sessions are closed; checkpoints/profiles on
+  disk remain operator data. The operator token (`JX_API_TOKEN`)
+  still needs a restart to rotate. A lowered ceiling applies to new
+  sessions; existing sessions keep their granted permission.
+- **Audit log**: who/what/when/outcome for REST/WebSocket/MCP,
+  content-free by construction (route templates; no bodies,
+  headers, tokens, typed text, expressions, or raw URLs). Bounded
+  ring + optional rotated JSONL file (`0600`). Reading it and
+  reloading config require operator/ADMIN credentials on REST; the
+  MCP tools are operator surface under the stdio trust boundary.
+- **TLS**: deliberately no native TLS (no TLS dependency in the
+  binary). Terminate at a reverse proxy, list it in
+  `trusted_proxies`, and set `require_forwarded_https`.
+  Forwarded headers from untrusted peers are ignored, so source-IP
+  spoofing cannot evade per-IP limits or poison the audit log.
 
 ## Credential hygiene
 

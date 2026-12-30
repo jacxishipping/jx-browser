@@ -46,8 +46,16 @@ pub struct ServerConfig {
     /// the operator opted in via config (raw CDP = full session
     /// control, SSRF interception disabled while attached).
     pub cdp_endpoint_enabled: bool,
-    /// Scoped per-agent tokens from config (multi-tenancy).
+    /// Scoped per-agent tokens from config (multi-tenancy). Applied
+    /// to the browser's live auth state at startup when the caller
+    /// has not already installed one via `Browser::set_live_auth`
+    /// (the MCP viewer shares the Browser, so it installs first).
     pub api_tokens: Vec<jx_core::ApiTokenConfig>,
+    /// Full startup config for hardening state (rate limits, audit,
+    /// trusted proxies). `None` = defaults + `api_tokens` above.
+    pub config: Option<jx_core::BrowserConfig>,
+    /// Config file reload reads from (`JX_BROWSER_CONFIG` path).
+    pub config_path: Option<std::path::PathBuf>,
 }
 
 /// Serve forever on the configured address.
@@ -75,13 +83,18 @@ const MAX_CONNECTIONS: usize = 128;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Serve on an already-bound listener. Split out so tests can use port 0.
-pub fn serve_on(browser: Browser, listener: TcpListener, cfg: ServerConfig) -> JxResult<()> {
-    let api = Arc::new(Api::with_tokens(
-        browser,
-        cfg.token,
-        cfg.cdp_endpoint_enabled,
-        cfg.api_tokens,
-    ));
+pub fn serve_on(mut browser: Browser, listener: TcpListener, cfg: ServerConfig) -> JxResult<()> {
+    // Install hardening state unless the caller already did (MCP
+    // viewer: the same Browser is shared with the MCP tools, whose
+    // reload/audit tools must see the same live state).
+    if !browser.live_auth().is_installed() {
+        let mut full = cfg.config.clone().unwrap_or_default();
+        if full.api_tokens.is_empty() {
+            full.api_tokens = cfg.api_tokens.clone();
+        }
+        browser.set_live_auth(&full, cfg.config_path.clone());
+    }
+    let api = Arc::new(Api::new(browser, cfg.token, cfg.cdp_endpoint_enabled));
     let active = Arc::new(AtomicUsize::new(0));
     // Non-blocking accept so a shutdown request (signal or flag) is noticed
     // promptly instead of waiting for the next connection.
@@ -175,9 +188,10 @@ fn handle_conn(stream: TcpStream, api: Arc<Api>) -> JxResult<()> {
     let mut writer = stream;
 
     loop {
-        let Some(req) = Request::read(&mut reader)? else {
+        let Some(mut req) = Request::read(&mut reader)? else {
             return Ok(());
         };
+        req.remote = writer.peer_addr().ok();
         if req.is_websocket_upgrade() {
             let path = req.path.trim_end_matches('/');
             if path == "/v1/events" {
@@ -234,13 +248,17 @@ fn handle_screencast_socket(
     api: Arc<Api>,
     session_id: String,
 ) -> JxResult<()> {
-    let human = match api.authorize(&req) {
-        Ok(principal) => crate::router::Api::principal_is_human(&principal),
-        Err(e) => {
-            let _ = crate::http::Response::from_jx(&e).write(&mut writer, false, false);
-            return Ok(());
-        }
-    };
+    let mut gate = api.gate_ws(&req, "screencast");
+    if let Some(resp) = gate.early.take() {
+        api.audit_ws(&req, &gate, resp.status);
+        let _ = resp.write(&mut writer, false, false);
+        return Ok(());
+    }
+    let human = gate
+        .principal_obj
+        .as_ref()
+        .is_some_and(crate::router::Api::principal_is_human);
+    api.audit_ws(&req, &gate, 101);
     let resp = match ws::upgrade_response(&req) {
         Ok(resp) => resp,
         Err(e) => {
@@ -305,12 +323,16 @@ fn handle_events_socket(
     mut writer: TcpStream,
     api: Arc<Api>,
 ) -> JxResult<()> {
-    // Authenticate before the upgrade; report failures as normal HTTP errors.
+    // Gate (auth + rate limits) before the upgrade; report failures
+    // as normal HTTP errors.
     {
-        if let Err(e) = api.authorize(&req) {
-            let _ = crate::http::Response::from_jx(&e).write(&mut writer, false, false);
+        let mut gate = api.gate_ws(&req, "events");
+        if let Some(resp) = gate.early.take() {
+            api.audit_ws(&req, &gate, resp.status);
+            let _ = resp.write(&mut writer, false, false);
             return Ok(());
         }
+        api.audit_ws(&req, &gate, 101);
     }
     let resp = match ws::upgrade_response(&req) {
         Ok(resp) => resp,
@@ -395,9 +417,14 @@ fn handle_cdp_socket(
     api: Arc<Api>,
     session_id: Option<String>,
 ) -> JxResult<()> {
-    if let Err(e) = api.authorize_cdp(&req) {
-        let _ = crate::http::Response::from_jx(&e).write(&mut writer, false, false);
-        return Ok(());
+    {
+        let mut gate = api.gate_ws(&req, "cdp");
+        if let Some(resp) = gate.early.take() {
+            api.audit_ws(&req, &gate, resp.status);
+            let _ = resp.write(&mut writer, false, false);
+            return Ok(());
+        }
+        api.audit_ws(&req, &gate, 101);
     }
     let agent = req.header("x-agent").unwrap_or("cdp-client").to_string();
     let attach = match &session_id {
