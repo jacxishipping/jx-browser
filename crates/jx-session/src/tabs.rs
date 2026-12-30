@@ -1245,22 +1245,23 @@ impl Session {
                 )
             })?;
         }
-        // Verify when readText is readable: macOS headless reports
-        // write success without landing anything, and claiming
-        // written=true there would be a lie. Unreadable (the usual
-        // headless NotAllowedError) means unverifiable, not failed.
-        let verify = page.evaluate(
-            "(async () => { try { const t = await navigator.clipboard.readText(); return { ok: true, text: t }; } catch (e) { return { ok: false }; } })()",
-        );
-        if let Ok(v) = verify {
-            if v.get("ok").and_then(Value::as_bool) == Some(true)
-                && v.get("text").and_then(Value::as_str) != Some(text)
-            {
-                return Err(JxError::new(
-                    ErrorKind::Protocol,
-                    "clipboard write did not land (read-back mismatch;                      platform headless clipboard may be unavailable)",
-                ));
-            }
+        // Verify by pasting back into a scratch textarea: macOS
+        // headless reports write success without landing anything,
+        // and claiming written=true there would be a lie.
+        page.evaluate(
+            "(() => { const ta = document.createElement('textarea'); ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta); ta.focus(); window.__jxClipTa = ta; try { document.execCommand('paste'); } catch (e) {} })()",
+        )?;
+        let _ = super::actions::press_key(&mut page.conn, paste_chord());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let read_back = page.evaluate(
+            "(() => { const ta = window.__jxClipTa; const t = ta ? ta.value : ''; if (ta) { ta.remove(); delete window.__jxClipTa; } return t; })()",
+        )?;
+        if read_back.as_str() != Some(text) {
+            return Err(JxError::new(
+                ErrorKind::Protocol,
+                "clipboard write did not land (paste-back mismatch; \
+                 platform headless clipboard may be unavailable)",
+            ));
         }
         self.touch();
         Ok(json!({ "written": true, "chars": text.chars().count(), "method": method }))
