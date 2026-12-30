@@ -27,6 +27,11 @@ pub enum Operation {
     GetPermissions,
     /// Read takeover state / wait for the human (no page access).
     GetTakeover,
+    /// Accessibility audit: fixed checks over the AX tree + composed
+    /// DOM, same read-only class as the accessibility tree.
+    A11yAudit,
+    /// Read the bounded console-message ring.
+    GetConsoleLogs,
     // INTERACT
     Navigate,
     Click,
@@ -49,6 +54,10 @@ pub enum Operation {
     /// agent only pauses itself; driving the page as the human is
     /// ADMIN (HumanInput/CompleteHuman) and never an agent surface.
     RequestHuman,
+    /// Write text to the page clipboard. INTERACT: putting text on
+    /// the clipboard is an action on the page; reading it back can
+    /// exfiltrate whatever the user copied, so read is ADMIN.
+    ClipboardWrite,
     // DOWNLOAD
     Download,
     /// Setting files on a file input exposes local files to the page,
@@ -78,6 +87,9 @@ pub enum Operation {
     /// cannot self-approve its own request (operator token, or a
     /// scoped token whose ceiling is ADMIN, only).
     CompleteHuman,
+    /// Read the clipboard: it may hold passwords/tokens the user
+    /// copied outside the browser, so ADMIN like evaluate.
+    ClipboardRead,
     ManageSession,
     ConfigureRuntime,
     ManagePermissions,
@@ -101,11 +113,12 @@ impl Operation {
             | GetPopups
             | GetTabEvents
             | GetPermissions
-            | GetTakeover => Permission::Read,
+            | GetTakeover
+            | A11yAudit
+            | GetConsoleLogs => Permission::Read,
             Navigate | Click | Type | Fill | Press | Hover | Scroll | SelectOption | Check
-            | DragAndDrop | SetDialogPolicy | SetPopupPolicy | Emulate | Replay | RequestHuman => {
-                Permission::Interact
-            }
+            | DragAndDrop | SetDialogPolicy | SetPopupPolicy | Emulate | Replay | RequestHuman
+            | ClipboardWrite => Permission::Interact,
             Download | UploadFile => Permission::Download,
             GetNetworkLogs | InterceptNetwork | ManageCookies | ExportRecording => {
                 Permission::Network
@@ -114,6 +127,7 @@ impl Operation {
             | ManageBrowserPermissions
             | HumanInput
             | CompleteHuman
+            | ClipboardRead
             | ManageSession
             | ConfigureRuntime
             | ManagePermissions => Permission::Admin,
@@ -138,6 +152,8 @@ impl Operation {
             GetTabEvents => "get_tab_events",
             GetPermissions => "get_permissions",
             GetTakeover => "get_takeover",
+            A11yAudit => "a11y_audit",
+            GetConsoleLogs => "get_console_logs",
             Navigate => "navigate",
             Click => "click",
             Type => "type",
@@ -154,6 +170,7 @@ impl Operation {
             Emulate => "emulate",
             Replay => "replay",
             RequestHuman => "request_human",
+            ClipboardWrite => "clipboard_write",
             Download => "download",
             GetNetworkLogs => "get_network_logs",
             InterceptNetwork => "intercept_network",
@@ -163,6 +180,7 @@ impl Operation {
             ManageBrowserPermissions => "manage_browser_permissions",
             HumanInput => "human_input",
             CompleteHuman => "complete_human",
+            ClipboardRead => "clipboard_read",
             ManageSession => "manage_session",
             ConfigureRuntime => "configure_runtime",
             ManagePermissions => "manage_permissions",

@@ -48,21 +48,84 @@ fn key_info(key: &str) -> (String, String, i64, Option<String>) {
     )
 }
 
-/// The (down, up) CDP events for one key press.
+/// The (down, up) CDP events for one key press. Chords
+/// ("Control+C", "Shift+Tab", "Meta+V") set the CDP modifiers
+/// bitmask (Alt=1, Control=2, Meta=4, Shift=8); text is only sent
+/// for unmodified/shifted printable keys, never for ctrl/meta/alt
+/// chords (Chromium rejects multi-char `text` and would type the
+/// letter instead of invoking the shortcut).
 fn key_events(key: &str) -> Vec<Value> {
-    let (k, code, vk, text) = key_info(key);
+    let mut modifiers = 0i64;
+    let mut main = key;
+    if key.contains('+') {
+        let parts: Vec<&str> = key.split('+').collect();
+        if let Some((last, mods)) = parts.split_last() {
+            let mut ok = !last.is_empty();
+            for m in mods {
+                match *m {
+                    "Alt" => modifiers |= 1,
+                    "Control" | "Ctrl" => modifiers |= 2,
+                    "Meta" | "Command" | "Cmd" => modifiers |= 4,
+                    "Shift" => modifiers |= 8,
+                    _ => ok = false,
+                }
+            }
+            if ok && modifiers != 0 {
+                main = last;
+            } else {
+                modifiers = 0;
+            }
+        }
+    }
+    let (k, code, vk, text) = key_info(main);
+    let text = if modifiers & 0b0111 != 0 {
+        None
+    } else if modifiers & 8 != 0 && main.chars().count() == 1 {
+        Some(main.to_uppercase())
+    } else {
+        text
+    };
     let mut down = json!({
         "type": "keyDown", "key": k, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk
     });
+    if modifiers != 0 {
+        down["modifiers"] = json!(modifiers);
+    }
     if let Some(t) = &text {
         down["text"] = json!(t);
         // Enter in a form needs the keypress event Chromium synthesizes from text.
         down["unmodifiedText"] = json!(t);
     }
-    let up = json!({
+    let mut up = json!({
         "type": "keyUp", "key": k, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk
     });
+    if modifiers != 0 {
+        up["modifiers"] = json!(modifiers);
+    }
     vec![down, up]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::key_events;
+
+    #[test]
+    fn chords_set_modifiers_without_text() {
+        let ev = key_events("Control+C");
+        assert_eq!(ev[0]["key"], "C");
+        assert_eq!(ev[0]["code"], "KeyC");
+        assert_eq!(ev[0]["modifiers"], 2);
+        assert!(ev[0].get("text").is_none());
+        let ev = key_events("Shift+Tab");
+        assert_eq!(ev[0]["key"], "Tab");
+        assert_eq!(ev[0]["modifiers"], 8);
+        let ev = key_events("a");
+        assert_eq!(ev[0]["text"], "a");
+        assert!(ev[0].get("modifiers").is_none());
+        // Unknown modifier: treated as a literal key name, no chord.
+        let ev = key_events("Hyper+C");
+        assert!(ev[0].get("modifiers").is_none());
+    }
 }
 
 /// Press one key (down + up) outside of text input.

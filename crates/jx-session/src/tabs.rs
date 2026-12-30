@@ -482,36 +482,36 @@ impl TabWatcher {
     }
 }
 
-/// Friendly permission name -> CDP `Browser.PermissionType`.
-/// Friendly names match `navigator.permissions.query` where one
-/// exists; raw CDP names are accepted too.
+/// Friendly permission name -> `Browser.setPermission` descriptor
+/// name. Verified Chrome 159: setPermission takes PermissionDescriptor
+/// names (`clipboard-read`, `camera`, ...), NOT the
+/// `Browser.grantPermissions` PermissionType enum (`clipboardReadWrite`,
+/// `videoCapture`, ...), which it rejects as invalid. The enum names
+/// are accepted as aliases and mapped to the descriptor name.
 fn cdp_permission_name(name: &str) -> Option<&'static str> {
     Some(match name {
         "geolocation" => "geolocation",
         "notifications" => "notifications",
-        "camera" | "videoCapture" => "videoCapture",
-        "microphone" | "audioCapture" => "audioCapture",
-        "clipboard-read" | "clipboardReadWrite" => "clipboardReadWrite",
-        "clipboard-write" | "clipboardSanitizedWrite" => "clipboardSanitizedWrite",
-        "background-sync" | "backgroundSync" => "backgroundSync",
-        "background-fetch" | "backgroundFetch" => "backgroundFetch",
-        "durable-storage" | "durableStorage" => "durableStorage",
-        "idle-detection" | "idleDetection" => "idleDetection",
-        "local-fonts" | "localFonts" => "localFonts",
+        "camera" | "videoCapture" => "camera",
+        "microphone" | "audioCapture" => "microphone",
+        "clipboard-read" | "clipboardReadWrite" => "clipboard-read",
+        "clipboard-write" | "clipboardSanitizedWrite" => "clipboard-write",
+        "background-sync" | "backgroundSync" => "background-sync",
+        "background-fetch" | "backgroundFetch" => "background-fetch",
+        "durable-storage" | "durableStorage" => "persistent-storage",
+        "idle-detection" | "idleDetection" => "idle-detection",
+        "local-fonts" | "localFonts" => "local-fonts",
         "midi" => "midi",
-        "midi-sysex" | "midiSysex" => "midiSysex",
+        "midi-sysex" | "midiSysex" => "midi",
         "nfc" => "nfc",
-        "payment-handler" | "paymentHandler" => "paymentHandler",
-        "periodic-background-sync" | "periodicBackgroundSync" => "periodicBackgroundSync",
-        "protected-media-identifier" | "protectedMediaIdentifier" => "protectedMediaIdentifier",
-        "sensors" => "sensors",
-        "storage-access" | "storageAccess" => "storageAccess",
-        "top-level-storage-access" | "topLevelStorageAccess" => "topLevelStorageAccess",
-        "display-capture" | "displayCapture" => "displayCapture",
-        "wake-lock-screen" | "wakeLockScreen" => "wakeLockScreen",
-        "wake-lock-system" | "wakeLockSystem" => "wakeLockSystem",
-        "window-management" | "windowManagement" => "windowManagement",
-        "accessibility-events" | "accessibilityEvents" => "accessibilityEvents",
+        "payment-handler" | "paymentHandler" => "payment-handler",
+        "periodic-background-sync" | "periodicBackgroundSync" => "periodic-background-sync",
+        "sensors" => "accelerometer",
+        "storage-access" | "storageAccess" => "storage-access",
+        "top-level-storage-access" | "topLevelStorageAccess" => "top-level-storage-access",
+        "display-capture" | "displayCapture" => "display-capture",
+        "wake-lock-screen" | "wakeLockScreen" => "screen-wake-lock",
+        "window-management" | "windowManagement" => "window-management",
         _ => return None,
     })
 }
@@ -1121,6 +1121,168 @@ impl Session {
             "emulation_geolocation_regranted": regranted,
         }))
     }
+
+    // ----- Clipboard -----
+
+    /// Clipboard APIs require a focused document; headless pages
+    /// report no focus until focus emulation is on (verified
+    /// Chrome 159: granted permission alone still yields
+    /// NotAllowedError). Best-effort: failures surface as the
+    /// clipboard call's own error.
+    /// Grant a clipboard permission for the active origin via
+    /// `Browser.grantPermissions` (PermissionType enum) on the
+    /// persistent permission connection. Verified Chrome 159:
+    /// `Browser.setPermission` with the `clipboard-write`
+    /// descriptor is accepted but `writeText` still throws
+    /// NotAllowedError; the grantPermissions path works. Recorded
+    /// in `list_permissions` under the descriptor name.
+    fn grant_clipboard(&mut self, enum_name: &str, descriptor: &str) -> JxResult<()> {
+        let origin = {
+            let page = self.active()?;
+            let origin = page
+                .evaluate("location.origin")?
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            validate_origin(&origin).map_err(|_| {
+                JxError::invalid_argument(
+                    "clipboard needs an http(s) origin (active page is not on one)",
+                )
+            })?
+        };
+        let mut params = json!({
+            "permissions": [enum_name],
+            "origin": origin,
+        });
+        if let Some(ctx) = self.process.context_id() {
+            params["browserContextId"] = json!(ctx);
+        }
+        self.permission_conn()?
+            .call("Browser.grantPermissions", params)?;
+        self.permissions
+            .insert((origin, descriptor.to_string()), "granted".to_string());
+        Ok(())
+    }
+
+    fn focus_for_clipboard(&mut self) {
+        if let Ok(page) = self.active() {
+            let _ = page.conn.call("Page.bringToFront", json!({}));
+            let _ = page.conn.call(
+                "Emulation.setFocusEmulationEnabled",
+                json!({ "enabled": true }),
+            );
+        }
+    }
+
+    /// Write text to the page clipboard (INTERACT at the API
+    /// layer). Grants the sanitized-write permission for the
+    /// active origin first (recorded in `list_permissions`), then
+    /// `navigator.clipboard.writeText`. The text is never logged,
+    /// traced (length only), or recorded as a replay step.
+    /// Bounded to 256 KiB.
+    pub fn clipboard_write(&mut self, text: &str) -> JxResult<Value> {
+        const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
+        if text.len() > MAX_CLIPBOARD_BYTES {
+            return Err(JxError::invalid_argument(format!(
+                "clipboard text is {} bytes, cap is {MAX_CLIPBOARD_BYTES}",
+                text.len()
+            )));
+        }
+        self.grant_clipboard("clipboardSanitizedWrite", "clipboard-write")?;
+        self.focus_for_clipboard();
+        let page = self.active()?;
+        page.record("clipboard_write", json!({ "chars": text.chars().count() }));
+        let expr = format!(
+            "(async () => {{ try {{ window.focus(); await navigator.clipboard.writeText({}); return {{ ok: true }}; }} catch (e) {{ return {{ ok: false, error: String(e && e.name || 'Error') }}; }} }})()",
+            serde_json::to_string(text)?
+        );
+        let result = page.evaluate(&expr)?;
+        if result.get("ok").and_then(Value::as_bool) != Some(true) {
+            // Headless Chromium throws NotAllowedError from
+            // writeText even with the permission granted and the
+            // document focused (verified Chrome 159): it wants
+            // transient activation. A real Ctrl+C key event over a
+            // selected scratch textarea is the honest fallback —
+            // same clipboard, browser-mediated.
+            let setup = format!(
+                "(() => {{ const ta = document.createElement('textarea'); ta.value = {}; ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta); ta.focus(); ta.select(); window.__jxClipTa = ta; return ta.value.length; }})()",
+                serde_json::to_string(text)?
+            );
+            page.evaluate(&setup)?;
+            let copied = super::actions::press_key(&mut page.conn, "Control+C");
+            let _ = page.evaluate(
+                "(() => { if (window.__jxClipTa) { window.__jxClipTa.remove(); delete window.__jxClipTa; } })()",
+            );
+            copied.map_err(|e| {
+                JxError::new(
+                    ErrorKind::Protocol,
+                    format!(
+                        "clipboard write failed ({}; Ctrl+C fallback: {e})",
+                        result
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                    ),
+                )
+            })?;
+        }
+        self.touch();
+        Ok(json!({ "written": true, "chars": text.chars().count() }))
+    }
+
+    /// Read the page clipboard (ADMIN at the API layer: it may
+    /// hold passwords/tokens copied outside the browser). Grants
+    /// clipboard-read for the active origin first. Returns at most
+    /// 256 KiB of text with a `truncated` flag; the content is
+    /// never logged or traced (length only).
+    pub fn clipboard_read(&mut self) -> JxResult<Value> {
+        const MAX_CLIPBOARD_CHARS: usize = 256 * 1024;
+        self.grant_clipboard("clipboardReadWrite", "clipboard-read")?;
+        self.focus_for_clipboard();
+        let page = self.active()?;
+        let expr = format!(
+            "(async () => {{ try {{ window.focus(); const t = await navigator.clipboard.readText(); return {{ ok: true, text: t.slice(0, {MAX_CLIPBOARD_CHARS}), chars: t.length }}; }} catch (e) {{ return {{ ok: false, error: String(e && e.name || 'Error') }}; }} }})()"
+        );
+        let mut result = page.evaluate(&expr)?;
+        if result.get("ok").and_then(Value::as_bool) != Some(true) {
+            // Same headless NotAllowedError as write: paste into a
+            // scratch textarea with a real Ctrl+V and read it back.
+            page.evaluate(
+                "(() => { const ta = document.createElement('textarea'); ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta); ta.focus(); window.__jxClipTa = ta; })()",
+            )?;
+            let pasted = super::actions::press_key(&mut page.conn, "Control+V");
+            let read_back = page.evaluate(&format!(
+                "(() => {{ const ta = window.__jxClipTa; const t = ta ? ta.value : ''; if (ta) {{ ta.remove(); delete window.__jxClipTa; }} return {{ ok: true, text: t.slice(0, {MAX_CLIPBOARD_CHARS}), chars: t.length }}; }})()"
+            ));
+            pasted.map_err(|e| {
+                JxError::new(
+                    ErrorKind::Protocol,
+                    format!(
+                        "clipboard read failed ({}; Ctrl+V fallback: {e})",
+                        result
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                    ),
+                )
+            })?;
+            result = read_back?;
+        }
+        let text = result
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let chars = result.get("chars").and_then(Value::as_u64).unwrap_or(0);
+        let page = self.active()?;
+        page.record("clipboard_read", json!({ "chars": chars }));
+        self.touch();
+        Ok(json!({
+            "text": text,
+            "chars": chars,
+            "truncated": chars as usize > MAX_CLIPBOARD_CHARS,
+        }))
+    }
 }
 
 /// Session permission record: (origin, CDP permission name) ->
@@ -1134,8 +1296,13 @@ mod tests {
 
     #[test]
     fn permission_names_and_origin_validation() {
-        assert_eq!(cdp_permission_name("camera"), Some("videoCapture"));
-        assert_eq!(cdp_permission_name("microphone"), Some("audioCapture"));
+        assert_eq!(cdp_permission_name("camera"), Some("camera"));
+        assert_eq!(cdp_permission_name("videoCapture"), Some("camera"));
+        assert_eq!(cdp_permission_name("microphone"), Some("microphone"));
+        assert_eq!(
+            cdp_permission_name("clipboardReadWrite"),
+            Some("clipboard-read")
+        );
         assert_eq!(cdp_permission_name("geolocation"), Some("geolocation"));
         assert_eq!(cdp_permission_name("root-access"), None);
         assert_eq!(

@@ -5,6 +5,7 @@
 //! - [`session::Session`] owns one isolated browser context (its own tabs).
 //! - [`page::Page`] owns one CDP target connection.
 
+pub mod a11y;
 pub mod actions;
 pub mod browser;
 pub mod checkpoint;

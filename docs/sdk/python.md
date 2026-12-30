@@ -38,7 +38,7 @@ finally:
   `clear_storage`, `content`, `text`, `accessibility_tree`, `aria_snapshot`,
   `interactive_elements`, `links`, `tables`, `extract` (declarative structured extraction, `{data, errors}`),
   `screenshot`/`element_screenshot`, `pdf` (returns `Pdf(data, mime_type)`), `evaluate` (ADMIN), `network_logs`,
-  `console_logs`, `add_route_rule`, `list_route_rules`, `clear_route_rules`,
+  `console_logs`, `a11y_audit`, `clipboard_read` (ADMIN), `clipboard_write`, `add_route_rule`, `list_route_rules`, `clear_route_rules`,
   `set_body_capture`, `page_errors`, `export_recording`, `replay`, `capture_frames`, `reload`, `compact_page`, `save_profile`, `checkpoint` (ADMIN), `har`, `trace`, `status`,
   `close`
 - Launch options include `profile`, `isolation` and `emulation`

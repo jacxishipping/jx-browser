@@ -86,6 +86,7 @@ PAGE = """<!doctype html><html><head><meta name="viewport" content="width=device
   document.getElementById('boom').addEventListener('click', () => {
     setTimeout(() => { throw new Error('sdk e2e boom'); }, 10);
   });
+  console.log('sdk-console-hello');
   document.getElementById('env').innerText =
     'env:' + window.innerWidth + ':' + navigator.language + ':' +
     Intl.DateTimeFormat().resolvedOptions().timeZone + ':' + navigator.userAgent;
@@ -187,6 +188,27 @@ def test_navigate_inspect_and_screenshot(browser: JXBrowser, page_url: str) -> N
 
     logs = session.network_logs()
     assert any(e["event"] == "request" and "127.0.0.1" in e["url"] for e in logs)
+
+    audit = session.a11y_audit()
+    checks = {f["check"] for f in audit["findings"]}
+    assert "form_control_missing_label" in checks, audit
+    assert "html_missing_lang" in checks, audit
+    assert "not a WCAG" in audit["note"]
+
+    console = session.console_logs(level="log")
+    assert any("sdk-console-hello" in e["text"] for e in console["logs"]), console
+    assert all(e["level"] == "log" for e in console["logs"])
+
+    # Clipboard write is INTERACT; read is ADMIN, so this NETWORK
+    # session can write but not read back.
+    assert session.clipboard_write("sdk-clip")["written"] is True
+    with pytest.raises(JXError) as exc:
+        session.clipboard_read()
+    assert exc.value.kind == "permission_denied"
+    admin = browser.new_session(permission="ADMIN")
+    admin.goto(page_url)
+    admin.clipboard_write("sdk-clip-admin")
+    assert admin.clipboard_read()["text"] == "sdk-clip-admin"
 
 
 def test_permissions_enforced(browser: JXBrowser, page_url: str) -> None:

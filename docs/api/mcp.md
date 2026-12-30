@@ -89,7 +89,8 @@ works via `frame_id` as usual.
 | `browser_extract_links` | READ | `session_id` |
 | `browser_extract_tables` | READ | `session_id` |
 | `browser_extract` | READ | `session_id`, `fields`, `frame_id?` (declarative structured extraction; see below) |
-| `browser_get_console_logs` | READ | `session_id` |
+| `browser_a11y_audit` | READ | `session_id`, `max_findings?` (1–500), `frame_id?` (subset audit, see below) |
+| `browser_get_console_logs` | READ | `session_id`, `level?`, `limit?`, `since_seq?`, `clear?` (bounded ring, see below) |
 | `browser_get_page_errors` | READ | `session_id`, `clear?` (uncaught exceptions + Log-domain errors, bounded, redacted) |
 
 ### Structured extraction (`browser_extract`)
@@ -136,6 +137,57 @@ Declarative schema in, typed JSON out — no arbitrary JS (that stays
   `POST /v1/sessions/{id}/extract` with `{"fields": [...], "frame_id"?}`;
   SDKs: `extract(fields, {frame_id})` / `extract(fields, frame_id=...)`.
 
+### Accessibility audit, console, clipboard
+
+`browser_a11y_audit` runs a bounded, labelled subset of checks —
+**not a WCAG conformance verdict**; passing means none of
+`checks_run` fired. From the accessibility tree: interactive
+controls (button/link/textbox/checkbox/...) with no accessible
+name. From the composed DOM (open shadow roots pierced, closed
+roots invisible): `img_missing_alt`, `form_control_missing_label`
+(placeholder/title do not count), `heading_order_skip`,
+`empty_heading`, `missing_h1`/`multiple_h1` (info),
+`generic_link_text`, `duplicate_id`, `html_missing_lang`,
+`positive_tabindex`, `aria_hidden_focusable`, and `low_contrast`
+only where solid foreground/background colors make the ratio
+computable (gradients, images and alpha stacks are skipped and
+counted in `scanned.contrast_skipped_unknown`, never guessed;
+threshold 4.5:1, large text 3:1). Findings carry
+`check`/`severity` (`serious`/`moderate`/`minor`/`info`)/`source`/
+`selector`/`message`; totals by severity and check count
+everything found, `findings` is capped by `max_findings`
+(default 100, max 500) with the remainder in `truncated`.
+`frame_id` audits an iframe's DOM only (`accessibility_tree` is
+null — the AX tree covers the whole page). REST:
+`GET /v1/sessions/{id}/a11y-audit?max_findings=&frame_id=`;
+SDKs: `a11yAudit()` / `a11y_audit()`.
+
+`browser_get_console_logs` reads the per-tab console ring (500
+entries, oldest dropped and counted in `dropped`): `seq`,
+normalized `level` (`log`/`info`/`warning`/`error`/`debug`),
+original `type`, bounded `text` with credential-bearing URLs
+scrubbed, redacted `source`/`line`/`column`, `timestamp`. Filter
+with `level`, page forward with `since_seq`, `limit` 1–500
+(default 100, most recent matches), `clear` empties after reading.
+Returns `{logs, dropped, total, next_seq}`. Uncaught exceptions
+are in `browser_get_page_errors`. REST:
+`GET /v1/sessions/{id}/console?level=&limit=&since_seq=&clear=`;
+SDKs: `consoleLogs()` / `console_logs()`.
+
+Clipboard: `browser_clipboard_write` (INTERACT) and
+`browser_clipboard_read` (ADMIN — the clipboard may hold
+passwords/tokens copied outside the browser) grant the
+clipboard permission for the active origin (visible in
+`browser_list_permissions`) and use `navigator.clipboard`, with
+a real Ctrl+C/Ctrl+V scratch-textarea fallback because headless
+Chromium throws `NotAllowedError` from the async API even when
+granted and focused. Text is capped at 256 KiB both ways (read
+returns `chars`/`truncated`); content is never logged, traced
+(length only) or recorded for replay. Needs an http(s) origin.
+REST: `GET|POST /v1/sessions/{id}/clipboard`; SDKs:
+`clipboardRead()`/`clipboardWrite(text)` /
+`clipboard_read()`/`clipboard_write(text)`.
+
 ### Waiting, dialogs, downloads
 
 | Tool | Permission | Arguments |
@@ -156,6 +208,8 @@ Declarative schema in, typed JSON out — no arbitrary JS (that stays
 | `browser_set_permission` | ADMIN | `session_id`, `permission` (geolocation/notifications/camera/microphone/clipboard-read/write or CDP name), `setting` (`granted`/`denied`/`prompt`), `origin?` (default active page) |
 | `browser_list_permissions` | READ | `session_id` (session's own record, incl. emulation geolocation grant) |
 | `browser_reset_permissions` | ADMIN | `session_id` (active geolocation emulation re-applies its grant) |
+| `browser_clipboard_write` | INTERACT | `session_id`, `text` (≤256 KiB; never logged/traced) |
+| `browser_clipboard_read` | ADMIN | `session_id` (may hold copied secrets; ≤256 KiB returned, never logged) |
 | `browser_request_human` | INTERACT | `session_id`, `reason` (`captcha`/`login`/`2fa`/`other`), `message?` (≤500 chars), `timeout_ms?` (≤1800000, default 300000) |
 | `browser_wait_for_human` | READ | `session_id`, `timeout_ms?` (bounds this wait only; returns still-awaiting state) |
 | `browser_get_takeover` | READ | `session_id` (state + audit: who/when/reason/outcome/input count, never content) |
