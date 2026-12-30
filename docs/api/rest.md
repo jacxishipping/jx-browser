@@ -49,6 +49,7 @@ asks for the token itself and talks to the same API.
 | GET | `/v1/sessions/{id}/dom?selector=` | Serialized HTML and its size |
 | GET | `/v1/sessions/{id}/compact` | Compact page (`max_elements`, `include_hidden`, `include_hrefs`, `format=json\|markdown`) |
 | GET | `/v1/sessions/{id}/a11y` | Accessibility tree |
+| GET | `/v1/sessions/{id}/aria-snapshot?max_nodes=` | Compact ARIA snapshot text (role/name/state, bounded) |
 | GET | `/v1/sessions/{id}/elements` | Interactive elements (`element_type`, `text`, `visible_only`, `limit`) |
 | GET | `/v1/sessions/{id}/links` | Links |
 | GET | `/v1/sessions/{id}/forms` | Forms |

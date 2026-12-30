@@ -47,7 +47,7 @@ await browser.close();
   `waitForSelector`, `waitForText`, `waitForUrl`, `waitForLoadState`,
   `setDialogPolicy`, `dialogs`, `download`, `downloads`, `setEmulation`,
   `cookies`, `setCookie`, `deleteCookies`, `clearStorage`, `content`, `text`,
-  `accessibilityTree`, `interactiveElements`, `links`, `tables`, `screenshot`,
+  `accessibilityTree`, `ariaSnapshot`, `interactiveElements`, `links`, `tables`, `screenshot`,
   `fullPageScreenshot`, `networkLogs`, `consoleLogs`, `addRouteRule`,
   `listRouteRules`, `clearRouteRules`, `pageErrors`, `compactPage`,
   `saveProfile`, `har`, `trace`, `status`, `close`

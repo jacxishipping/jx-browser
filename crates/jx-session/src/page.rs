@@ -1187,6 +1187,23 @@ impl Page {
         Ok(json!({ "nodes": simplified }))
     }
 
+    /// Compact ARIA snapshot: the accessibility tree rendered as
+    /// indented text (`- button "Sign in" [disabled]`), bounded to
+    /// `max_nodes` rendered nodes (clamped 1..=2000, default 500) and
+    /// depth 20. Generic/none/presentation nodes without a name are
+    /// flattened away. This is the agent-friendly view; the raw
+    /// `get_accessibility_tree` JSON remains for programmatic use.
+    pub fn aria_snapshot(&mut self, max_nodes: Option<usize>) -> JxResult<Value> {
+        let max_nodes = max_nodes.unwrap_or(500).clamp(1, 2000);
+        let tree = self.conn.call("Accessibility.getFullAXTree", json!({}))?;
+        let nodes = tree
+            .get("nodes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(render_aria_snapshot(&nodes, max_nodes))
+    }
+
     pub fn evaluate(&mut self, expression: &str) -> JxResult<Value> {
         jx_dom::dom::evaluate(&mut self.conn, expression)
     }
@@ -1683,10 +1700,155 @@ pub fn base64_decode(s: &str) -> JxResult<Vec<u8>> {
     Ok(out)
 }
 
+/// Render CDP AX nodes as a bounded indented text snapshot.
+/// Pure function (unit-tested without a browser).
+pub fn render_aria_snapshot(nodes: &[Value], max_nodes: usize) -> Value {
+    use std::collections::{HashMap, HashSet};
+    let by_id: HashMap<&str, &Value> = nodes
+        .iter()
+        .filter_map(|n| Some((n.get("nodeId")?.as_str()?, n)))
+        .collect();
+    let child_ids: HashSet<&str> = nodes
+        .iter()
+        .flat_map(|n| {
+            n.get("childIds")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+        })
+        .collect();
+    let roots: Vec<&Value> = nodes
+        .iter()
+        .filter(|n| {
+            n.get("nodeId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !child_ids.contains(id))
+        })
+        .collect();
+    let mut lines: Vec<String> = Vec::new();
+    let mut truncated = 0usize;
+    fn walk(
+        node: &Value,
+        depth: usize,
+        by_id: &std::collections::HashMap<&str, &Value>,
+        max_nodes: usize,
+        lines: &mut Vec<String>,
+        truncated: &mut usize,
+    ) {
+        if depth > 20 {
+            *truncated += 1;
+            return;
+        }
+        let ignored = node
+            .get("ignored")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let role = node
+            .pointer("/role/value")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let name = node
+            .pointer("/name/value")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let flatten = ignored
+            || role.is_empty()
+            || matches!(role, "StaticText" | "InlineTextBox" | "LabelText")
+            || (matches!(role, "generic" | "none" | "presentation") && name.is_empty());
+        let child_depth = if flatten { depth } else { depth + 1 };
+        if !flatten {
+            if lines.len() >= max_nodes {
+                *truncated += 1;
+            } else {
+                let mut line = format!("{}- {role}", "  ".repeat(depth));
+                if !name.is_empty() {
+                    let shown: String = name.chars().take(120).collect();
+                    line.push_str(&format!(" \"{shown}\""));
+                }
+                if let Some(value) = node.pointer("/value/value") {
+                    let v = match value {
+                        Value::String(s) if !s.is_empty() => Some(s.clone()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    };
+                    if let Some(v) = v {
+                        let shown: String = v.chars().take(80).collect();
+                        line.push_str(&format!(": {shown}"));
+                    }
+                }
+                if let Some(props) = node.get("properties").and_then(Value::as_array) {
+                    for prop in props {
+                        let pname = prop.get("name").and_then(Value::as_str).unwrap_or("");
+                        let pval = prop.pointer("/value/value");
+                        // CDP AX property values are bool or "true"/"false"/
+                        // "mixed" strings depending on the property.
+                        let truthy = match pval {
+                            Some(Value::Bool(b)) => *b,
+                            Some(Value::String(v)) => v == "true" || v == "mixed",
+                            _ => false,
+                        };
+                        let state = match pname {
+                            "checked" | "pressed" | "selected" | "expanded" | "disabled"
+                            | "required" | "readonly" | "focused" | "modal" | "multiline" => {
+                                truthy.then(|| pname.to_string())
+                            }
+                            "level" => pval.and_then(Value::as_u64).map(|l| format!("level={l}")),
+                            _ => None,
+                        };
+                        if let Some(state) = state {
+                            line.push_str(&format!(" [{state}]"));
+                        }
+                    }
+                }
+                lines.push(line);
+            }
+        }
+        if let Some(children) = node.get("childIds").and_then(Value::as_array) {
+            for child in children.iter().filter_map(Value::as_str) {
+                if let Some(child_node) = by_id.get(child) {
+                    walk(child_node, child_depth, by_id, max_nodes, lines, truncated);
+                }
+            }
+        }
+    }
+    for root in roots {
+        walk(root, 0, &by_id, max_nodes, &mut lines, &mut truncated);
+    }
+    json!({
+        "snapshot": lines.join("\n"),
+        "nodes": lines.len(),
+        "truncated": truncated,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{base64_decode, page_error_from_event};
+    use super::{base64_decode, page_error_from_event, render_aria_snapshot};
     use serde_json::json;
+
+    #[test]
+    fn aria_snapshot_renders_bounded_role_name_state() {
+        let nodes = vec![
+            json!({"nodeId":"1","role":{"value":"RootWebArea"},"name":{"value":"Page"},"childIds":["2","3"]}),
+            json!({"nodeId":"2","role":{"value":"generic"},"name":{"value":""},"childIds":["4"]}),
+            json!({"nodeId":"4","role":{"value":"button"},"name":{"value":"Save"},"properties":[{"name":"disabled","value":{"value":true}}],"childIds":["5"]}),
+            json!({"nodeId":"5","role":{"value":"StaticText"},"name":{"value":"Save"}}),
+            json!({"nodeId":"3","role":{"value":"checkbox"},"name":{"value":"Agree"},"properties":[{"name":"checked","value":{"value":"true"}}]}),
+        ];
+        let out = render_aria_snapshot(&nodes, 500);
+        assert_eq!(
+            out["snapshot"],
+            "- RootWebArea \"Page\"\n  - button \"Save\" [disabled]\n  - checkbox \"Agree\" [checked]"
+        );
+        assert_eq!(out["nodes"], 3);
+        let bounded = render_aria_snapshot(&nodes, 1);
+        assert_eq!(bounded["nodes"], 1);
+        assert!(bounded["truncated"].as_u64().unwrap() > 0);
+    }
 
     #[test]
     fn exception_becomes_redacted_page_error() {

@@ -175,6 +175,11 @@ pub fn tools() -> Vec<ToolDef> {
             input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
         },
         ToolDef {
+            name: "browser_aria_snapshot",
+            description: "Compact ARIA snapshot: accessibility tree as indented text (role, name, state), bounded. Prefer this over the raw accessibility tree for deciding role+name locators.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "max_nodes": { "type": "integer", "minimum": 1, "maximum": 2000 } }), &["session_id"]),
+        },
+        ToolDef {
             name: "browser_get_interactive_elements",
             description: "Interactive elements with stable refs, bounding boxes and metadata.",
             input_schema: obj(json!({
@@ -337,7 +342,7 @@ pub fn tools() -> Vec<ToolDef> {
 fn locator_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Element locator: set at least one field. Multiple fields are tried in a fixed fallback order.",
+        "description": "Element locator: set at least one strategy field. Multiple fields are tried in a fixed fallback order, except role+accessible_name (or role+text) which match together. Strict: >1 visible match is an ambiguous_locator error unless nth picks one. exact=true makes text/accessible_name/label/placeholder whole-string case-sensitive (default case-insensitive substring).",
         "properties": {
             "css": { "type": "string" },
             "xpath": { "type": "string" },
@@ -348,6 +353,8 @@ fn locator_schema() -> Value {
             "placeholder": { "type": "string" },
             "test_id": { "type": "string" },
             "ref": { "type": "string" },
+            "exact": { "type": "boolean" },
+            "nth": { "type": "integer", "minimum": 0, "maximum": 10000 },
             "coordinates": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
         },
         "additionalProperties": false
@@ -452,6 +459,8 @@ fn parse_locator_key(args: &Value, key: &str) -> JxResult<Locator> {
         test_id: s("test_id"),
         reference: s("ref"),
         coordinates,
+        exact: v.get("exact").and_then(Value::as_bool),
+        nth: v.get("nth").and_then(Value::as_u64).map(|n| n as usize),
     };
     if loc.field_count() == 0 {
         return Err(jx_core::JxError::invalid_argument(
@@ -762,6 +771,16 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let tree = s.active()?.get_accessibility_tree()?;
             Ok(json_text(&tree))
+        }
+        "browser_aria_snapshot" => {
+            let max_nodes = args
+                .get("max_nodes")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let handle = browser.get(&session_id, &agent, Operation::GetAccessibilityTree)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let snap = s.active()?.aria_snapshot(max_nodes)?;
+            Ok(json_text(&snap))
         }
         "browser_get_interactive_elements" => {
             let query = InteractiveQuery {

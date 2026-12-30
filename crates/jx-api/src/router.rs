@@ -542,6 +542,14 @@ impl Api {
                 Ok(Response::json(200, &tree))
             }
 
+            ["v1", "sessions", id, "aria-snapshot"] => {
+                let max_nodes = req.query("max_nodes").and_then(|v| v.parse().ok());
+                let handle = self.session(id, Operation::GetAccessibilityTree, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let snap = s.active()?.aria_snapshot(max_nodes)?;
+                Ok(Response::json(200, &snap))
+            }
+
             ["v1", "sessions", id, "elements"] => {
                 let query = InteractiveQuery {
                     element_type: req.query("element_type").map(|t| ElementType::parse(&t)),
@@ -1393,6 +1401,8 @@ pub fn parse_locator_key(body: &Value, key: &str) -> JxResult<Locator> {
         test_id: s("test_id"),
         reference: s("ref"),
         coordinates,
+        exact: v.get("exact").and_then(Value::as_bool),
+        nth: v.get("nth").and_then(Value::as_u64).map(|n| n as usize),
     };
     if loc.field_count() == 0 {
         return Err(JxError::invalid_argument(

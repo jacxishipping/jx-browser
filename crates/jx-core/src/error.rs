@@ -21,6 +21,9 @@ pub enum ErrorKind {
     NavigationFailed,
     /// Element could not be located.
     ElementNotFound,
+    /// Locator matched more than one element (strict mode); refine
+    /// the locator or set `nth`.
+    AmbiguousLocator,
     /// CDP returned an error or an unexpected payload.
     Protocol,
     /// Local I/O failure.
@@ -51,6 +54,7 @@ impl ErrorKind {
             ErrorKind::BrowserUnavailable => "browser_unavailable",
             ErrorKind::NavigationFailed => "navigation_failed",
             ErrorKind::ElementNotFound => "element_not_found",
+            ErrorKind::AmbiguousLocator => "ambiguous_locator",
             ErrorKind::Protocol => "protocol",
             ErrorKind::Io => "io",
             ErrorKind::Configuration => "configuration",

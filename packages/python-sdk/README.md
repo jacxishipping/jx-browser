@@ -28,7 +28,7 @@ Navigation/tabs: `goto`, `back`, `forward`, `new_page`, `close_page`,
 `set_dialog_policy`, `dialogs`, `download`, `downloads`.
 Emulation/cookies: `set_emulation` (also a launch option), `cookies`,
 `set_cookie`, `delete_cookies`, `clear_storage`. Inspection: `content`,
-`text`, `accessibility_tree`, `interactive_elements`, `links`, `tables`,
+`text`, `accessibility_tree`, `aria_snapshot`, `interactive_elements`, `links`, `tables`,
 `compact_page`, `screenshot`. Network: `network_logs`, `console_logs`,
 `add_route_rule`, `list_route_rules`, `clear_route_rules`,
 `page_errors`, `har`, `trace`. Plus `save_profile`, `status`, `close`.

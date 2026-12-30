@@ -481,6 +481,11 @@ class Session:
     def accessibility_tree(self) -> Any:
         return _json_of(self._call("browser_get_accessibility_tree"))
 
+    def aria_snapshot(self, max_nodes: Optional[int] = None) -> dict[str, Any]:
+        """Compact ARIA snapshot text (role/name/state), bounded nodes."""
+        args = {"max_nodes": max_nodes} if max_nodes else {}
+        return _json_of(self._call("browser_aria_snapshot", args))
+
     def interactive_elements(self, **query: Any) -> list[dict[str, Any]]:
         return _json_of(self._call("browser_get_interactive_elements", query))
 

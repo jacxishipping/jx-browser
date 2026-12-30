@@ -119,6 +119,19 @@ pub struct CompactElement {
     #[serde(rename = "type")]
     pub r#type: String,
     pub label: String,
+    /// ARIA role (explicit or implicit), when known — lets an agent
+    /// pick a role+name locator instead of relying on the ref.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Accessible name, when it differs from `label`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Associated <label> text, when it differs from `label`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_text: Option<String>,
+    /// Placeholder, when it differs from `label`/`value`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -160,9 +173,22 @@ pub fn compress(snapshot: &ElementSnapshot, opts: &CompressOptions) -> CompactPa
             omitted += 1;
             continue;
         }
+        let distinct = |v: &Option<String>| {
+            v.as_deref()
+                .map(normalize)
+                .filter(|x| !x.is_empty() && *x != label)
+        };
+        let placeholder = distinct(&el.placeholder).filter(|x| Some(x) != value.as_ref());
         elements.push(CompactElement {
             r#ref: el.reference.clone(),
             r#type: type_name(el.element_type).to_string(),
+            role: el
+                .role
+                .clone()
+                .filter(|r| !r.is_empty() && r != type_name(el.element_type)),
+            name: distinct(&el.accessible_name),
+            label_text: distinct(&el.label),
+            placeholder,
             label,
             value,
             href: el.href.clone().filter(|_| opts.include_hrefs),
@@ -197,8 +223,14 @@ pub fn to_markdown(page: &CompactPage) -> String {
         let action = el.actions.first().map_or("none", String::as_str);
         let href = el.href.as_deref().map(|h| format!(" ({h})"));
         let href = href.as_deref().unwrap_or_default();
+        let role = el
+            .role
+            .as_deref()
+            .filter(|r| *r != el.r#type)
+            .map(|r| format!(" role={r}"))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "[ref={}] {} \"{}\"{href} -> {action}\n",
+            "[ref={}] {} \"{}\"{role}{href} -> {action}\n",
             el.r#ref, el.r#type, el.label
         ));
     }
@@ -393,6 +425,27 @@ mod tests {
             assert_eq!(p.elements[i].actions, [*action]);
         }
         assert!(p.elements[9].actions.is_empty());
+    }
+
+    #[test]
+    fn compact_carries_role_name_label_placeholder_signals() {
+        let mut input = elem("e1", ElementType::Input, None);
+        input.role = Some("textbox".into());
+        input.accessible_name = Some("Email address".into());
+        input.label = Some("Email address".into());
+        input.placeholder = Some("you@example.com".into());
+        let mut button = elem("e2", ElementType::Button, Some("Save"));
+        button.role = Some("button".into());
+        button.accessible_name = Some("Save".into());
+        let p = compress(&snap(vec![input, button]), &CompressOptions::default());
+        // role kept when it differs from type; name/label/placeholder
+        // kept only when they add signal beyond the display label.
+        assert_eq!(p.elements[0].role.as_deref(), Some("textbox"));
+        assert_eq!(p.elements[0].value.as_deref(), Some("you@example.com"));
+        assert_eq!(p.elements[1].role, None);
+        assert_eq!(p.elements[1].name, None);
+        let json = to_json(&p);
+        assert!(json.contains("\"role\":\"textbox\""), "{json}");
     }
 
     #[test]

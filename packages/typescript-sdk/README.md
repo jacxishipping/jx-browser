@@ -31,7 +31,7 @@ Navigation/tabs: `goto`, `back`, `forward`, `newPage`, `closePage`,
 `waitForText`, `waitForUrl`, `waitForLoadState`, `setDialogPolicy`,
 `dialogs`, `download`, `downloads`. Emulation/cookies: `setEmulation`
 (also a launch option), `cookies`, `setCookie`, `deleteCookies`,
-`clearStorage`. Inspection: `content`, `text`, `accessibilityTree`,
+`clearStorage`. Inspection: `content`, `text`, `accessibilityTree`, `ariaSnapshot`,
 `interactiveElements`, `links`, `tables`, `compactPage`, `screenshot`,
 `fullPageScreenshot`. Network: `networkLogs`, `consoleLogs`,
 `addRouteRule`, `listRouteRules`, `clearRouteRules`, `pageErrors`,

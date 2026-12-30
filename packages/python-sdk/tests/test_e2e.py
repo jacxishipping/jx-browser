@@ -311,6 +311,13 @@ def test_actions_waits_dialogs_downloads_emulation_cookies_routes_errors(
     session.click({"css": "#fetch"})
     session.wait_for_text("fetch:200:real-api", selector="#fetchout")
 
+    # ARIA snapshot + strict semantic locators.
+    aria = session.aria_snapshot()
+    assert '- button "Boom"' in aria["snapshot"], aria["snapshot"]
+    assert aria["nodes"] > 0
+    boom = session.click({"role": "button", "accessible_name": "Boom", "exact": True})
+    assert boom["strategy"] == "role+name"
+
     # Page errors.
     session.click({"css": "#boom"})
     errors = session.page_errors()
