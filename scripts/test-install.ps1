@@ -26,6 +26,7 @@ function Ok([string]$Name) {
 }
 function Fail([string]$Name) {
     Write-Host "FAIL - $Name" -ForegroundColor Red
+    if ($env:GITHUB_ACTIONS) { Write-Host "::error::test-install.ps1: $Name" }
     exit 1
 }
 
@@ -98,7 +99,7 @@ try {
     Add-Content -Path $ZipPath -Value 'tampered' -Encoding ascii
     $r = Invoke-Install (Join-Path $Work 'bin2')
     if ($r.ExitCode -eq 0) { Fail 'tampered archive install reported success' }
-    if ($r.Output -notmatch 'checksum mismatch') { Fail 'mismatch not reported' }
+    if ($r.Output -notmatch 'checksum mismatch') { Write-Host $r.Output; Fail 'mismatch not reported' }
     if (Test-Path (Join-Path $Work 'bin2\jx-browser.exe')) { Fail 'tampered archive was installed' }
     Ok 'checksum mismatch installs nothing'
 
@@ -111,7 +112,7 @@ try {
     Set-Content -Path (Join-Path $DownloadDir 'SHA256SUMS') `
         -Value ('0' * 64 + '  some-other-asset.zip') -Encoding ascii
     $r = Invoke-Install (Join-Path $Work 'bin3')
-    if ($r.ExitCode -eq 0) { Fail 'missing-entry install reported success' }
+    if ($r.ExitCode -eq 0) { Write-Host $r.Output; Fail 'missing-entry install reported success' }
     if (Test-Path (Join-Path $Work 'bin3\jx-browser.exe')) { Fail 'missing-entry archive was installed' }
     Ok 'missing SHA256SUMS entry installs nothing'
 

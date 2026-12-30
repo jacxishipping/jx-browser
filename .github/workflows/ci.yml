@@ -38,11 +38,31 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Format
-        run: cargo fmt --all -- --check
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo fmt --all -- --check 2>&1 | tee /tmp/fmt.log || {
+            head -40 /tmp/fmt.log | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee /tmp/clippy.log || {
+            grep -E "^(error|warning)" -A 6 /tmp/clippy.log | head -80 |
+              while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
       - name: Docs
-        run: cargo doc --workspace --no-deps
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo doc --workspace --no-deps 2>&1 | tee /tmp/doc.log || {
+            grep -E "^(error|warning)" -A 6 /tmp/doc.log | head -60 |
+              while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
         env:
           RUSTDOCFLAGS: -D warnings
       - name: Install Chromium system libraries (Linux)
@@ -284,4 +304,11 @@ jobs:
           python-version: "3.12"
       - name: install.ps1 fixture test
         shell: pwsh
-        run: ./scripts/test-install.ps1
+        run: |
+          try {
+            ./scripts/test-install.ps1
+          } catch {
+            Write-Host "::error::test-install.ps1 threw: $($_.Exception.Message)"
+            Write-Host "::error::$($_.ScriptStackTrace -replace "`n", ' | ')"
+            exit 1
+          }
