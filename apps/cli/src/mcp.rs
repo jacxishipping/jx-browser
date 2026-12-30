@@ -207,6 +207,41 @@ pub fn tools() -> Vec<ToolDef> {
             input_schema: obj(json!({ "session_id": session_id_prop(), "locator": locator_schema() }), &["session_id", "locator"]),
         },
         ToolDef {
+            name: "browser_wait_for_selector",
+            description: "Wait for a CSS selector to reach a state: visible, hidden (includes absent), attached or detached. Timeout error names the last observed state.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "selector": { "type": "string" }, "state": { "type": "string", "enum": ["visible", "hidden", "attached", "detached"], "default": "visible" }, "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 120000, "description": "Bounded wait timeout (default: session action timeout)" } }), &["session_id", "selector"]),
+        },
+        ToolDef {
+            name: "browser_wait_for_text",
+            description: "Wait for visible text to appear (substring, case-insensitive unless case_sensitive), optionally scoped to a CSS selector.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "text": { "type": "string" }, "selector": { "type": "string" }, "case_sensitive": { "type": "boolean" }, "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 120000, "description": "Bounded wait timeout (default: session action timeout)" } }), &["session_id", "text"]),
+        },
+        ToolDef {
+            name: "browser_wait_for_url",
+            description: "Wait for the URL to match a substring, or a *-glob over the whole URL when the pattern contains *.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "pattern": { "type": "string" }, "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 120000, "description": "Bounded wait timeout (default: session action timeout)" } }), &["session_id", "pattern"]),
+        },
+        ToolDef {
+            name: "browser_wait_for_load_state",
+            description: "Wait for domcontentloaded, load, or networkidle (no in-flight requests for 500ms).",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "state": { "type": "string", "enum": ["domcontentloaded", "load", "networkidle"], "default": "load" }, "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 120000, "description": "Bounded wait timeout (default: session action timeout)" } }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_set_dialog_policy",
+            description: "Set how JavaScript dialogs (alert/confirm/prompt/beforeunload) are answered for the session: accept or dismiss (default). Dialogs are always answered immediately, never left to freeze the page. prompt_text is returned for an accepted prompt and is never logged or echoed back; omitting it clears any previous prompt_text.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "policy": { "type": "string", "enum": ["accept", "dismiss"] }, "prompt_text": { "type": "string" } }), &["session_id", "policy"]),
+        },
+        ToolDef {
+            name: "browser_get_dialogs",
+            description: "Recent JavaScript dialogs in the session (type, truncated message, redacted url, action taken) and the current dialog policy.",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_list_downloads",
+            description: "Downloads in the session's download directory: filename, bytes, state (completed/in_progress). Filenames only, never paths. Requires DOWNLOAD permission.",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
             name: "browser_get_status",
             description: "Status of one session (or all sessions when session_id is omitted).",
             input_schema: obj(json!({ "session_id": session_id_prop() }), &[]),
@@ -641,6 +676,12 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             let mut last_size: Option<(std::ffi::OsString, u64)> = None;
             while std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(250));
+                // Pump CDP events: the download request pauses in
+                // Fetch interception until some call reads the socket.
+                {
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = s.downloads();
+                }
                 let now = list_files(&dir);
                 let Some(new) = now.difference(&before).next().cloned() else {
                     continue;
@@ -675,6 +716,105 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
                 let _ = s.set_download_behavior(false);
             }
             Ok(json_text(&result?))
+        }
+        "browser_wait_for_selector" => {
+            let selector = require_str(args, "selector")?.to_string();
+            let state = match args.get("state").and_then(Value::as_str) {
+                None => jx_session::SelectorState::Visible,
+                Some(v) => jx_session::SelectorState::parse(v).ok_or_else(|| {
+                    jx_core::JxError::invalid_argument(format!("unknown state {v}"))
+                })?,
+            };
+            let handle = browser.get(&session_id, &agent, Operation::Wait)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let page = s.active()?;
+            let timeout = jx_session::page::wait_timeout(
+                args.get("timeout_ms").and_then(Value::as_u64),
+                page.action_timeout,
+            )?;
+            Ok(json_text(
+                &page.wait_for_selector(&selector, state, timeout)?,
+            ))
+        }
+        "browser_wait_for_text" => {
+            let text = require_str(args, "text")?.to_string();
+            let selector = args
+                .get("selector")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let case_sensitive = args
+                .get("case_sensitive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let handle = browser.get(&session_id, &agent, Operation::Wait)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let page = s.active()?;
+            let timeout = jx_session::page::wait_timeout(
+                args.get("timeout_ms").and_then(Value::as_u64),
+                page.action_timeout,
+            )?;
+            Ok(json_text(&page.wait_for_text(
+                &text,
+                selector.as_deref(),
+                case_sensitive,
+                timeout,
+            )?))
+        }
+        "browser_wait_for_url" => {
+            let pattern = require_str(args, "pattern")?.to_string();
+            let handle = browser.get(&session_id, &agent, Operation::Wait)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let page = s.active()?;
+            let timeout = jx_session::page::wait_timeout(
+                args.get("timeout_ms").and_then(Value::as_u64),
+                page.action_timeout,
+            )?;
+            Ok(json_text(&page.wait_for_url_timeout(&pattern, timeout)?))
+        }
+        "browser_wait_for_load_state" => {
+            let state = match args.get("state").and_then(Value::as_str) {
+                None => jx_session::LoadState::Load,
+                Some(v) => jx_session::LoadState::parse(v).ok_or_else(|| {
+                    jx_core::JxError::invalid_argument(format!("unknown load state {v}"))
+                })?,
+            };
+            let handle = browser.get(&session_id, &agent, Operation::Wait)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let page = s.active()?;
+            let timeout = jx_session::page::wait_timeout(
+                args.get("timeout_ms").and_then(Value::as_u64),
+                page.navigation_timeout,
+            )?;
+            Ok(json_text(
+                &page.wait_for_load_state_timeout(state, timeout)?,
+            ))
+        }
+        "browser_set_dialog_policy" => {
+            let policy_str = require_str(args, "policy")?;
+            let policy = jx_session::DialogPolicy::parse(policy_str).ok_or_else(|| {
+                jx_core::JxError::invalid_argument(format!("unknown dialog policy {policy_str}"))
+            })?;
+            let prompt_text = args
+                .get("prompt_text")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let handle = browser.get(&session_id, &agent, Operation::SetDialogPolicy)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            s.set_dialog_policy(policy, prompt_text)?;
+            Ok(json_text(&json!({
+                "policy": policy.as_str(),
+                "prompt_text_set": s.dialog_prompt_text.is_some(),
+            })))
+        }
+        "browser_get_dialogs" => {
+            let handle = browser.get(&session_id, &agent, Operation::GetDialogs)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.dialogs()))
+        }
+        "browser_list_downloads" => {
+            let handle = browser.get(&session_id, &agent, Operation::Download)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.downloads()))
         }
         "browser_get_status" => {
             let handle = browser.get(&session_id, &agent, Operation::GetStatus)?;
@@ -1054,6 +1194,13 @@ mod tests {
             "browser_get_network_logs",
             "browser_get_console_logs",
             "browser_download",
+            "browser_wait_for_selector",
+            "browser_wait_for_text",
+            "browser_wait_for_url",
+            "browser_wait_for_load_state",
+            "browser_set_dialog_policy",
+            "browser_get_dialogs",
+            "browser_list_downloads",
             "browser_get_status",
         ] {
             assert!(names.contains(&required), "missing tool {required}");

@@ -50,6 +50,24 @@ for screenshots. Tool failures set `isError: true` and the text starts with
 | `browser_extract_tables` | READ | `session_id` |
 | `browser_get_console_logs` | READ | `session_id` |
 
+### Waiting, dialogs, downloads
+
+| Tool | Permission | Arguments |
+|---|---|---|
+| `browser_wait_for_selector` | READ | `session_id`, `selector`, `state?` (`visible`/`hidden`/`attached`/`detached`), `timeout_ms?` (1–120000) |
+| `browser_wait_for_text` | READ | `session_id`, `text`, `selector?`, `case_sensitive?`, `timeout_ms?` |
+| `browser_wait_for_url` | READ | `session_id`, `pattern` (substring, or `*`-glob over the whole URL), `timeout_ms?` |
+| `browser_wait_for_load_state` | READ | `session_id`, `state?` (`domcontentloaded`/`load`/`networkidle`), `timeout_ms?` |
+| `browser_set_dialog_policy` | INTERACT | `session_id`, `policy` (`accept`/`dismiss`, default dismiss), `prompt_text?` |
+| `browser_get_dialogs` | READ | `session_id` |
+| `browser_list_downloads` | DOWNLOAD | `session_id` |
+
+Wait timeouts name what was awaited and the last observed state.
+Dialogs are answered the moment they open (never left to freeze the
+page), recorded with truncated message and redacted URL, and
+`prompt_text` is never echoed back. Download listing returns
+filename/bytes/state only, never paths.
+
 ### Visual, network, downloads
 
 | Tool | Permission | Arguments |
@@ -57,6 +75,7 @@ for screenshots. Tool failures set `isError: true` and the text starts with
 | `browser_screenshot` | READ | `session_id`, `format?`, `quality?`, `full_page?`, `element?` |
 | `browser_get_network_logs` | NETWORK | `session_id`, `clear?` |
 | `browser_download` | DOWNLOAD | `session_id`, `locator` |
+| `browser_list_downloads` | DOWNLOAD | `session_id` (see above) |
 
 ## Locator object
 

@@ -15,6 +15,8 @@ pub enum Operation {
     Screenshot,
     GetText,
     GetStatus,
+    Wait,
+    GetDialogs,
     // INTERACT
     Navigate,
     Click,
@@ -24,6 +26,7 @@ pub enum Operation {
     Hover,
     Scroll,
     SelectOption,
+    SetDialogPolicy,
     // DOWNLOAD
     Download,
     // NETWORK
@@ -45,10 +48,11 @@ impl Operation {
             | GetCompactPage
             | Screenshot
             | GetText
-            | GetStatus => Permission::Read,
-            Navigate | Click | Type | Fill | Press | Hover | Scroll | SelectOption => {
-                Permission::Interact
-            }
+            | GetStatus
+            | Wait
+            | GetDialogs => Permission::Read,
+            Navigate | Click | Type | Fill | Press | Hover | Scroll | SelectOption
+            | SetDialogPolicy => Permission::Interact,
             Download => Permission::Download,
             GetNetworkLogs | InterceptNetwork => Permission::Network,
             ManageSession | ConfigureRuntime | ManagePermissions => Permission::Admin,
@@ -65,6 +69,8 @@ impl Operation {
             Screenshot => "screenshot",
             GetText => "get_text",
             GetStatus => "get_status",
+            Wait => "wait",
+            GetDialogs => "get_dialogs",
             Navigate => "navigate",
             Click => "click",
             Type => "type",
@@ -73,6 +79,7 @@ impl Operation {
             Hover => "hover",
             Scroll => "scroll",
             SelectOption => "select_option",
+            SetDialogPolicy => "set_dialog_policy",
             Download => "download",
             GetNetworkLogs => "get_network_logs",
             InterceptNetwork => "intercept_network",

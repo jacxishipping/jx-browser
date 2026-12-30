@@ -37,13 +37,21 @@ fn serve(routes: &'static [(&'static str, &'static str)]) -> String {
                     .unwrap_or("/")
                     .to_string();
                 let path = path.split('?').next().unwrap_or("/");
+                if path == "/slow-api" {
+                    std::thread::sleep(Duration::from_millis(900));
+                }
                 let body = routes
                     .iter()
                     .find(|(p, _)| *p == path)
                     .map(|(_, b)| *b)
                     .unwrap_or("<!doctype html><title>404</title><h1>not found</h1>");
+                let disposition = if path == "/file" {
+                    "Content-Disposition: attachment; filename=\"report.html\"\r\n"
+                } else {
+                    ""
+                };
                 let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{disposition}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
@@ -1075,6 +1083,292 @@ fn websocket_handshake_to_private_address_is_blocked() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+    drop(s);
+    b.shutdown();
+}
+
+static WAIT_ROUTES: &[(&str, &str)] = &[
+    (
+        "/waits",
+        r#"<!doctype html><html><head><title>Waits</title></head><body>
+        <div id="root">starting</div>
+        <div id="gone">temporary</div>
+        <script>
+          setTimeout(() => {
+            const b = document.createElement('button');
+            b.id = 'late'; b.textContent = 'Ready Now';
+            document.getElementById('root').appendChild(b);
+            document.getElementById('gone').remove();
+            history.pushState({}, '', '/waits/done');
+          }, 300);
+          setTimeout(() => { document.getElementById('late').style.display = 'none'; }, 900);
+        </script></body></html>"#,
+    ),
+    (
+        "/dialogs",
+        r#"<!doctype html><html><head><title>Dialogs</title></head><body>
+        <button id="alert" onclick="alert('hello alert'); document.getElementById('out').innerText = 'alert-done'">alert</button>
+        <button id="confirm" onclick="document.getElementById('out').innerText = 'confirm:' + confirm('sure?')">confirm</button>
+        <button id="prompt" onclick="document.getElementById('out').innerText = 'prompt:' + prompt('name?', 'default-name')">prompt</button>
+        <div id="out"></div>
+        </body></html>"#,
+    ),
+    (
+        "/net",
+        r#"<!doctype html><html><head><title>Net</title></head><body>
+        <button id="fetch" onclick="fetch('/slow-api').then(() => document.title = 'fetched')">fetch</button>
+        </body></html>"#,
+    ),
+    ("/slow-api", "slow"),
+    (
+        "/dl",
+        r#"<!doctype html><html><head><title>DL</title></head><body>
+        <a id="dl" href="/file">download</a>
+        </body></html>"#,
+    ),
+    (
+        "/other",
+        "<!doctype html><title>Other</title><h2>other</h2>",
+    ),
+    (
+        "/file",
+        "<!doctype html><title>Report</title><h2>report</h2>",
+    ),
+];
+
+#[test]
+fn wait_primitives() {
+    let Some(b) = browser("waits") else { return };
+    let base = serve(WAIT_ROUTES);
+    let handle = b.new_session("agent-a").unwrap();
+    let mut s = handle.lock().unwrap();
+    let page = s.active().unwrap();
+    page.goto(&format!("{base}/waits")).unwrap();
+
+    // Selector becomes visible; text appears (case-insensitive);
+    // URL changes via pushState (glob); element detaches.
+    let out = page
+        .wait_for_selector(
+            "#late",
+            jx_session::SelectorState::Visible,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    assert_eq!(out["matched"], true);
+    assert_eq!(out["state"], "visible");
+    page.wait_for_text("ready now", None, false, Duration::from_secs(5))
+        .unwrap();
+    page.wait_for_text("Ready Now", Some("#root"), true, Duration::from_secs(5))
+        .unwrap();
+    page.wait_for_url_timeout("*/waits/done", Duration::from_secs(5))
+        .unwrap();
+    page.wait_for_selector(
+        "#gone",
+        jx_session::SelectorState::Detached,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    // Then it hides (display:none at 900ms).
+    page.wait_for_selector(
+        "#late",
+        jx_session::SelectorState::Hidden,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    // Load states on the settled page.
+    page.wait_for_load_state_timeout(
+        jx_session::LoadState::DomContentLoaded,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    page.wait_for_load_state_timeout(jx_session::LoadState::Load, Duration::from_secs(5))
+        .unwrap();
+    page.wait_for_load_state_timeout(jx_session::LoadState::NetworkIdle, Duration::from_secs(5))
+        .unwrap();
+
+    // Timeout names what was awaited and the last observed state.
+    let err = page
+        .wait_for_selector(
+            "#never",
+            jx_session::SelectorState::Visible,
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, jx_core::ErrorKind::Timeout);
+    assert!(err.message.contains("#never"), "{}", err.message);
+    assert!(err.message.contains("absent"), "{}", err.message);
+    // Invalid selector fails fast as invalid argument, not timeout.
+    let err = page
+        .wait_for_selector(
+            "[[[",
+            jx_session::SelectorState::Visible,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, jx_core::ErrorKind::InvalidArgument);
+    drop(s);
+    b.shutdown();
+}
+
+#[test]
+fn network_idle_waits_for_inflight_fetch() {
+    let Some(b) = browser("netidle") else { return };
+    let base = serve(WAIT_ROUTES);
+    let handle = b.new_session("agent-a").unwrap();
+    let mut s = handle.lock().unwrap();
+    let page = s.active().unwrap();
+    page.goto(&format!("{base}/net")).unwrap();
+    page.click(&Locator::css("#fetch")).unwrap();
+    let started = std::time::Instant::now();
+    page.wait_for_load_state_timeout(jx_session::LoadState::NetworkIdle, Duration::from_secs(10))
+        .unwrap();
+    // The fetch takes ~900ms server-side; idle needs a further 500ms
+    // quiet window, so this cannot return instantly.
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "networkidle returned after {:?} with a fetch in flight",
+        started.elapsed()
+    );
+    assert_eq!(page.title().unwrap(), "fetched");
+    drop(s);
+    b.shutdown();
+}
+
+#[test]
+fn dialog_policy_accept_dismiss_and_records() {
+    let Some(b) = browser("dialogs") else { return };
+    let base = serve(WAIT_ROUTES);
+    let handle = b.new_session("agent-a").unwrap();
+    let mut s = handle.lock().unwrap();
+    s.active()
+        .unwrap()
+        .goto(&format!("{base}/dialogs"))
+        .unwrap();
+
+    // Default policy dismisses: confirm returns false, prompt null,
+    // and neither click hangs.
+    s.active()
+        .unwrap()
+        .click(&Locator::css("#confirm"))
+        .unwrap();
+    assert_eq!(
+        s.active()
+            .unwrap()
+            .evaluate("document.getElementById('out').innerText")
+            .unwrap(),
+        "confirm:false"
+    );
+    s.active().unwrap().click(&Locator::css("#prompt")).unwrap();
+    assert_eq!(
+        s.active()
+            .unwrap()
+            .evaluate("document.getElementById('out').innerText")
+            .unwrap(),
+        "prompt:null"
+    );
+
+    // Accept with prompt text.
+    s.set_dialog_policy(
+        jx_session::DialogPolicy::Accept,
+        Some("ada lovelace".to_string()),
+    )
+    .unwrap();
+    s.active().unwrap().click(&Locator::css("#alert")).unwrap();
+    assert_eq!(
+        s.active()
+            .unwrap()
+            .evaluate("document.getElementById('out').innerText")
+            .unwrap(),
+        "alert-done"
+    );
+    s.active()
+        .unwrap()
+        .click(&Locator::css("#confirm"))
+        .unwrap();
+    assert_eq!(
+        s.active()
+            .unwrap()
+            .evaluate("document.getElementById('out').innerText")
+            .unwrap(),
+        "confirm:true"
+    );
+    s.active().unwrap().click(&Locator::css("#prompt")).unwrap();
+    assert_eq!(
+        s.active()
+            .unwrap()
+            .evaluate("document.getElementById('out').innerText")
+            .unwrap(),
+        "prompt:ada lovelace"
+    );
+
+    let view = s.dialogs();
+    assert_eq!(view["policy"], "accept");
+    assert_eq!(view["prompt_text_set"], true);
+    let records = view["dialogs"].as_array().unwrap();
+    assert_eq!(records.len(), 5, "{view}");
+    assert_eq!(records[0]["type"], "confirm");
+    assert_eq!(records[0]["action"], "dismiss");
+    assert_eq!(records[0]["message"], "sure?");
+    assert_eq!(records[4]["type"], "prompt");
+    assert_eq!(records[4]["action"], "accept");
+    // The prompt text itself is never echoed in records.
+    assert!(!view.to_string().contains("ada lovelace"));
+    drop(s);
+    b.shutdown();
+}
+
+#[test]
+fn downloads_listing_is_bounded_and_path_free() {
+    let Some(b) = browser("downloads") else {
+        return;
+    };
+    let base = serve(WAIT_ROUTES);
+    let handle = b.new_session("agent-a").unwrap();
+    let mut s = handle.lock().unwrap();
+    let dir = s.download_dir.clone().expect("download dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("done.txt"), b"hello").unwrap();
+    std::fs::write(dir.join("partial.bin.crdownload"), b"abc").unwrap();
+    std::fs::create_dir_all(dir.join("subdir")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/etc/passwd", dir.join("escape")).unwrap();
+
+    let view = s.downloads();
+    let files = view["downloads"].as_array().unwrap();
+    assert_eq!(files.len(), 2, "{view}");
+    assert_eq!(files[0]["filename"], "done.txt");
+    assert_eq!(files[0]["bytes"], 5);
+    assert_eq!(files[0]["state"], "completed");
+    assert_eq!(files[1]["filename"], "partial.bin.crdownload");
+    assert_eq!(files[1]["state"], "in_progress");
+    assert!(
+        !view.to_string().contains(&dir.display().to_string()),
+        "no paths leaked: {view}"
+    );
+
+    // A real download lands in the same listing.
+    s.active().unwrap().goto(&format!("{base}/dl")).unwrap();
+    s.set_download_behavior(true).unwrap();
+    s.active().unwrap().click(&Locator::css("#dl")).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let view = s.downloads();
+        let done = view["downloads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["filename"] == "report.html" && f["state"] == "completed");
+        if done {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let (title, url) = s.active().unwrap().title_and_url().unwrap_or_default();
+            let events = s.active().unwrap().network_events();
+            panic!("download never completed: {view} title={title} url={url} events={events:?} dir={dir:?}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    s.set_download_behavior(false).unwrap();
     drop(s);
     b.shutdown();
 }

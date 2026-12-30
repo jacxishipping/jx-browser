@@ -11,5 +11,5 @@ pub mod page;
 pub mod session;
 
 pub use browser::{Browser, BrowserHandle, SessionHandle};
-pub use page::Page;
+pub use page::{DialogPolicy, LoadState, Page, SelectorState};
 pub use session::{Session, SessionOptions};

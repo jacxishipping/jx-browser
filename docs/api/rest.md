@@ -62,6 +62,10 @@ asks for the token itself and talks to the same API.
 | POST | `/v1/sessions/{id}/screenshot` | `{"full_page"?, "element"?}`; returns base64 |
 | GET | `/v1/sessions/{id}/network` | Recorded network events |
 | GET | `/v1/sessions/{id}/console` | Console logs |
+| POST | `/v1/sessions/{id}/wait` | `{"kind": "selector\|text\|url\|load_state", ...}` (same fields as the MCP wait tools; bounded `timeout_ms`) |
+| POST | `/v1/sessions/{id}/dialog-policy` | `{"policy": "accept\|dismiss", "prompt_text"?}` |
+| GET | `/v1/sessions/{id}/dialogs` | Recent dialogs + current policy |
+| GET | `/v1/sessions/{id}/downloads` | Download filename/bytes/state (no paths) |
 | WS | `/v1/events` | Server event stream |
 | WS | `/v1/sessions/{id}/screencast` | Live JPEG frames of the active page |
 
