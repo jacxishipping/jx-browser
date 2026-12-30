@@ -18,7 +18,7 @@ Rust core ──► Chromium (headless shell / full) ──► CDP
 
 ## Status
 
-Version `0.3.0`. Everything below is implemented and tested against a
+Version `0.4.0`. Everything below is implemented and tested against a
 real Chromium on Linux (see `CHANGELOG.md`):
 
 | Area | State |
@@ -48,7 +48,7 @@ real Chromium on Linux (see `CHANGELOG.md`):
 | HAR export, trace bundle, Prometheus `/metrics` | Implemented |
 | Test emulation (viewport/device, locale, timezone, geolocation, user agent) + cookies/storage API | Implemented, integration-tested; for testing your own sites, not anti-detection |
 | Request routing rules (fulfill/abort/continue, NETWORK permission) + page-error capture | Implemented, integration-tested; rules compose with the SSRF policy and cannot allowlist private addresses |
-| Release workflow, Docker image (GHCR), `install --download` | Implemented; v0.3.0 release published by the workflow |
+| Release workflow, Docker image (GHCR), `install --download` | Implemented; releases published by the workflow |
 | Desktop UI, installers | Not built yet (see `ROADMAP.md`) |
 
 Windows and macOS support is written behind the platform abstraction but has

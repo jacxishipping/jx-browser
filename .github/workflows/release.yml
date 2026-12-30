@@ -197,6 +197,10 @@ jobs:
           tag="${GITHUB_REF_NAME}"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" artifacts/* --clobber
+            # A moved/deleted tag turns its published release back into a
+            # draft; uploading alone never re-publishes it (v0.3.0 shipped
+            # invisible this way). Always end published.
+            gh release edit "$tag" --draft=false
           elif [ -n "${NOTES_FILE:-}" ]; then
             gh release create "$tag" artifacts/* \
               --title "JX Browser ${tag}" --notes-file "$NOTES_FILE"
