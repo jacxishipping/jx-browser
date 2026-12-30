@@ -483,154 +483,6 @@ pub fn route_template(path: &str) -> String {
     format!("/{}", out.join("/"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bucket_bursts_then_refills() {
-        let limiter = RateLimiter::new();
-        let t0 = Instant::now();
-        // 60/min = 1/s, burst 2.
-        assert!(limiter.check_at("a", 60, 2, t0).is_ok());
-        assert!(limiter.check_at("a", 60, 2, t0).is_ok());
-        let retry = limiter.check_at("a", 60, 2, t0).unwrap_err();
-        assert!((900..=1000).contains(&retry), "retry {retry}");
-        // A different key has its own bucket.
-        assert!(limiter.check_at("b", 60, 2, t0).is_ok());
-        // After 1s one token is back; after 10s the bucket caps at burst.
-        assert!(limiter
-            .check_at("a", 60, 2, t0 + Duration::from_secs(1))
-            .is_ok());
-        assert!(limiter
-            .check_at("a", 60, 2, t0 + Duration::from_secs(1))
-            .is_err());
-        assert!(limiter
-            .check_at("a", 60, 2, t0 + Duration::from_secs(11))
-            .is_ok());
-        assert!(limiter
-            .check_at("a", 60, 2, t0 + Duration::from_secs(11))
-            .is_ok());
-        assert!(limiter
-            .check_at("a", 60, 2, t0 + Duration::from_secs(11))
-            .is_err());
-    }
-
-    #[test]
-    fn bucket_adopts_tightened_limits_live() {
-        let limiter = RateLimiter::new();
-        let t0 = Instant::now();
-        assert!(limiter.check_at("a", 6000, 100, t0).is_ok());
-        // Reload tightens burst to 1: balance caps immediately, so
-        // exactly one more request fits, not the old 99.
-        assert!(limiter.check_at("a", 60, 1, t0).is_ok());
-        assert!(limiter.check_at("a", 60, 1, t0).is_err());
-    }
-
-    #[test]
-    fn ip_net_and_client_ip_trust_rules() {
-        let trusted = vec![IpNet::parse("127.0.0.0/8").unwrap()];
-        let peer: IpAddr = "127.0.0.1".parse().unwrap();
-        let client: IpAddr = "203.0.113.7".parse().unwrap();
-        // Trusted peer: first untrusted hop wins.
-        assert_eq!(
-            client_ip(peer, Some("203.0.113.7, 127.0.0.2"), &trusted),
-            client
-        );
-        // Untrusted peer: header ignored entirely.
-        let direct: IpAddr = "198.51.100.9".parse().unwrap();
-        assert_eq!(client_ip(direct, Some("203.0.113.7"), &trusted), direct);
-        // No trusted proxies configured: header ignored.
-        assert_eq!(client_ip(peer, Some("203.0.113.7"), &[]), peer);
-        // Malformed chain from a trusted peer: fall back to peer.
-        assert_eq!(client_ip(peer, Some("not-an-ip"), &trusted), peer);
-        // IPv4-mapped peer matches the IPv4 range.
-        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
-        assert_eq!(client_ip(mapped, Some("203.0.113.7"), &trusted), client);
-        assert!(IpNet::parse("10.0.0.0/33").is_none());
-        assert!(IpNet::parse("bogus").is_none());
-        assert!(IpNet::parse("::1")
-            .unwrap()
-            .contains("::1".parse().unwrap()));
-    }
-
-    #[test]
-    fn audit_ring_bounds_and_redacts_shape() {
-        let log = AuditLog::new(crate::config::AuditConfig {
-            enabled: true,
-            capacity: 3,
-            file: None,
-            file_max_bytes: 0,
-        });
-        for i in 0..5 {
-            log.record(
-                "rest",
-                "agent-a",
-                "POST",
-                "/v1/sessions/{id}/click",
-                200,
-                "ok",
-                Some("ses_1"),
-                Some("127.0.0.1".parse().unwrap()),
-                Duration::from_millis(i),
-            );
-        }
-        let entries = log.entries(0, 100);
-        assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0].seq, 3);
-        assert_eq!(log.stats().1, 2, "two rotated out");
-        assert_eq!(log.entries(4, 100).len(), 1);
-        assert_eq!(
-            route_template("/v1/sessions/ses_abc/routes/42"),
-            "/v1/sessions/{id}/routes/{rule_id}"
-        );
-        assert_eq!(
-            route_template("/v1/checkpoints/chk_x/restore"),
-            "/v1/checkpoints/{id}/restore"
-        );
-    }
-
-    #[test]
-    fn audit_file_appends_and_rotates() {
-        let dir = std::env::temp_dir().join(format!("jx-audit-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let file = dir.join("audit.jsonl");
-        let log = AuditLog::new(crate::config::AuditConfig {
-            enabled: true,
-            capacity: 100,
-            file: Some(file.clone()),
-            file_max_bytes: 400,
-        });
-        for _ in 0..10 {
-            log.record(
-                "rest",
-                "operator",
-                "GET",
-                "/v1/status",
-                200,
-                "ok",
-                None,
-                None,
-                Duration::from_millis(1),
-            );
-        }
-        let current = std::fs::read_to_string(&file).unwrap();
-        assert!(current.len() <= 400 + 200, "rotated: {}", current.len());
-        assert!(dir.join("audit.jsonl.1").is_file(), "rotation file exists");
-        for line in current.lines() {
-            let v: serde_json::Value = serde_json::from_str(line).unwrap();
-            assert_eq!(v["principal"], "operator");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 // ---------------------------------------------------------------------
 // Live auth state + config reload (token rotation / revocation)
 // ---------------------------------------------------------------------
@@ -895,4 +747,152 @@ fn restart_diff(old: &BrowserConfig, new: &BrowserConfig) -> Vec<String> {
         out.push("cdp_transport".into());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_bursts_then_refills() {
+        let limiter = RateLimiter::new();
+        let t0 = Instant::now();
+        // 60/min = 1/s, burst 2.
+        assert!(limiter.check_at("a", 60, 2, t0).is_ok());
+        assert!(limiter.check_at("a", 60, 2, t0).is_ok());
+        let retry = limiter.check_at("a", 60, 2, t0).unwrap_err();
+        assert!((900..=1000).contains(&retry), "retry {retry}");
+        // A different key has its own bucket.
+        assert!(limiter.check_at("b", 60, 2, t0).is_ok());
+        // After 1s one token is back; after 10s the bucket caps at burst.
+        assert!(limiter
+            .check_at("a", 60, 2, t0 + Duration::from_secs(1))
+            .is_ok());
+        assert!(limiter
+            .check_at("a", 60, 2, t0 + Duration::from_secs(1))
+            .is_err());
+        assert!(limiter
+            .check_at("a", 60, 2, t0 + Duration::from_secs(11))
+            .is_ok());
+        assert!(limiter
+            .check_at("a", 60, 2, t0 + Duration::from_secs(11))
+            .is_ok());
+        assert!(limiter
+            .check_at("a", 60, 2, t0 + Duration::from_secs(11))
+            .is_err());
+    }
+
+    #[test]
+    fn bucket_adopts_tightened_limits_live() {
+        let limiter = RateLimiter::new();
+        let t0 = Instant::now();
+        assert!(limiter.check_at("a", 6000, 100, t0).is_ok());
+        // Reload tightens burst to 1: balance caps immediately, so
+        // exactly one more request fits, not the old 99.
+        assert!(limiter.check_at("a", 60, 1, t0).is_ok());
+        assert!(limiter.check_at("a", 60, 1, t0).is_err());
+    }
+
+    #[test]
+    fn ip_net_and_client_ip_trust_rules() {
+        let trusted = vec![IpNet::parse("127.0.0.0/8").unwrap()];
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        let client: IpAddr = "203.0.113.7".parse().unwrap();
+        // Trusted peer: first untrusted hop wins.
+        assert_eq!(
+            client_ip(peer, Some("203.0.113.7, 127.0.0.2"), &trusted),
+            client
+        );
+        // Untrusted peer: header ignored entirely.
+        let direct: IpAddr = "198.51.100.9".parse().unwrap();
+        assert_eq!(client_ip(direct, Some("203.0.113.7"), &trusted), direct);
+        // No trusted proxies configured: header ignored.
+        assert_eq!(client_ip(peer, Some("203.0.113.7"), &[]), peer);
+        // Malformed chain from a trusted peer: fall back to peer.
+        assert_eq!(client_ip(peer, Some("not-an-ip"), &trusted), peer);
+        // IPv4-mapped peer matches the IPv4 range.
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert_eq!(client_ip(mapped, Some("203.0.113.7"), &trusted), client);
+        assert!(IpNet::parse("10.0.0.0/33").is_none());
+        assert!(IpNet::parse("bogus").is_none());
+        assert!(IpNet::parse("::1")
+            .unwrap()
+            .contains("::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn audit_ring_bounds_and_redacts_shape() {
+        let log = AuditLog::new(crate::config::AuditConfig {
+            enabled: true,
+            capacity: 3,
+            file: None,
+            file_max_bytes: 0,
+        });
+        for i in 0..5 {
+            log.record(
+                "rest",
+                "agent-a",
+                "POST",
+                "/v1/sessions/{id}/click",
+                200,
+                "ok",
+                Some("ses_1"),
+                Some("127.0.0.1".parse().unwrap()),
+                Duration::from_millis(i),
+            );
+        }
+        let entries = log.entries(0, 100);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].seq, 3);
+        assert_eq!(log.stats().1, 2, "two rotated out");
+        assert_eq!(log.entries(4, 100).len(), 1);
+        assert_eq!(
+            route_template("/v1/sessions/ses_abc/routes/42"),
+            "/v1/sessions/{id}/routes/{rule_id}"
+        );
+        assert_eq!(
+            route_template("/v1/checkpoints/chk_x/restore"),
+            "/v1/checkpoints/{id}/restore"
+        );
+    }
+
+    #[test]
+    fn audit_file_appends_and_rotates() {
+        let dir = std::env::temp_dir().join(format!("jx-audit-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("audit.jsonl");
+        let log = AuditLog::new(crate::config::AuditConfig {
+            enabled: true,
+            capacity: 100,
+            file: Some(file.clone()),
+            file_max_bytes: 400,
+        });
+        for _ in 0..10 {
+            log.record(
+                "rest",
+                "operator",
+                "GET",
+                "/v1/status",
+                200,
+                "ok",
+                None,
+                None,
+                Duration::from_millis(1),
+            );
+        }
+        let current = std::fs::read_to_string(&file).unwrap();
+        assert!(current.len() <= 400 + 200, "rotated: {}", current.len());
+        assert!(dir.join("audit.jsonl.1").is_file(), "rotation file exists");
+        for line in current.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["principal"], "operator");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -105,29 +105,6 @@ fn key_events(key: &str) -> Vec<Value> {
     vec![down, up]
 }
 
-#[cfg(test)]
-mod tests {
-    use super::key_events;
-
-    #[test]
-    fn chords_set_modifiers_without_text() {
-        let ev = key_events("Control+C");
-        assert_eq!(ev[0]["key"], "C");
-        assert_eq!(ev[0]["code"], "KeyC");
-        assert_eq!(ev[0]["modifiers"], 2);
-        assert!(ev[0].get("text").is_none());
-        let ev = key_events("Shift+Tab");
-        assert_eq!(ev[0]["key"], "Tab");
-        assert_eq!(ev[0]["modifiers"], 8);
-        let ev = key_events("a");
-        assert_eq!(ev[0]["text"], "a");
-        assert!(ev[0].get("modifiers").is_none());
-        // Unknown modifier: treated as a literal key name, no chord.
-        let ev = key_events("Hyper+C");
-        assert!(ev[0].get("modifiers").is_none());
-    }
-}
-
 /// Press one key (down + up) outside of text input.
 pub fn press_key(conn: &mut CdpConnection, key: &str) -> JxResult<()> {
     let events = key_events(key);
@@ -524,5 +501,28 @@ mod upload_tests {
         assert_eq!(ok.len(), 1);
         assert!(std::path::Path::new(&ok[0]).is_absolute());
         let _ = std::fs::remove_file(&f);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::key_events;
+
+    #[test]
+    fn chords_set_modifiers_without_text() {
+        let ev = key_events("Control+C");
+        assert_eq!(ev[0]["key"], "C");
+        assert_eq!(ev[0]["code"], "KeyC");
+        assert_eq!(ev[0]["modifiers"], 2);
+        assert!(ev[0].get("text").is_none());
+        let ev = key_events("Shift+Tab");
+        assert_eq!(ev[0]["key"], "Tab");
+        assert_eq!(ev[0]["modifiers"], 8);
+        let ev = key_events("a");
+        assert_eq!(ev[0]["text"], "a");
+        assert!(ev[0].get("modifiers").is_none());
+        // Unknown modifier: treated as a literal key name, no chord.
+        let ev = key_events("Hyper+C");
+        assert!(ev[0].get("modifiers").is_none());
     }
 }
