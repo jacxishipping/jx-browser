@@ -31,7 +31,7 @@ session unless the caller asks for less/more):
 
 | Level | Allows |
 |---|---|
-| `READ` | DOM, text, accessibility tree, interactive elements, screenshots, status |
+| `READ` | DOM, text, accessibility tree, interactive elements, screenshots, status, structured extraction (declarative schema as data; fixed program, not arbitrary JS) |
 | `INTERACT` | + navigation, click, type, fill, press, hover, scroll, select, check, tabs, test emulation (viewport/locale/timezone/geolocation/UA overrides for testing your own sites; not anti-detection) |
 | `DOWNLOAD` | + downloads (still subject to the download policy) |
 | `NETWORK` | + network logs, interception, cookie/storage read-write (values are credentials; returned to the caller, never logged or traced), recording export |
@@ -216,7 +216,7 @@ ranges at connect time.
 - URL userinfo is removed; query **and fragment** parameters named like
   secrets are redacted, including percent-encoded names. Session
   listings redact tab URLs the same way.
-- Form extraction omits password field values.
+- Form extraction omits password field values; structured extraction likewise never returns them (`sensitive_value` field error), and `url` fields reject `javascript:`/`data:`/`vbscript:`/`file:` schemes.
 - Errors carry structured details, never credentials.
 
 ## Prompt-injection guidance

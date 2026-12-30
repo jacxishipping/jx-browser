@@ -3819,3 +3819,195 @@ fn checkpoint_resume_across_restart() {
     );
     b2.shutdown();
 }
+
+#[test]
+fn structured_extraction_schema_errors_shadow_frame_and_caps() {
+    let Some(b) = browser("extract") else { return };
+    let base = serve(&[
+        (
+            "/shop",
+            r#"<!doctype html><html><head><title>Shop</title></head><body>
+            <h1>  Spring   Sale </h1>
+            <div class="card" data-sku="A1">
+              <a class="name" href="/p/1">Widget</a>
+              <span class="price">$1,299.00</span>
+              <span class="rating">4.5 stars</span>
+              <span class="stock">yes</span>
+              <ul><li class="tag">new</li><li class="tag">sale</li></ul>
+              <x-badge></x-badge>
+            </div>
+            <div class="card" data-sku="B2">
+              <a class="name" href="/p/2">Gadget</a>
+              <span class="price">free</span>
+              <span class="stock">no</span>
+            </div>
+            <div class="card" data-sku="C3">
+              <a class="name" href="javascript:alert(1)">Trap</a>
+              <span class="price">10</span>
+            </div>
+            <input id="pw" type="password" value="hunter2">
+            <input id="agree" type="checkbox" checked>
+            <table id="t"><thead><tr><th>Name</th><th>Qty</th></tr></thead>
+            <tbody><tr><td>apples</td><td>3</td></tr><tr><td>pears</td><td></td></tr></tbody></table>
+            <iframe name="ex-frame" src="/frame"></iframe>
+            <script>
+            class XBadge extends HTMLElement { connectedCallback() {
+              const r = this.attachShadow({mode:'open'});
+              r.innerHTML = '<span class="badge">shadow-badge</span>';
+            }}
+            customElements.define('x-badge', XBadge);
+            </script></body></html>"#,
+        ),
+        (
+            "/frame",
+            r#"<!doctype html><html><body><div class="item"><span class="v">frame-value</span></div></body></html>"#,
+        ),
+    ]);
+    let handle = b.new_session("agent-extract").unwrap();
+    let mut s = handle.lock().unwrap();
+    let page = s.active().unwrap();
+    page.goto(&format!("{base}/shop")).unwrap();
+
+    let result = page
+        .extract(&serde_json::json!([
+            {"name": "title", "css": "h1", "required": true},
+            {"name": "missing_opt", "css": ".nope"},
+            {"name": "missing_req", "css": ".nope", "required": true},
+            {"name": "ambiguous", "css": ".price", "type": "number"},
+            {"name": "second_price", "locator": {"css": ".price", "nth": 2}, "type": "number"},
+            {"name": "bad_css", "css": "[[["},
+            {"name": "password", "css": "#pw"},
+            {"name": "agree", "css": "#agree", "type": "bool"},
+            {"name": "products", "type": "list", "css": ".card", "required": true, "fields": [
+                {"name": "sku", "type": "attr", "attr": "data-sku"},
+                {"name": "name", "css": ".name", "required": true},
+                {"name": "url", "css": ".name", "type": "url"},
+                {"name": "price", "css": ".price", "type": "number", "required": true},
+                {"name": "rating", "css": ".rating", "type": "number"},
+                {"name": "in_stock", "css": ".stock", "type": "bool"},
+                {"name": "tags", "css": ".tag", "multiple": true},
+                {"name": "badge", "css": ".badge"}
+            ]},
+            {"name": "skus", "type": "list", "css": ".card", "item_type": "attr", "attr": "data-sku", "max_items": 2},
+            {"name": "specs", "css": "#t", "type": "table"}
+        ]))
+        .unwrap();
+    let data = &result["data"];
+    assert_eq!(data["title"], "Spring Sale", "{result}");
+    assert_eq!(data["missing_opt"], serde_json::Value::Null);
+    assert_eq!(data["second_price"], 10);
+    assert_eq!(data["password"], serde_json::Value::Null);
+    assert_eq!(data["agree"], true);
+    let products = data["products"].as_array().unwrap();
+    assert_eq!(products.len(), 3);
+    assert_eq!(products[0]["sku"], "A1");
+    assert_eq!(products[0]["name"], "Widget");
+    assert_eq!(products[0]["url"], format!("{base}/p/1"));
+    assert_eq!(products[0]["price"], 1299);
+    assert_eq!(products[0]["rating"], 4.5);
+    assert_eq!(products[0]["in_stock"], true);
+    assert_eq!(products[0]["tags"], serde_json::json!(["new", "sale"]));
+    assert_eq!(
+        products[0]["badge"], "shadow-badge",
+        "shadow pierced in list scope"
+    );
+    assert_eq!(
+        products[1]["price"],
+        serde_json::Value::Null,
+        "type error is null"
+    );
+    assert_eq!(products[1]["in_stock"], false);
+    assert_eq!(products[1]["rating"], serde_json::Value::Null);
+    assert_eq!(
+        products[2]["url"],
+        serde_json::Value::Null,
+        "javascript: rejected"
+    );
+    assert_eq!(
+        data["skus"],
+        serde_json::json!(["A1", "B2"]),
+        "max_items caps"
+    );
+    assert_eq!(data["specs"]["headers"], serde_json::json!(["Name", "Qty"]));
+    assert_eq!(data["specs"]["rows"][0]["Name"], "apples");
+    assert_eq!(data["specs"]["rows"][0]["Qty"], "3");
+    assert_eq!(data["specs"]["rows"][1]["Qty"], serde_json::Value::Null);
+
+    let errors: Vec<(&str, &str)> = result["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["path"].as_str().unwrap(), e["code"].as_str().unwrap()))
+        .collect();
+    for want in [
+        ("missing_req", "missing_required"),
+        ("ambiguous", "ambiguous"),
+        ("bad_css", "invalid_locator"),
+        ("password", "sensitive_value"),
+        ("products[1].price", "type_error"),
+        ("products[2].url", "type_error"),
+        ("skus", "truncated"),
+    ] {
+        assert!(
+            errors.contains(&want),
+            "missing error {want:?} in {errors:?}"
+        );
+    }
+    assert!(
+        !result.to_string().contains("hunter2"),
+        "password value must never appear"
+    );
+
+    // Nested lists + semantic locator + object scope.
+    let nested = page
+        .extract(&serde_json::json!([
+            {"name": "first", "type": "object", "locator": {"css": ".card", "nth": 0}, "fields": [
+                {"name": "buy", "locator": {"role": "link", "accessible_name": "Widget"}, "type": "url"},
+                {"name": "tag_groups", "type": "list", "css": "ul", "fields": [
+                    {"name": "tags", "css": ".tag", "multiple": true}
+                ]}
+            ]}
+        ]))
+        .unwrap();
+    assert_eq!(
+        nested["data"]["first"]["buy"],
+        format!("{base}/p/1"),
+        "{nested}"
+    );
+    assert_eq!(
+        nested["data"]["first"]["tag_groups"][0]["tags"],
+        serde_json::json!(["new", "sale"])
+    );
+    assert_eq!(nested["errors"].as_array().unwrap().len(), 0, "{nested}");
+
+    // Frame extraction.
+    let listing = page.frames().unwrap();
+    let frame_id = listing["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "ex-frame")
+        .expect("frame")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let framed = page
+        .extract_frame(
+            &frame_id,
+            &serde_json::json!([{"name": "v", "css": ".v", "required": true}]),
+        )
+        .unwrap();
+    assert_eq!(framed["data"]["v"], "frame-value", "{framed}");
+
+    // Schema problems fail the call before anything runs.
+    for bad in [
+        serde_json::json!([{"name": "a", "type": "nope"}]),
+        serde_json::json!([{"name": "a"}, {"name": "a"}]),
+        serde_json::json!([{"name": "a", "css": ".x", "multiple": true, "max_items": 1001}]),
+    ] {
+        let err = page.extract(&bad).unwrap_err();
+        assert_eq!(err.kind, jx_core::ErrorKind::InvalidArgument, "{err}");
+    }
+    drop(s);
+    b.shutdown();
+}

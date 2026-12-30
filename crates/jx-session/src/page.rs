@@ -1514,6 +1514,23 @@ impl Page {
         }
     }
 
+    /// Structured extraction inside a frame (see
+    /// [`super::extract`]): declarative schema, per-field errors,
+    /// shadow-piercing scoped locators.
+    pub fn extract_frame(&mut self, frame_id: &str, fields: &Value) -> JxResult<Value> {
+        self.frame_entry(frame_id)?;
+        let context_id = self.frame_context(frame_id)?;
+        match super::extract::extract(&mut self.conn, fields, Some(context_id)) {
+            Ok(v) => Ok(v),
+            Err(e) if e.kind == ErrorKind::InvalidArgument => Err(e),
+            Err(_) => {
+                self.frame_contexts.remove(frame_id);
+                let context_id = self.frame_context(frame_id)?;
+                super::extract::extract(&mut self.conn, fields, Some(context_id))
+            }
+        }
+    }
+
     /// Click an element inside a frame with real mouse events at
     /// main-viewport coordinates.
     pub fn click_frame(&mut self, frame_id: &str, locator: &Locator) -> JxResult<LocatorOutcome> {
@@ -1707,6 +1724,13 @@ impl Page {
 
     pub fn text(&mut self) -> JxResult<String> {
         jx_dom::dom::get_text(&mut self.conn, None)
+    }
+
+    /// Structured extraction with a declarative field schema
+    /// (see [`super::extract`]). Returns `{data, errors}`; field
+    /// problems are per-field errors, schema problems fail the call.
+    pub fn extract(&mut self, fields: &Value) -> JxResult<Value> {
+        super::extract::extract(&mut self.conn, fields, None)
     }
 
     pub fn get_dom(&mut self, selector: Option<&str>) -> JxResult<String> {

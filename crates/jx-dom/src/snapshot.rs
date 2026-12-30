@@ -341,7 +341,7 @@ fn js_str(s: &str) -> JxResult<String> {
 /// Shared in-page helpers for semantic matching: accessible name,
 /// implicit role, label text, visibility. One copy, embedded in every
 /// strategy expression. All page content is read-only data here.
-const LOCATOR_HELPERS_JS: &str = r#"
+pub const LOCATOR_HELPERS_JS: &str = r#"
   const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
   const matchText = (hay, want, exact) => {
     const h = norm(hay), w = norm(want);

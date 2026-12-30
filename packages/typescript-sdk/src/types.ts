@@ -105,6 +105,65 @@ export interface LocatorOutcome {
   strategy: string;
 }
 
+/** Structured-extraction field type. */
+export type ExtractFieldType =
+  | "text"
+  | "number"
+  | "bool"
+  | "url"
+  | "attr"
+  | "html"
+  | "table"
+  | "object"
+  | "list";
+
+/**
+ * One declarative extraction field. Locators use the usual
+ * strategies, scoped to the enclosing object/list item, piercing
+ * open shadow roots; hidden elements match; no locator reads the
+ * scope element itself. Single fields are strict (>1 match is an
+ * ambiguous field error unless `nth` is set in the locator).
+ */
+export interface ExtractField {
+  name: string;
+  /** CSS shorthand for `locator: { css }` (give one, not both). */
+  css?: string;
+  locator?: Locator;
+  /** Default "text". */
+  type?: ExtractFieldType;
+  /** Scalar item type for type "list" without `fields`. */
+  item_type?: Exclude<ExtractFieldType, "object" | "list">;
+  /** Attribute name for type/item_type "attr". */
+  attr?: string;
+  required?: boolean;
+  /** Collect every match as a list of scalars (scalar/table types). */
+  multiple?: boolean;
+  /** List/table cap, 1..=1000 (default 100; table rows default 1000). */
+  max_items?: number;
+  /** Subfields for type "object", or object items for type "list". */
+  fields?: ExtractField[];
+}
+
+/** One per-field extraction problem; never fails the whole call. */
+export interface ExtractError {
+  /** JSON path, e.g. "products[2].price". */
+  path: string;
+  code:
+    | "missing_required"
+    | "type_error"
+    | "ambiguous"
+    | "invalid_locator"
+    | "truncated"
+    | "sensitive_value";
+  message: string;
+}
+
+/** Structured extraction result: data plus per-field errors. */
+export interface ExtractResult {
+  data: Record<string, unknown>;
+  errors: ExtractError[];
+}
+
 export type ScreenshotFormat = "png" | "jpeg";
 
 export interface BoundingBox {

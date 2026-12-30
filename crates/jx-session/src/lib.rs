@@ -9,6 +9,7 @@ pub mod actions;
 pub mod browser;
 pub mod checkpoint;
 pub mod emulation;
+pub mod extract;
 pub mod page;
 pub mod recording;
 pub mod session;

@@ -283,9 +283,8 @@ impl Api {
                 Some("snapshot"),
                 explicit_bytes.unwrap_or(resp.body.len() as u64),
             ),
-            "text" | "a11y" | "aria-snapshot" | "elements" | "links" | "forms" | "frames" => {
-                (Some("snapshot"), resp.body.len() as u64)
-            }
+            "text" | "a11y" | "aria-snapshot" | "elements" | "links" | "forms" | "frames"
+            | "extract" => (Some("snapshot"), resp.body.len() as u64),
             _ => (None, 0),
         };
         if kind.is_some() {
@@ -778,6 +777,23 @@ impl Api {
                 let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let forms = s.active()?.get_forms()?;
                 Ok(Response::json(200, &json!(forms)))
+            }
+
+            ["v1", "sessions", id, "extract"] => {
+                if req.method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let fields = body
+                    .get("fields")
+                    .cloned()
+                    .ok_or_else(|| JxError::invalid_argument("missing fields array"))?;
+                let handle = self.session(id, Operation::Extract, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let result = match body.get("frame_id").and_then(Value::as_str) {
+                    Some(fid) => s.active()?.extract_frame(fid, &fields)?,
+                    None => s.active()?.extract(&fields)?,
+                };
+                Ok(Response::json(200, &result))
             }
 
             ["v1", "sessions", id, "tabs"] => match req.method.as_str() {

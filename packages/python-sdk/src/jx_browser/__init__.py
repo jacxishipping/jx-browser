@@ -681,6 +681,25 @@ class Session:
     def tables(self) -> list[Any]:
         return _json_of(self._call("browser_extract_tables"))
 
+    def extract(
+        self,
+        fields: list[dict[str, Any]],
+        frame_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Structured extraction with a declarative field schema.
+
+        Each field: {name, css|locator, type, required, multiple,
+        max_items, attr, item_type, fields}; type is one of
+        text/number/bool/url/attr/html/table/object/list. Returns
+        {"data": ..., "errors": [{path, code, message}]} — field
+        problems never fail the call. READ permission; no
+        arbitrary JS.
+        """
+        args: dict[str, Any] = {"fields": fields}
+        if frame_id is not None:
+            args["frame_id"] = frame_id
+        return _json_of(self._call("browser_extract", args))
+
     # ----- Visual -----
 
     def screenshot(

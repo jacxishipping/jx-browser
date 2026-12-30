@@ -43,6 +43,8 @@ import type {
   ElementInfo,
   EmulationOptions,
   EmulationState,
+  ExtractField,
+  ExtractResult,
   FrameBundle,
   FramesResult,
   InteractiveQuery,
@@ -761,6 +763,18 @@ export class Session {
 
   async tables(): Promise<string[][][]> {
     return jsonOf(await this.call("browser_extract_tables"));
+  }
+
+  /**
+   * Structured extraction with a declarative field schema (READ;
+   * no arbitrary JS). Returns {data, errors}: field problems are
+   * per-field errors with JSON paths, never a failed call.
+   */
+  async extract(
+    fields: ExtractField[],
+    options: { frame_id?: string } = {},
+  ): Promise<ExtractResult> {
+    return jsonOf(await this.call("browser_extract", { fields, ...options }));
   }
 
   // ----- Visual -----

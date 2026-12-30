@@ -161,6 +161,30 @@ def test_navigate_inspect_and_screenshot(browser: JXBrowser, page_url: str) -> N
     links = session.links()
     assert any("/more" in link["href"] for link in links)
 
+    extracted = session.extract(
+        [
+            {"name": "title", "css": "h1", "required": True},
+            {
+                "name": "links",
+                "type": "list",
+                "css": "a[href]",
+                "fields": [
+                    {"name": "label", "required": True},
+                    {"name": "url", "type": "url"},
+                ],
+            },
+            {"name": "missing", "css": ".nope", "required": True},
+        ]
+    )
+    assert extracted["data"]["title"] == "SDK E2E"
+    assert any(
+        link["label"] == "More" and "/more" in link["url"]
+        for link in extracted["data"]["links"]
+    )
+    assert [(e["path"], e["code"]) for e in extracted["errors"]] == [
+        ("missing", "missing_required")
+    ]
+
     logs = session.network_logs()
     assert any(e["event"] == "request" and "127.0.0.1" in e["url"] for e in logs)
 

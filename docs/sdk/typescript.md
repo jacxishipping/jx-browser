@@ -47,7 +47,7 @@ await browser.close();
   `waitForSelector`, `waitForText`, `waitForUrl`, `waitForLoadState`,
   `setDialogPolicy`, `dialogs`, `download`, `downloads`, `setEmulation`, `getEmulation`,
   `cookies`, `setCookie`, `deleteCookies`, `clearStorage`, `content`, `text`,
-  `accessibilityTree`, `ariaSnapshot`, `interactiveElements`, `links`, `tables`, `screenshot`,
+  `accessibilityTree`, `ariaSnapshot`, `interactiveElements`, `links`, `tables`, `extract` (declarative structured extraction, `{data, errors}`), `screenshot`,
   `fullPageScreenshot`, `elementScreenshot`, `pdf`, `evaluate` (ADMIN), `networkLogs`, `consoleLogs`, `addRouteRule`,
   `listFrames`, `waitForFrame` (plus `frame_id` options on `click`/`fill`/`text`/`compactPage`/`interactiveElements`), `listRouteRules`, `clearRouteRules`, `setBodyCapture`, `pageErrors`, `exportRecording`, `replay`, `captureFrames`, `reload`, `compactPage`,
   `saveProfile`, `checkpoint` (ADMIN), `har`, `trace`, `status`, `close`; `JXBrowser` also has `listCheckpoints` / `restoreCheckpoint` / `deleteCheckpoint` for resume after a server restart

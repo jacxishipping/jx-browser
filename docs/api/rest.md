@@ -55,6 +55,7 @@ asks for the token itself and talks to the same API.
 | GET | `/v1/sessions/{id}/aria-snapshot?max_nodes=` | Compact ARIA snapshot text (role/name/state, bounded) |
 | GET | `/v1/sessions/{id}/links` | Links |
 | GET | `/v1/sessions/{id}/forms` | Forms |
+| POST | `/v1/sessions/{id}/extract` | `{"fields": [...], "frame_id"?}` — declarative structured extraction (same schema/semantics as MCP `browser_extract`); returns `{data, errors}` |
 | GET | `/v1/sessions/{id}/tabs` | Tabs |
 | GET | `/v1/sessions/{id}/frames` | Frames of the active tab (id, parent_id, name, redacted url, main, depth) |
 | POST | `/v1/sessions/{id}/click` | `{"locator": {...}, "frame_id"?}` |
