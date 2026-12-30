@@ -822,6 +822,7 @@ impl LiveAuth {
                 "audit".into(),
                 "max_actions_per_session".into(),
                 "max_snapshot_bytes_per_session".into(),
+                "watch".into(),
             ],
             tokens_before: before.len(),
             tokens_after: cfg.api_tokens.len(),

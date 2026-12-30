@@ -32,6 +32,8 @@ pub enum Operation {
     A11yAudit,
     /// Read the bounded console-message ring.
     GetConsoleLogs,
+    /// List page-change watches / wait for a change event.
+    GetWatches,
     // INTERACT
     Navigate,
     Click,
@@ -69,6 +71,11 @@ pub enum Operation {
     ManageCookies,
     /// Recording export carries URLs/locators like the trace bundle.
     ExportRecording,
+    /// Start/stop a page-change watch. NETWORK: a watch polls in
+    /// the background and may POST signed change events to an
+    /// operator-allowlisted webhook host (egress), so it sits with
+    /// the other network-surface operations, not READ.
+    ManageWatches,
     // ADMIN
     /// Arbitrary JavaScript in the page: full page control (read
     /// non-HttpOnly cookies/storage, act as the logged-in user), so
@@ -115,12 +122,13 @@ impl Operation {
             | GetPermissions
             | GetTakeover
             | A11yAudit
-            | GetConsoleLogs => Permission::Read,
+            | GetConsoleLogs
+            | GetWatches => Permission::Read,
             Navigate | Click | Type | Fill | Press | Hover | Scroll | SelectOption | Check
             | DragAndDrop | SetDialogPolicy | SetPopupPolicy | Emulate | Replay | RequestHuman
             | ClipboardWrite => Permission::Interact,
             Download | UploadFile => Permission::Download,
-            GetNetworkLogs | InterceptNetwork | ManageCookies | ExportRecording => {
+            GetNetworkLogs | InterceptNetwork | ManageCookies | ExportRecording | ManageWatches => {
                 Permission::Network
             }
             Evaluate
@@ -154,6 +162,7 @@ impl Operation {
             GetTakeover => "get_takeover",
             A11yAudit => "a11y_audit",
             GetConsoleLogs => "get_console_logs",
+            GetWatches => "get_watches",
             Navigate => "navigate",
             Click => "click",
             Type => "type",
@@ -176,6 +185,7 @@ impl Operation {
             InterceptNetwork => "intercept_network",
             ManageCookies => "manage_cookies",
             ExportRecording => "export_recording",
+            ManageWatches => "manage_watches",
             Evaluate => "evaluate",
             ManageBrowserPermissions => "manage_browser_permissions",
             HumanInput => "human_input",

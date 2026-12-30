@@ -30,7 +30,7 @@ finally:
 
 - `JXBrowser.launch(...)`, `new_session(...)`, `list_sessions()`, `attach(id)`, `list_checkpoints()` / `restore_checkpoint(id)` / `delete_checkpoint(id)`, `close()`
 - `Session`: `goto`/`navigate`, `back`, `forward`, `new_page`, `close_page`,
-  `list_tabs`, `focus_tab`, `list_popups`, `wait_for_popup`, `set_popup_policy`, `tab_events`, `set_permission` (ADMIN), `list_permissions`, `reset_permissions` (ADMIN), `click`, `double_click`, `fill`, `type`, `hover`, `press`,
+  `list_tabs`, `focus_tab`, `list_popups`, `wait_for_popup`, `set_popup_policy`, `tab_events`, `start_watch`/`list_watches`/`wait_for_change`/`stop_watch` (page-change watching; start/stop NETWORK, webhook hosts operator-allowlisted), `set_permission` (ADMIN), `list_permissions`, `reset_permissions` (ADMIN), `click`, `double_click`, `fill`, `type`, `hover`, `press`,
   `scroll`, `select_option`, `check`, `uncheck`, `drag_and_drop`,
   `upload_files`, `wait_for_selector`, `wait_for_text`, `wait_for_url`,
   `wait_for_load_state`, `list_frames`, `wait_for_frame` (plus `frame_id=` on `click`/`fill`/`text`/`compact_page`), `set_dialog_policy`, `dialogs`, `download`,

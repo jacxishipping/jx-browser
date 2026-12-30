@@ -421,6 +421,36 @@ class Session:
         """Takeover state + audit trail (never input content)."""
         return _json_of(self._call("browser_get_takeover"))
 
+
+    def start_watch(self, spec: dict[str, Any]) -> dict[str, Any]:
+        """Start a page-change watch (kind locator/text/url).
+
+        Changes become hash events; optional webhook_url POSTs them
+        HMAC-signed to an operator-allowlisted host. NETWORK."""
+        return _json_of(self._call("browser_start_watch", dict(spec)))
+
+    def list_watches(self) -> dict[str, Any]:
+        """Watches on this session with retained change events."""
+        return _json_of(self._call("browser_list_watches"))
+
+    def wait_for_change(
+        self,
+        watch_id: str,
+        since_seq: Optional[int] = None,
+        timeout_ms: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Block until a watch records a change, ends, or times out."""
+        args: dict[str, Any] = {"watch_id": watch_id}
+        if since_seq is not None:
+            args["since_seq"] = since_seq
+        if timeout_ms is not None:
+            args["timeout_ms"] = timeout_ms
+        return _json_of(self._call("browser_wait_for_change", args))
+
+    def stop_watch(self, watch_id: str) -> dict[str, Any]:
+        """Stop a watch; its events stay readable. NETWORK."""
+        return _json_of(self._call("browser_stop_watch", {"watch_id": watch_id}))
+
     def set_permission(
         self, permission: str, setting: str, origin: Optional[str] = None
     ) -> dict[str, Any]:

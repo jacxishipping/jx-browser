@@ -516,6 +516,27 @@ pub fn tools() -> Vec<ToolDef> {
             description: "Current human-takeover state plus bounded audit trail (who/when/reason/outcome/input-event count; never input content).",
             input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
         },
+
+        ToolDef {
+            name: "browser_start_watch",
+            description: "Watch a locator/text/url condition on a tab in the background (poll interval_ms 250..=60000, ttl_seconds 10..=86400, max 16 active per session). Baseline is captured at start; changes become events (hashes + state, bounded text only with include_text=true) readable via browser_list_watches / browser_wait_for_change. Optional webhook_url POSTs each event HMAC-SHA256 signed (X-JX-Signature) — only to operator-allowlisted hosts (config watch.webhook_allowed_hosts); private destinations need an exact allowlist entry. Requires NETWORK permission.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "kind": { "type": "string", "enum": ["locator", "text", "url"] }, "locator": locator_schema(), "selector": { "type": "string" }, "text": { "type": "string" }, "url_pattern": { "type": "string" }, "interval_ms": { "type": "integer", "minimum": 250, "maximum": 60000 }, "ttl_seconds": { "type": "integer", "minimum": 10, "maximum": 86400 }, "webhook_url": { "type": "string" }, "include_text": { "type": "boolean" }, "tab_id": { "type": "string" } }), &["session_id", "kind"]),
+        },
+        ToolDef {
+            name: "browser_list_watches",
+            description: "List the session's page-change watches with state, baseline/last hashes, retained change events, and webhook delivery counters (host only, never the URL or secret).",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_wait_for_change",
+            description: "Block until a watch records a change event with seq > since_seq (default 0), the watch ends (expired/error/stopped), or timeout_ms (default 30000, max 120000) expires. Returns events and timed_out flag; poll in slices with since_seq = next_seq - 1.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "watch_id": { "type": "string" }, "since_seq": { "type": "integer", "minimum": 0 }, "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 120000 } }), &["session_id", "watch_id"]),
+        },
+        ToolDef {
+            name: "browser_stop_watch",
+            description: "Stop a page-change watch. Its recorded events stay readable via browser_list_watches. Requires NETWORK permission.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "watch_id": { "type": "string" } }), &["session_id", "watch_id"]),
+        },
         ToolDef {
             name: "browser_get_status",
             description: "Status of one session (or all sessions when session_id is omitted).",
@@ -1941,6 +1962,43 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             Ok(json_text(&s.active()?.clear_storage()?))
         }
+
+        "browser_start_watch" => {
+            let mut spec_json = args.clone();
+            if let Some(obj) = spec_json.as_object_mut() {
+                obj.remove("session_id");
+            }
+            let spec = jx_session::watch::WatchSpec::from_json(&spec_json)?;
+            let handle = browser.get(&session_id, &agent, Operation::ManageWatches)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.start_watch(spec, browser.watch_config())?))
+        }
+        "browser_list_watches" => {
+            let handle = browser.get(&session_id, &agent, Operation::GetWatches)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.list_watches()))
+        }
+        "browser_wait_for_change" => {
+            let watch_id = require_str(args, "watch_id")?.to_string();
+            let since_seq = args.get("since_seq").and_then(Value::as_u64).unwrap_or(0);
+            let timeout = jx_session::page::wait_timeout(
+                args.get("timeout_ms").and_then(Value::as_u64),
+                std::time::Duration::from_secs(30),
+            )?;
+            let handle = browser.get(&session_id, &agent, Operation::GetWatches)?;
+            let watch = {
+                let s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                s.watch_handle(&watch_id)?
+            };
+            // No session lock held while waiting.
+            Ok(json_text(&watch.wait_for_change(since_seq, timeout)))
+        }
+        "browser_stop_watch" => {
+            let watch_id = require_str(args, "watch_id")?.to_string();
+            let handle = browser.get(&session_id, &agent, Operation::ManageWatches)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.stop_watch(&watch_id)?))
+        }
         "browser_get_status" => {
             let handle = browser.get(&session_id, &agent, Operation::GetStatus)?;
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
@@ -2398,6 +2456,10 @@ mod tests {
             "browser_list_checkpoints",
             "browser_restore_checkpoint",
             "browser_delete_checkpoint",
+            "browser_start_watch",
+            "browser_list_watches",
+            "browser_wait_for_change",
+            "browser_stop_watch",
             "browser_get_audit_log",
             "browser_reload_config",
         ] {

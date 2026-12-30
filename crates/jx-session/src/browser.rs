@@ -139,6 +139,10 @@ pub struct Browser {
     /// Live auth/hardening state (tokens, rate limits, trusted
     /// proxies) shared by REST and MCP; reloadable without restart.
     live_auth: Arc<jx_core::LiveAuth>,
+    /// Operator watch config (webhook allowlist/signing), shared
+    /// across clones and updated on live config reload. A watch
+    /// snapshots it at start; reload affects new watches.
+    watch_config: Arc<Mutex<jx_core::WatchConfig>>,
 }
 
 /// Cloning shares the session registry (all state is behind Arcs):
@@ -156,6 +160,7 @@ impl Clone for Browser {
             default_quota: Arc::clone(&self.default_quota),
             audit: Arc::clone(&self.audit),
             live_auth: Arc::clone(&self.live_auth),
+            watch_config: Arc::clone(&self.watch_config),
         }
     }
 }
@@ -203,6 +208,7 @@ impl Browser {
             default_quota: Arc::new(Mutex::new(UsageQuota::default())),
             audit: Arc::new(jx_core::AuditLog::default()),
             live_auth: Arc::new(jx_core::LiveAuth::uninstalled()),
+            watch_config: Arc::new(Mutex::new(jx_core::WatchConfig::default())),
         };
         browser.ensure_warm_pool();
         browser.start_reaper();
@@ -263,6 +269,12 @@ impl Browser {
         self.live_auth = Arc::new(jx_core::LiveAuth::new(cfg, path));
         self.set_audit_config(cfg.audit.clone());
         self.set_default_quota(cfg.usage_quota());
+        *lock(&self.watch_config) = cfg.watch.clone();
+    }
+
+    /// Current operator watch config snapshot.
+    pub fn watch_config(&self) -> jx_core::WatchConfig {
+        lock(&self.watch_config).clone()
     }
 
     /// Live config reload: re-read the startup config file, swap
@@ -276,6 +288,7 @@ impl Browser {
             .map_err(|e| jx_core::JxError::new(jx_core::ErrorKind::Conflict, e))?;
         self.set_audit_config(cfg.audit.clone());
         self.set_default_quota(cfg.usage_quota());
+        *lock(&self.watch_config) = cfg.watch.clone();
         let mut closed = 0;
         for name in &report.revoked {
             closed += self.close_sessions_for_owner(name);
@@ -1199,6 +1212,7 @@ impl Browser {
         let controller = self.controller.clone();
         let audit = Arc::clone(&self.audit);
         let live_auth = Arc::clone(&self.live_auth);
+        let watch_config = Arc::clone(&self.watch_config);
         std::thread::spawn(move || {
             // A lightweight Browser view over the same shared state.
             let view = Browser {
@@ -1215,6 +1229,7 @@ impl Browser {
                 default_quota: Arc::new(Mutex::new(UsageQuota::default())),
                 audit,
                 live_auth,
+                watch_config,
             };
             while !closed.load(std::sync::atomic::Ordering::Relaxed) {
                 // Sleep in slices so shutdown is noticed promptly.

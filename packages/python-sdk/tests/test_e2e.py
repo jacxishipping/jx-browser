@@ -516,6 +516,20 @@ def test_actions_waits_dialogs_downloads_emulation_cookies_routes_errors(
     assert session.wait_for_human(50)["takeover"]["status"] == "awaiting_human"
     assert session.wait_for_human()["takeover"]["status"] == "timeout"
     assert len(session.takeover_state()["audit"]) == 1
+    # Page-change watch: baseline, mutation event, list, stop.
+    watch = session.start_watch(
+        {"kind": "locator", "selector": "#dblout", "interval_ms": 250}
+    )["watch"]
+    assert watch["state"] == "active", watch
+    session.double_click({"css": "#dbl"})
+    changed = session.wait_for_change(watch["watch_id"], timeout_ms=10000)
+    assert changed["timed_out"] is False, changed
+    assert changed["events"][0]["type"] == "page.changed", changed
+    assert changed["events"][0]["previous_hash"] != changed["events"][0]["hash"]
+    assert "text" not in changed["events"][0], changed
+    listed = session.list_watches()
+    assert any(w["watch_id"] == watch["watch_id"] for w in listed["watches"]), listed
+    assert session.stop_watch(watch["watch_id"])["watch"]["state"] == "stopped"
     # Audit log + live config reload (operator surface).
     audit = browser.audit_log(1000)
     assert any(

@@ -44,5 +44,10 @@
     "file_max_bytes": 16777216
   },
   "trusted_proxies": [],
-  "require_forwarded_https": false
+  "require_forwarded_https": false,
+  "watch": {
+    "webhook_allowed_hosts": [],
+    "webhook_secret_env": "JX_WATCH_WEBHOOK_SECRET",
+    "webhook_timeout_ms": 5000
+  }
 }
