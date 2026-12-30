@@ -9,6 +9,7 @@ pub mod a11y;
 pub mod actions;
 pub mod browser;
 pub mod checkpoint;
+pub mod compat;
 pub mod emulation;
 pub mod extract;
 pub mod page;

@@ -35,13 +35,13 @@ finally:
   `upload_files`, `wait_for_selector`, `wait_for_text`, `wait_for_url`,
   `wait_for_load_state`, `list_frames`, `wait_for_frame` (plus `frame_id=` on `click`/`fill`/`text`/`compact_page`), `set_dialog_policy`, `dialogs`, `download`,
   `downloads`, `set_emulation`, `get_emulation`, `cookies`, `set_cookie`, `delete_cookies`,
-  `clear_storage`, `content`, `text`, `accessibility_tree`, `aria_snapshot`,
+  `clear_storage`, `export_storage_state` (ADMIN), `import_storage_state`, `content`, `text`, `accessibility_tree`, `aria_snapshot`,
   `interactive_elements`, `links`, `tables`, `extract` (declarative structured extraction, `{data, errors}`),
   `screenshot`/`element_screenshot`, `pdf` (returns `Pdf(data, mime_type)`), `evaluate` (ADMIN), `network_logs`,
-  `console_logs`, `a11y_audit`, `clipboard_read` (ADMIN), `clipboard_write`, `add_route_rule`, `list_route_rules`, `clear_route_rules`,
+  `console_logs`, `a11y_audit`, `clipboard_read` (ADMIN), `clipboard_write`, `add_route_rule`, `import_har`, `list_route_rules`, `clear_route_rules`,
   `set_body_capture`, `page_errors`, `export_recording`, `replay`, `capture_frames`, `reload`, `compact_page`, `save_profile`, `checkpoint` (ADMIN), `har`, `trace`, `status`,
   `close`
-- Launch options include `profile`, `isolation` and `emulation`
+- Launch options include `profile`, `storage_state` (Playwright storage state, mutually exclusive with `profile`), `isolation` and `emulation`
   (viewport/locale/timezone/geolocation/user_agent, also settable live
   via `set_emulation`).
 - `McpClient` for raw MCP access; `JXError` with optional `.kind`.

@@ -237,6 +237,11 @@ pub struct Session {
     /// `crate::watch`). Poll threads own their own CDP
     /// connections and never hold this session's lock.
     pub watches: Vec<std::sync::Arc<crate::watch::Watch>>,
+    /// Imported storage-state localStorage by origin, retained so
+    /// tabs opened later inherit it via init scripts (see
+    /// `crate::compat`). Bounded by the import validator; values are
+    /// credentials and never logged or traced.
+    pub(crate) imported_local_storage: std::collections::BTreeMap<String, Vec<(String, String)>>,
 }
 
 /// Maximum tabs per session. Each tab is a renderer; uncapped tab
@@ -344,6 +349,7 @@ impl Session {
             retired_network: Default::default(),
             takeover: Default::default(),
             watches: Vec::new(),
+            imported_local_storage: Default::default(),
         };
         session.new_page_with(&opts)?;
         session.start_tab_watcher();
@@ -444,6 +450,7 @@ impl Session {
             retired_network: Default::default(),
             takeover: Default::default(),
             watches: Vec::new(),
+            imported_local_storage: Default::default(),
         };
         session.attach_target(&opts, &target_id)?;
         session.start_tab_watcher();
@@ -478,6 +485,7 @@ impl Session {
         );
         page.enable_domains()?;
         page.inherit_dialog_policy(self.dialog_policy, self.dialog_prompt_text.clone());
+        self.inherit_imported_local_storage(&mut page)?;
         self.pages.push(page);
         self.active_page = self.pages.len() - 1;
         Ok(())
@@ -554,6 +562,7 @@ impl Session {
         );
         page.enable_domains()?;
         page.inherit_dialog_policy(self.dialog_policy, self.dialog_prompt_text.clone());
+        self.inherit_imported_local_storage(&mut page)?;
         self.pages.push(page);
         self.active_page = self.pages.len() - 1;
         Ok(self.pages.last().expect("just pushed"))

@@ -73,7 +73,7 @@ asks for the token itself and talks to the same API.
 | GET | `/health` | Liveness (no auth) |
 | GET | `/v1/status` | Version, uptime, sessions |
 | GET | `/v1/sessions` | List sessions |
-| POST | `/v1/sessions` | Launch a session (`{"owner", "mode"?, "permission"?, "profile"?, "isolation"?, "emulation"?}`) |
+| POST | `/v1/sessions` | Launch a session (`{"owner", "mode"?, "permission"?, "profile"?, "storage_state"?, "isolation"?, "emulation"?}`; `storage_state` is a Playwright storage state, mutually exclusive with `profile`) |
 | GET | `/v1/sessions/{id}` | One session's info, tabs and `usage` counters |
 | GET | `/v1/sessions/{id}/usage` | Usage counters + quota (counts/bytes only) |
 | GET | `/metrics` | Prometheus exposition incl. per-owner usage gauges and hardening counters (auth) |
@@ -142,7 +142,10 @@ asks for the token itself and talks to the same API.
 | POST | `/v1/sessions/{id}/cookies` | Set one cookie (`{"name", "value", ...}`); NETWORK permission |
 | DELETE | `/v1/sessions/{id}/cookies` | Delete cookies by `{"name", "url"?, "domain"?, "path"?}`; NETWORK permission |
 | POST | `/v1/sessions/{id}/clear-storage` | Clear cookies + web storage for the active origin; NETWORK permission |
+| GET | `/v1/sessions/{id}/storage-state` | Export Playwright storage state (cookies + per-origin localStorage); ADMIN session, result is a credential |
+| POST | `/v1/sessions/{id}/storage-state` | Import Playwright storage state `{"storage_state": {...}}` (strictly validated; NETWORK); returns counts |
 | GET | `/v1/sessions/{id}/har` | Network HAR 1.2 export (redacted) |
+| POST | `/v1/sessions/{id}/har/import` | Import HAR as exact-URL fulfill route rules `{"har": {...}, "url_pattern"?, "not_found"?}` (NETWORK; GET entries only, sensitive headers dropped, bodies not echoed) |
 | GET | `/v1/sessions/{id}/trace` | Action trace bundle |
 | GET | `/v1/sessions/{id}/recording` | Recording export: replayable steps + generated TS/Python code (placeholders, never sensitive values); NETWORK permission |
 | POST | `/v1/sessions/{id}/replay` | `{"steps": [...], "substitutions"?, "step_timeout_ms"?, "stop_on_error"?}`; validated step vocabulary only, evaluate steps rejected; upload steps need DOWNLOAD |
@@ -161,7 +164,8 @@ asks for the token itself and talks to the same API.
 | GET | `/v1/sessions/{id}/body-capture` | Response-body capture state (NETWORK) |
 | POST | `/v1/sessions/{id}/body-capture` | `{"enabled": bool, "max_body_bytes"?}` — opt-in, off by default (NETWORK) |
 
-Route patterns are anchored URL globs (`*`/`?`); first match wins.
+Route patterns are anchored URL globs (`*`/`?`, `\` escapes the next
+character); first match wins.
 Fulfill/abort answer locally without network access; continue is still
 SSRF-policy-checked per request and cannot allowlist private
 addresses. Policy and rules also cover service-worker/worker requests

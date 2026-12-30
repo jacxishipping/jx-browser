@@ -53,6 +53,8 @@ import type {
   ExtractResult,
   FrameBundle,
   FramesResult,
+  HarImportOptions,
+  HarImportResult,
   InteractiveQuery,
   LoadState,
   Locator,
@@ -76,6 +78,8 @@ import type {
   ScreenshotOptions,
   SessionInfo,
   SessionUsage,
+  StorageState,
+  StorageStateImportResult,
   TabEventsResult,
   RequestHumanOptions,
   TakeoverReason,
@@ -151,6 +155,8 @@ export interface LaunchOptions {
   permission?: Permission;
   /** Saved auth profile to restore (cookies + localStorage). */
   profile?: string;
+  /** Playwright storage state to import at launch. Mutually exclusive with profile. */
+  storageState?: StorageState;
   /** "process" (default, dedicated Chromium) or "context" (shared process, denser, weaker isolation). */
   isolation?: "process" | "context";
   /** Test emulation applied at launch (viewport/locale/timezone/geolocation/user agent). */
@@ -328,6 +334,7 @@ export class JXBrowser {
       ...(options.owner ? { owner: options.owner } : {}),
       ...(options.permission ? { permission: options.permission } : {}),
       ...(options.profile ? { profile: options.profile } : {}),
+      ...(options.storageState !== undefined ? { storage_state: options.storageState } : {}),
       ...(options.isolation ? { isolation: options.isolation } : {}),
       ...(options.emulation ? { emulation: options.emulation } : {}),
     });
@@ -344,6 +351,7 @@ export class JXBrowser {
       ...(overrides.owner ? { owner: overrides.owner } : {}),
       ...(overrides.permission ? { permission: overrides.permission } : {}),
       ...(overrides.profile ? { profile: overrides.profile } : {}),
+      ...(overrides.storageState !== undefined ? { storage_state: overrides.storageState } : {}),
       ...(overrides.isolation ? { isolation: overrides.isolation } : {}),
       ...(overrides.emulation ? { emulation: overrides.emulation } : {}),
     };
@@ -788,6 +796,20 @@ export class Session {
     return jsonOf(await this.call("browser_clear_storage"));
   }
 
+  /**
+   * Export Playwright storage state (cookies + per-origin
+   * localStorage; never sessionStorage/IndexedDB). ADMIN session;
+   * the result is a credential.
+   */
+  async exportStorageState(): Promise<StorageState> {
+    return jsonOf(await this.call("browser_export_storage_state"));
+  }
+
+  /** Import Playwright storage state into this session; returns counts. */
+  async importStorageState(state: StorageState): Promise<StorageStateImportResult> {
+    return jsonOf(await this.call("browser_import_storage_state", { storage_state: state }));
+  }
+
   // ----- Inspection -----
 
   /** Serialized HTML of the page or a selector. */
@@ -926,6 +948,22 @@ export class Session {
   async addRouteRule(rule: RouteRuleInput): Promise<RouteRule> {
     const r = jsonOf<{ rule: RouteRule }>(await this.call("browser_add_route_rule", rule));
     return r.rule;
+  }
+
+  /**
+   * Import a HAR recording as exact-URL fulfill route rules (GET
+   * entries only; sensitive headers dropped, bodies never echoed).
+   * Unmatched requests fall back to the network unless
+   * `notFound: "abort"`.
+   */
+  async importHar(har: unknown, options: HarImportOptions = {}): Promise<HarImportResult> {
+    return jsonOf(
+      await this.call("browser_import_har", {
+        har,
+        ...(options.urlPattern !== undefined ? { url_pattern: options.urlPattern } : {}),
+        ...(options.notFound !== undefined ? { not_found: options.notFound } : {}),
+      }),
+    );
   }
 
   async listRouteRules(): Promise<RouteRule[]> {

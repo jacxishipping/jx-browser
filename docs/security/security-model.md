@@ -75,6 +75,31 @@ expired files pruned on list/create/restore, corrupt files are an
 explicit error, never a half-restore. List/create responses carry
 redacted tab URLs only.
 
+## Playwright storage state and HAR import
+
+A storage state (cookies + per-origin localStorage) is a credential
+document. Export requires ADMIN, like saving an auth profile;
+values are never logged, traced, or audited (counts only). Import
+treats the document as untrusted: exact Playwright fields only
+(`sessionStorage`/`indexedDB` claims are rejected rather than
+silently dropped), bounded counts and byte sizes, canonical
+origins, cookie name/prefix/SameSite rules, and no duplicates —
+validation completes before anything is applied, and imported
+cookies are verified against the browser's store because Chromium
+can silently reject a cookie. Imported localStorage applies on
+navigation to its origin; it is retained only in memory for the
+session and is never written to checkpoints or profiles unless the
+operator explicitly saves one.
+
+HAR import is route mocking from an untrusted recording: the
+document is bounded and fully validated before any rule is added
+(atomic import), only GET entries become exact-URL fulfill rules,
+sensitive and framing response headers are dropped, and bodies
+never appear in reports, rule lists, logs, or traces. Unmatched
+requests fall back to the network under the normal SSRF policy
+unless the caller explicitly chooses abort; an imported HAR can
+never allowlist a private address.
+
 ## Popups
 
 Page-opened tabs (`target=_blank`, `window.open`) are new targets no

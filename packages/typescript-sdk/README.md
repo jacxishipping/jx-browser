@@ -31,8 +31,8 @@ Navigation/tabs: `goto`, `back`, `forward`, `newPage`, `closePage`,
 `waitForText`, `waitForUrl`, `waitForLoadState`, `setDialogPolicy`,
 `dialogs`, `download`, `downloads`. Emulation/cookies: `setEmulation`, `getEmulation`
 (also a launch option), `cookies`, `setCookie`, `deleteCookies`,
-`clearStorage`. Inspection: `content`, `text`, `accessibilityTree`, `ariaSnapshot`,
+`clearStorage`, `exportStorageState` (ADMIN), `importStorageState` (launch option `storageState`, mutually exclusive with `profile`). Inspection: `content`, `text`, `accessibilityTree`, `ariaSnapshot`,
 `interactiveElements`, `links`, `tables`, `compactPage`, `screenshot`,
 `fullPageScreenshot`, `elementScreenshot`, `pdf`, `evaluate` (ADMIN), `listFrames`, `waitForFrame`. Network: `networkLogs`, `consoleLogs`, `a11yAudit`, `clipboardRead` (ADMIN), `clipboardWrite`,
-`addRouteRule`, `listRouteRules`, `clearRouteRules`, `setBodyCapture`, `pageErrors`, `exportRecording`, `replay`, `captureFrames`, `reload`,
+`addRouteRule`, `importHar`, `listRouteRules`, `clearRouteRules`, `setBodyCapture`, `pageErrors`, `exportRecording`, `replay`, `captureFrames`, `reload`,
 `har`, `trace`. Plus `saveProfile`, `checkpoint` (ADMIN), `status`, `close`; browser-level `listCheckpoints` / `restoreCheckpoint` / `deleteCheckpoint` resume sessions after a server restart.

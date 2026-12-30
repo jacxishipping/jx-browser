@@ -16,9 +16,12 @@
 //!
 //! Pattern semantics: an anchored glob over the whole URL. `*` matches
 //! any sequence (including empty), `?` matches exactly one character,
-//! everything else is literal. Matching is case-sensitive; write
-//! `https://api.example.com/*` or `*/api/items*` accordingly. There is
-//! no regex and no substring mode — `*` at both ends gives substring.
+//! everything else is literal. A backslash escapes the next character
+//! (`\?`, `\*`, `\\`), which is how exact URLs containing a query
+//! string are matched (HAR import generates these). Matching is
+//! case-sensitive; write `https://api.example.com/*` or
+//! `*/api/items*` accordingly. There is no regex and no substring
+//! mode — `*` at both ends gives substring.
 
 use crate::policy::{CheckOutcome, NavigationPolicy};
 use crate::redact::redact_headers;
@@ -221,20 +224,45 @@ pub fn normalize_error_reason(s: &str) -> Option<&'static str> {
         .copied()
 }
 
-/// Anchored glob match: `*` any sequence, `?` one character, rest
-/// literal. Iterative two-pointer with star backtracking — linear-ish
-/// and allocation-free, so a hostile pattern cannot blow up matching
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobToken {
+    Literal(char),
+    AnyOne,
+    AnySeq,
+}
+
+/// Anchored glob match: `*` any sequence, `?` one character, `\x`
+/// literal `x` (so `\?` matches a query-string question mark), rest
+/// literal. Iterative two-pointer with star backtracking over the
+/// tokenized pattern, so a hostile pattern cannot blow up matching
 /// (patterns are also length-capped at insert time).
 pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
+    let mut p: Vec<GlobToken> = Vec::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(escaped) => p.push(GlobToken::Literal(escaped)),
+                None => p.push(GlobToken::Literal('\\')),
+            },
+            '*' => p.push(GlobToken::AnySeq),
+            '?' => p.push(GlobToken::AnyOne),
+            other => p.push(GlobToken::Literal(other)),
+        }
+    }
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star, mut star_ti) = (usize::MAX, 0usize);
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        let single = match p.get(pi) {
+            Some(GlobToken::AnyOne) => true,
+            Some(GlobToken::Literal(c)) => *c == t[ti],
+            _ => false,
+        };
+        if single {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if p.get(pi) == Some(&GlobToken::AnySeq) {
             star = pi;
             star_ti = ti;
             pi += 1;
@@ -246,7 +274,7 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while p.get(pi) == Some(&GlobToken::AnySeq) {
         pi += 1;
     }
     pi == p.len()
@@ -317,6 +345,44 @@ impl RouteRuleSet {
             action,
         });
         Ok(id)
+    }
+
+    /// Add several rules atomically: every rule is validated and the
+    /// capacity check passes before any is inserted, so a batch
+    /// (HAR import) never half-applies. Returns the new rule ids.
+    pub fn add_many(&self, rules: Vec<(String, RouteAction)>) -> JxResult<Vec<u64>> {
+        let mut prepared = Vec::with_capacity(rules.len());
+        for (pattern, action) in rules {
+            RouteRule::validate(&pattern, &action)?;
+            let action = match action {
+                RouteAction::Abort { error_reason } => RouteAction::Abort {
+                    error_reason: normalize_error_reason(&error_reason)
+                        .expect("validated")
+                        .to_string(),
+                },
+                other => other,
+            };
+            prepared.push((pattern, action));
+        }
+        let mut inner = self.lock();
+        if inner.rules.len() + prepared.len() > MAX_ROUTE_RULES {
+            return Err(JxError::new(
+                jx_core::ErrorKind::ResourceExhausted,
+                format!("route rule limit reached ({MAX_ROUTE_RULES} per session)"),
+            ));
+        }
+        let mut ids = Vec::with_capacity(prepared.len());
+        for (pattern, action) in prepared {
+            inner.next_id += 1;
+            let id = inner.next_id;
+            ids.push(id);
+            inner.rules.push(RouteRule {
+                id,
+                pattern,
+                action,
+            });
+        }
+        Ok(ids)
     }
 
     pub fn list(&self) -> Vec<RouteRule> {
@@ -499,6 +565,16 @@ mod tests {
         assert!(!glob_match("https://x.test/", "https://x.test/a"));
         assert!(glob_match("*a*b*c*", "xaaybbzcc"));
         assert!(!glob_match("*a*b*c*", "xcba"));
+        // Backslash escapes: exact URLs with query strings.
+        assert!(glob_match(
+            r"https://x.test/search\?q=\*",
+            "https://x.test/search?q=*"
+        ));
+        assert!(!glob_match(
+            r"https://x.test/search\?q=1",
+            "https://x.test/searchXq=1"
+        ));
+        assert!(glob_match(r"https://x.test/a\\b", r"https://x.test/a\b"));
     }
 
     #[test]

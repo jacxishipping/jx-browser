@@ -201,6 +201,7 @@ class JXBrowser:
         permission: Optional[str] = None,
         mode: Optional[str] = None,
         profile: Optional[str] = None,
+        storage_state: Optional[dict[str, Any]] = None,
         isolation: Optional[str] = None,
         emulation: Optional[dict[str, Any]] = None,
         viewer_addr: Optional[str] = None,
@@ -226,10 +227,11 @@ class JXBrowser:
                     "permission": permission,
                     "mode": mode,
                     "profile": profile,
+                    "storage_state": storage_state,
                     "isolation": isolation,
                     "emulation": emulation,
                 }.items()
-                if v
+                if v is not None
             },
         )
         browser.new_session()
@@ -239,7 +241,10 @@ class JXBrowser:
         """Open a new isolated session."""
         if self._closed:
             raise JXError("browser is closed")
-        args = {**self._launch_args, **{k: v for k, v in overrides.items() if v}}
+        args = {
+            **self._launch_args,
+            **{k: v for k, v in overrides.items() if v is not None},
+        }
         result = _json_of(self._client.call_tool("browser_launch", args))
         session = Session(self._client, result["session_id"])
         self._sessions.append(session)
@@ -694,6 +699,18 @@ class Session:
         """Clear cookies + web storage for the active page's origin."""
         return _json_of(self._call("browser_clear_storage"))
 
+    def export_storage_state(self) -> dict[str, Any]:
+        """Export Playwright storage state (cookies + per-origin
+        localStorage; never sessionStorage/IndexedDB). ADMIN
+        session; the result is a credential."""
+        return _json_of(self._call("browser_export_storage_state"))
+
+    def import_storage_state(self, state: dict[str, Any]) -> dict[str, Any]:
+        """Import Playwright storage state; returns counts only."""
+        return _json_of(
+            self._call("browser_import_storage_state", {"storage_state": state})
+        )
+
     # ----- Inspection -----
 
     def content(self, selector: Optional[str] = None) -> str:
@@ -852,6 +869,25 @@ class Session:
         SSRF-policy-checked. Bodies are not echoed back.
         """
         return _json_of(self._call("browser_add_route_rule", rule))["rule"]
+
+    def import_har(
+        self,
+        har: dict[str, Any],
+        url_pattern: Optional[str] = None,
+        not_found: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Import a HAR recording as exact-URL fulfill route rules.
+
+        GET entries only; sensitive headers are dropped and bodies
+        are never echoed. Unmatched requests fall back to the
+        network unless not_found="abort".
+        """
+        args: dict[str, Any] = {"har": har}
+        if url_pattern is not None:
+            args["url_pattern"] = url_pattern
+        if not_found is not None:
+            args["not_found"] = not_found
+        return _json_of(self._call("browser_import_har", args))
 
     def list_route_rules(self) -> list[dict[str, Any]]:
         return _json_of(self._call("browser_list_route_rules"))["rules"]

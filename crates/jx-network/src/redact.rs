@@ -34,7 +34,9 @@ const SENSITIVE_HEADER_PARTS: &[&str] = &[
     "password",
 ];
 
-fn is_sensitive_header(lower_name: &str) -> bool {
+/// Whether a lowercase header name is credential-bearing. Shared by
+/// redaction and HAR import (which drops such headers outright).
+pub fn is_sensitive_header(lower_name: &str) -> bool {
     SENSITIVE_HEADERS.contains(&lower_name)
         || SENSITIVE_HEADER_PARTS
             .iter()

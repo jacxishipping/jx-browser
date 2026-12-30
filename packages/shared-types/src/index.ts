@@ -694,6 +694,64 @@ export interface ClearStorageResult {
   cleared_origin: string;
 }
 
+/** One cookie in a Playwright storage state. Values are credentials. */
+export interface StorageStateCookie {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  /** Epoch seconds; -1 for session cookies. */
+  expires: number;
+  httpOnly: boolean;
+  secure: boolean;
+  sameSite: "Strict" | "Lax" | "None";
+}
+
+export interface StorageStateLocalStorageEntry {
+  name: string;
+  value: string;
+}
+
+export interface StorageStateOrigin {
+  /** Canonical serialized origin, e.g. "https://example.com". */
+  origin: string;
+  localStorage: StorageStateLocalStorageEntry[];
+}
+
+/**
+ * Playwright `context.storageState()` shape: cookies plus per-origin
+ * localStorage. sessionStorage and IndexedDB are never included.
+ * Treat the whole document as a credential.
+ */
+export interface StorageState {
+  cookies: StorageStateCookie[];
+  origins: StorageStateOrigin[];
+}
+
+/** Counts from a storage-state import; values are never echoed. */
+export interface StorageStateImportResult {
+  cookies: number;
+  origins: number;
+  local_storage_entries: number;
+}
+
+export interface HarImportOptions {
+  /** Anchored URL glob; only matching HAR entries are imported. */
+  urlPattern?: string;
+  /** Unmatched requests: "fallback" (default, still SSRF-checked) or "abort". */
+  notFound?: "fallback" | "abort";
+}
+
+/** Counts from a HAR import; URLs, headers, and bodies are not echoed. */
+export interface HarImportResult {
+  imported: number;
+  skipped: number;
+  skipped_reasons: Record<string, number>;
+  headers_dropped: number;
+  body_bytes: number;
+  rule_ids: number[];
+}
+
 /** What a matching route rule does with the request. */
 export type RouteAction = "fulfill" | "abort" | "continue";
 

@@ -334,6 +334,33 @@ def test_actions_waits_dialogs_downloads_emulation_cookies_routes_errors(
     cookies = session.cookies([page_url])
     assert not any(c["name"] == "sdk_cookie2" for c in cookies["cookies"])
 
+    # Playwright storage state: export shape, launch import.
+    origin = page_url.rsplit("/", 1)[0]
+    session.set_cookie({"name": "state_cookie", "value": "sv", "url": page_url})
+    session.evaluate("localStorage.setItem('state_token', 'tv'); 'ok'")
+    storage_state = session.export_storage_state()
+    assert sorted(storage_state.keys()) == ["cookies", "origins"]
+    assert any(
+        c["name"] == "state_cookie" and c["value"] == "sv" and c["expires"] == -1
+        for c in storage_state["cookies"]
+    )
+    assert any(
+        o["origin"] == origin
+        and {"name": "state_token", "value": "tv"} in o["localStorage"]
+        for o in storage_state["origins"]
+    )
+    restored = browser.new_session(permission="ADMIN", storage_state=storage_state)
+    restored.goto(page_url)
+    assert (
+        restored.evaluate(
+            "document.cookie.includes('state_cookie=sv')"
+            " && localStorage.getItem('state_token') === 'tv'"
+        )
+        is True
+    )
+    assert restored.import_storage_state(storage_state)["origins"] == 1
+    restored.close()
+
     # Route rules: fulfill mocks, abort blocks, clear restores.
     rule = session.add_route_rule(
         {
@@ -358,6 +385,47 @@ def test_actions_waits_dialogs_downloads_emulation_cookies_routes_errors(
     assert session.clear_route_rules()["removed"] == 1
     session.click({"css": "#fetch"})
     session.wait_for_text("fetch:200:real-api", selector="#fetchout")
+
+    # HAR import mocks the exact recorded URL; secrets and bodies
+    # never appear in the rule list.
+    har_report = session.import_har(
+        {
+            "log": {
+                "version": "1.2",
+                "entries": [
+                    {
+                        "request": {
+                            "method": "GET",
+                            "url": f"{origin}/api/data",
+                            "headers": [],
+                        },
+                        "response": {
+                            "status": 200,
+                            "headers": [
+                                {"name": "Content-Type", "value": "text/plain"},
+                                {
+                                    "name": "Authorization",
+                                    "value": "Bearer har-secret",
+                                },
+                            ],
+                            "content": {
+                                "size": 10,
+                                "mimeType": "text/plain",
+                                "text": "har-mocked",
+                            },
+                        },
+                    }
+                ],
+            }
+        }
+    )
+    assert har_report["imported"] == 1
+    assert har_report["headers_dropped"] == 1
+    har_rules = json.dumps(session.list_route_rules())
+    assert "har-secret" not in har_rules and "har-mocked" not in har_rules
+    session.click({"css": "#fetch"})
+    session.wait_for_text("fetch:200:har-mocked", selector="#fetchout")
+    session.clear_route_rules()
 
     # ARIA snapshot + strict semantic locators.
     aria = session.aria_snapshot()

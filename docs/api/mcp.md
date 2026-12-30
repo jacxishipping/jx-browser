@@ -17,7 +17,7 @@ for screenshots. Tool failures set `isError: true` and the text starts with
 
 | Tool | Permission | Arguments |
 |---|---|---|
-| `browser_launch` | – | `mode?` (`lightweight`/`full`/`headed`), `owner?`, `permission?`, `profile?`, `isolation?`, `emulation?` |
+| `browser_launch` | – | `mode?` (`lightweight`/`full`/`headed`), `owner?`, `permission?`, `profile?`, `storage_state?` (Playwright storage state; mutually exclusive with `profile`), `isolation?`, `emulation?` |
 | `browser_close` | ADMIN | `session_id` |
 | `browser_get_status` | READ | `session_id?` (omit for all sessions; info includes `usage` counters) |
 | `browser_get_usage` | READ | `session_id` (usage counters + quota; counts/bytes only, never quota-blocked) |
@@ -289,10 +289,12 @@ filename/bytes/state only, never paths.
 | `browser_add_route_rule` | NETWORK | `session_id`, `pattern`, `action` (`fulfill`/`abort`/`continue`), `status?`, `headers?`, `content_type?`, `body?`, `error_reason?` |
 | `browser_list_route_rules` | NETWORK | `session_id` (bodies not echoed, sensitive headers redacted) |
 | `browser_clear_route_rules` | NETWORK | `session_id`, `rule_id?` (omit to clear all) |
+| `browser_import_har` | NETWORK | `session_id`, `har`, `url_pattern?` (anchored glob filter), `not_found?` (`fallback` default / `abort`) |
 | `browser_set_body_capture` | NETWORK | `session_id`, `enabled`, `max_body_bytes?` (1–262144, default 65536) |
 
 Route patterns are anchored globs over the whole URL (`*` any sequence,
-`?` one character, rest literal, case-sensitive); first match wins,
+`?` one character, `\` escapes the next character so `\?`/`\*` match
+literally, rest literal, case-sensitive); first match wins,
 max 64 rules per session, fulfilled bodies max 256 KiB. `fulfill` and
 `abort` are answered locally and never touch the network, so they can
 mock private or nonexistent URLs; cross-origin fulfilled responses
@@ -344,6 +346,8 @@ mechanism). It is not anti-detection/stealth tooling.
 | `browser_set_cookie` | NETWORK | `session_id`, `cookie` (`name`, `value`, `url?`/`domain?`, `path?`, `secure?`, `http_only?`, `same_site?`, `expires?`) |
 | `browser_delete_cookies` | NETWORK | `session_id`, `name`, `url?`, `domain?`, `path?` |
 | `browser_clear_storage` | NETWORK | `session_id` (cookies + local/session storage for the active origin) |
+| `browser_export_storage_state` | ADMIN | `session_id`; Playwright `storageState` JSON (cookies + per-origin localStorage) — a credential |
+| `browser_import_storage_state` | NETWORK | `session_id`, `storage_state`; returns counts only |
 
 The `emulation` object (also accepted by `browser_launch`) is a
 partial update — present fields merge into the session state, new
@@ -367,6 +371,47 @@ in context mode). Locale/timezone/user-agent overrides apply to
 pages loaded after the change — reload the current page to see them
 there. Cookie values are credentials: they are returned to the
 caller but never written to logs or the action trace.
+
+### Playwright storage state and HAR import
+
+`browser_export_storage_state` returns the Playwright
+`context.storageState()` shape exactly — `{"cookies": [...],
+"origins": [{"origin", "localStorage": [{"name", "value"}]}]}` —
+with session cookies as `expires: -1`. Export is ADMIN, like saving
+an auth profile, and the document is a credential: handle it like a
+password file. `sessionStorage` and IndexedDB are never exported.
+localStorage is captured from open top-level tabs (plus retained
+imported origins with no open tab); origins navigated away from are
+not retained, so export while the relevant tabs are open.
+
+Import (`browser_launch` `storage_state`, mutually exclusive with
+`profile`, or `browser_import_storage_state` on a live session)
+validates the untrusted document strictly before applying anything:
+exact fields only (a `sessionStorage`/`indexedDB` claim is rejected,
+not dropped), caps of 8 MiB serialized / 2,000 cookies / 128 origins
+/ 10,000 localStorage entries / 4 MiB of localStorage bytes, RFC 6265
+cookie names, canonical origins, `sameSite: "None"` and
+`__Secure-`/`__Host-` prefix rules, no duplicates. Cookies are set
+immediately and verified against the browser's cookie store;
+localStorage is applied on navigation to each origin in current and
+future tabs (mirrored into matching open tabs) and the app's own
+later changes are preserved. Values are never logged or traced;
+import returns counts only.
+
+`browser_import_har` turns a HAR 1.1/1.2 recording into exact-URL
+fulfill route rules for mocking. Only GET entries import (route
+rules match URL only, so other methods are skipped and counted, as
+are duplicates, non-UTF8 or oversized bodies, unsupported statuses,
+and entries shadowed by existing rules); the whole document is
+validated first (8 MiB, 1,000 entries, 256 KiB per body / 4 MiB
+total, 64-rule session cap) and import is atomic. Sensitive
+response headers (`Authorization`, `Cookie`, `Set-Cookie`, API-key/
+token-like names) and framing headers are dropped and counted;
+bodies and header values never appear in the report, rule list, or
+trace. `url_pattern` filters entries by anchored glob;
+`not_found: "abort"` appends an abort rule for unmatched requests
+instead of the default fallback to the network (which stays
+SSRF-policy-checked).
 
 ## Locator object
 

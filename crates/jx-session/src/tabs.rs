@@ -852,6 +852,14 @@ impl Session {
         );
         page.enable_domains()?;
         page.set_dialog_policy(self.dialog_policy, self.dialog_prompt_text.clone());
+        // Imported storage-state localStorage, like a created tab;
+        // best-effort for the same half-adoption reason as below.
+        if let Err(e) = self.inherit_imported_local_storage(&mut page) {
+            jx_core::log::warn(
+                "jx-session",
+                &format!("popup storage-state inheritance failed: {}", e.message),
+            );
+        }
         let tab_id = page.id.to_string();
         // Inherit session state like a session-created tab, but do
         // not steal focus: the agent chooses when to switch.
