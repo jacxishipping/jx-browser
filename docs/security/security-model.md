@@ -32,8 +32,8 @@ session unless the caller asks for less/more):
 
 | Level | Allows |
 |---|---|
-| `READ` | DOM, text, accessibility tree, interactive elements, screenshots, status, structured extraction (declarative schema as data; fixed program, not arbitrary JS) |
-| `INTERACT` | + navigation, click, type, fill, press, hover, scroll, select, check, tabs, test emulation (viewport/locale/timezone/geolocation/UA overrides for testing your own sites; not anti-detection) |
+| `READ` | DOM, text, accessibility tree, interactive elements, screenshots, status, structured extraction (declarative schema as data; fixed program, not arbitrary JS), form schema discovery (fixed scan; current values never returned) |
+| `INTERACT` | + navigation, click, type, fill, multi-field form fill, press, hover, scroll, select, check, tabs, test emulation (viewport/locale/timezone/geolocation/UA overrides for testing your own sites; not anti-detection) |
 | `DOWNLOAD` | + downloads (still subject to the download policy) |
 | `NETWORK` | + network logs, interception, cookie/storage read-write (values are credentials; returned to the caller, never logged or traced), recording export |
 | `ADMIN` | + close/manage sessions, runtime configuration, permission management, arbitrary page JavaScript (`evaluate` — full page control; expression/result bounded, expression never logged or traced), browser permission grant/deny/reset (camera/microphone/clipboard/geolocation handed to a page without a user prompt; the narrower geolocation grant tied to test emulation stays INTERACT), clipboard read (it may hold passwords/tokens copied outside the browser; content never logged/traced, length only; clipboard write is INTERACT with the same no-logging rule) |
@@ -303,7 +303,7 @@ ranges at connect time.
 - URL userinfo is removed; query **and fragment** parameters named like
   secrets are redacted, including percent-encoded names. Session
   listings redact tab URLs the same way.
-- Form extraction omits password field values; structured extraction likewise never returns them (`sensitive_value` field error), and `url` fields reject `javascript:`/`data:`/`vbscript:`/`file:` schemes.
+- Form schema discovery never returns current field values; multi-field form fill is prevalidated (nothing mutates on any per-field error), values are never logged/traced/recorded or echoed in errors, file fields require DOWNLOAD like upload, and submission is explicit opt-in only. Form extraction omits password field values; structured extraction likewise never returns them (`sensitive_value` field error), and `url` fields reject `javascript:`/`data:`/`vbscript:`/`file:` schemes.
 - Errors carry structured details, never credentials.
 
 ## Prompt-injection guidance

@@ -163,6 +163,101 @@ export interface ExtractResult {
   errors: ExtractError[];
 }
 
+/** One option of a select/radio/checkbox-group form field. */
+export interface FormFieldOption {
+  value: string;
+  label: string | null;
+  selected?: boolean;
+  checked?: boolean;
+  disabled: boolean;
+}
+
+/** One fillable form field from form-schema discovery. Current
+ * values are never included. */
+export interface FormFieldSchema {
+  label: string | null;
+  name: string | null;
+  id: string | null;
+  /** Input type, or "select" | "textarea" | "contenteditable". */
+  type: string;
+  required: boolean;
+  disabled: boolean;
+  readonly: boolean;
+  multiple: boolean;
+  form_index: number | null;
+  visible: boolean | null;
+  constraints: Record<string, string | number>;
+  options?: FormFieldOption[];
+  options_truncated?: number;
+  /** Single checkbox only. */
+  checked?: boolean;
+}
+
+/** Form-schema discovery result. */
+export interface FormSchema {
+  forms: {
+    index: number;
+    id: string | null;
+    name: string | null;
+    method: string;
+    /** Origin + path only (query redacted). */
+    action: string | null;
+    field_count: number;
+  }[];
+  fields: FormFieldSchema[];
+  total_fields: number;
+  truncated: boolean;
+  note: string;
+}
+
+/** One per-field form-fill problem; values are never echoed. */
+export interface FormFillError {
+  key: string;
+  code:
+    | "not_found"
+    | "ambiguous"
+    | "disabled"
+    | "readonly"
+    | "required"
+    | "type_error"
+    | "constraint"
+    | "invalid_option"
+    | "invalid_file"
+    | "permission_denied"
+    | "no_form";
+  message: string;
+}
+
+/** A field targeted by a fill (planned or filled). */
+export interface FormFillFieldRef {
+  key: string;
+  label: string | null;
+  name: string | null;
+  type: string;
+  form_index: number | null;
+}
+
+/** Multi-field form-fill result. Any validation error means
+ * nothing was filled. */
+export interface FormFillResult {
+  ok: boolean;
+  dry_run: boolean;
+  planned: FormFillFieldRef[];
+  filled: FormFillFieldRef[];
+  errors: FormFillError[];
+  submitted: boolean;
+  form: { index: number | null; id: string | null; name: string | null } | null;
+}
+
+/** Options for fillForm. */
+export interface FillFormOptions {
+  dry_run?: boolean;
+  /** Explicit opt-in: requestSubmit() after filling. */
+  submit?: boolean;
+  form_index?: number;
+  frame_id?: string;
+}
+
 /** One accessibility-audit finding. */
 export interface A11yFinding {
   check: string;

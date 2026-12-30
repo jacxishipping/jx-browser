@@ -359,12 +359,24 @@ pub fn set_file_input_files(
     selector: &str,
     files: &[String],
 ) -> JxResult<()> {
+    set_file_input_files_in(conn, selector, files, None)
+}
+
+/// [`set_file_input_files`] inside a frame's isolated world
+/// (`context_id`); the selector is resolved in that frame's document.
+pub fn set_file_input_files_in(
+    conn: &mut CdpConnection,
+    selector: &str,
+    files: &[String],
+    context_id: Option<i64>,
+) -> JxResult<()> {
     let sel = serde_json::to_string(selector)?;
-    let v = jx_dom::dom::evaluate(
+    let v = jx_dom::dom::evaluate_in(
         conn,
         &format!(
             "(() => {{ {DEEP_JS} const el = deepQuery({sel}); if (!el) return {{ ok: false, why: 'missing' }}; if (el.tagName !== 'INPUT' || el.type !== 'file') return {{ ok: false, why: 'not a file input' }}; return {{ ok: true, multiple: !!el.multiple, disabled: !!el.disabled }}; }})()"
         ),
+        context_id,
     )?;
     if v.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err(JxError::new(
@@ -388,13 +400,14 @@ pub fn set_file_input_files(
     }
     // DOM.setFileInputFiles needs a node reference: take the element's
     // objectId from a by-reference evaluate.
-    let result = conn.call(
-        "Runtime.evaluate",
-        json!({
-            "expression": format!("(() => {{ {DEEP_JS} return deepQuery({sel}); }})()"),
-            "returnByValue": false,
-        }),
-    )?;
+    let mut eval_params = json!({
+        "expression": format!("(() => {{ {DEEP_JS} return deepQuery({sel}); }})()"),
+        "returnByValue": false,
+    });
+    if let Some(id) = context_id {
+        eval_params["contextId"] = json!(id);
+    }
+    let result = conn.call("Runtime.evaluate", eval_params)?;
     let object_id = result
         .get("result")
         .and_then(|r| r.get("objectId"))

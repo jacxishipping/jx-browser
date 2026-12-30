@@ -95,6 +95,8 @@ asks for the token itself and talks to the same API.
 | GET | `/v1/sessions/{id}/links` | Links |
 | GET | `/v1/sessions/{id}/forms` | Forms |
 | POST | `/v1/sessions/{id}/extract` | `{"fields": [...], "frame_id"?}` — declarative structured extraction (same schema/semantics as MCP `browser_extract`); returns `{data, errors}` |
+| GET | `/v1/sessions/{id}/form-schema` | Form schema discovery (`frame_id?` query); current values never included (same semantics as MCP `browser_get_form_schema`) |
+| POST | `/v1/sessions/{id}/fill-form` | `{"values": {...}, "dry_run"?, "submit"?, "form_index"?, "frame_id"?}` — prevalidated multi-field fill, per-field errors, nothing mutates on error; file fields require DOWNLOAD (same semantics as MCP `browser_fill_form`) |
 | GET | `/v1/sessions/{id}/tabs` | Tabs |
 | GET | `/v1/sessions/{id}/frames` | Frames of the active tab (id, parent_id, name, redacted url, main, depth) |
 | POST | `/v1/sessions/{id}/click` | `{"locator": {...}, "frame_id"?}` |

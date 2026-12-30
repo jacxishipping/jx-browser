@@ -508,7 +508,7 @@ impl Api {
                 explicit_bytes.unwrap_or(resp.body.len() as u64),
             ),
             "text" | "a11y" | "a11y-audit" | "aria-snapshot" | "elements" | "links" | "forms"
-            | "frames" | "extract" => (Some("snapshot"), resp.body.len() as u64),
+            | "frames" | "extract" | "form-schema" => (Some("snapshot"), resp.body.len() as u64),
             _ => (None, 0),
         };
         if kind.is_some() {
@@ -1073,6 +1073,53 @@ impl Api {
                 let result = match body.get("frame_id").and_then(Value::as_str) {
                     Some(fid) => s.active()?.extract_frame(fid, &fields)?,
                     None => s.active()?.extract(&fields)?,
+                };
+                Ok(Response::json(200, &result))
+            }
+
+            ["v1", "sessions", id, "form-schema"] => {
+                if req.method != "GET" {
+                    return Ok(method_not_allowed("GET"));
+                }
+                let handle = self.session(id, Operation::GetFormSchema, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let result = match req.query("frame_id") {
+                    Some(fid) => s.active()?.form_schema_frame(&fid)?,
+                    None => s.active()?.form_schema()?,
+                };
+                Ok(Response::json(200, &result))
+            }
+
+            // Multi-field form fill: prevalidated, per-field errors,
+            // values never echoed. File fields need DOWNLOAD on top
+            // (refused in prevalidation without it).
+            ["v1", "sessions", id, "fill-form"] => {
+                if req.method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let values = body
+                    .get("values")
+                    .cloned()
+                    .ok_or_else(|| JxError::invalid_argument("missing values object"))?;
+                jx_session::form::validate_values(&values)?;
+                let allow_upload = self.session(id, Operation::UploadFile, &agent).is_ok();
+                let opts = jx_session::form::FillFormOptions {
+                    dry_run: body
+                        .get("dry_run")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    submit: body.get("submit").and_then(Value::as_bool).unwrap_or(false),
+                    form_index: body
+                        .get("form_index")
+                        .and_then(Value::as_u64)
+                        .map(|i| i as usize),
+                    allow_upload,
+                };
+                let handle = self.session(id, Operation::FillForm, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let result = match body.get("frame_id").and_then(Value::as_str) {
+                    Some(fid) => s.active()?.fill_form_frame(fid, &values, &opts)?,
+                    None => s.active()?.fill_form(&values, &opts)?,
                 };
                 Ok(Response::json(200, &result))
             }

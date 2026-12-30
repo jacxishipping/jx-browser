@@ -12,6 +12,7 @@ pub mod checkpoint;
 pub mod compat;
 pub mod emulation;
 pub mod extract;
+pub mod form;
 pub mod page;
 pub mod recording;
 pub mod session;

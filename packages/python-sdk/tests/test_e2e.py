@@ -31,7 +31,9 @@ PAGE = """<!doctype html><html><head><meta name="viewport" content="width=device
 #src{width:120px;height:60px;background:#cde;position:absolute;left:20px;top:420px}
 #dst{width:160px;height:80px;background:#dec;position:absolute;left:300px;top:420px}
 </style></head><body>
-<h1>SDK E2E</h1><a href='/more'>More</a>
+<h1>SDK E2E</h1>
+<form id="sdk-form"><label>Your name <input name="your_name" required></label><label>Plan <select name="sdk_plan"><option value="free">Free</option><option value="pro">Pro</option></select></label></form>
+<a href='/more'>More</a>
 <input id="up" type="file" multiple style="display:none">
 <div id="files"></div>
 <button id="dbl" type="button">Double</button><div id="dblout">0</div>
@@ -185,6 +187,17 @@ def test_navigate_inspect_and_screenshot(browser: JXBrowser, page_url: str) -> N
     assert [(e["path"], e["code"]) for e in extracted["errors"]] == [
         ("missing", "missing_required")
     ]
+
+    schema = session.form_schema()
+    field_names = {f["name"] for f in schema["fields"]}
+    assert {"your_name", "sdk_plan"} <= field_names, schema
+    dry = session.fill_form({"Your name": "Grace"}, dry_run=True)
+    assert dry["ok"] and dry["filled"] == [], dry
+    bad_fill = session.fill_form({"your_name": "Grace", "sdk_plan": "nope"})
+    assert not bad_fill["ok"], bad_fill
+    assert bad_fill["errors"][0]["code"] == "invalid_option", bad_fill
+    filled = session.fill_form({"Your name": "Grace", "sdk_plan": "Pro"})
+    assert filled["ok"] and len(filled["filled"]) == 2, filled
 
     logs = session.network_logs()
     assert any(e["event"] == "request" and "127.0.0.1" in e["url"] for e in logs)

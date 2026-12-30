@@ -22,7 +22,9 @@ const PAGE = `<!doctype html><html><head><meta name="viewport" content="width=de
 #src{width:120px;height:60px;background:#cde;position:absolute;left:20px;top:420px}
 #dst{width:160px;height:80px;background:#dec;position:absolute;left:300px;top:420px}
 </style></head><body>
-<h1>SDK E2E</h1><a href='/more'>More</a>
+<h1>SDK E2E</h1>
+<form id="sdk-form"><label>Your name <input name="your_name" required></label><label>Plan <select name="sdk_plan"><option value="free">Free</option><option value="pro">Pro</option></select></label></form>
+<a href='/more'>More</a>
 <input id="up" type="file" multiple style="display:none">
 <div id="files"></div>
 <button id="dbl" type="button">Double</button><div id="dblout">0</div>
@@ -167,6 +169,19 @@ test("launch, navigate, inspect, screenshot, close", { skip: !CHROMIUM && "set J
       extracted.errors.map((e) => [e.path, e.code]),
       [["missing", "missing_required"]],
     );
+
+    const schema = await session.formSchema();
+    const fieldNames = new Set(schema.fields.map((f) => f.name));
+    assert.ok(fieldNames.has("your_name") && fieldNames.has("sdk_plan"), JSON.stringify(schema));
+    const dry = await session.fillForm({ "Your name": "Grace" }, { dry_run: true });
+    assert.equal(dry.ok, true);
+    assert.deepEqual(dry.filled, []);
+    const badFill = await session.fillForm({ your_name: "Grace", sdk_plan: "nope" });
+    assert.equal(badFill.ok, false);
+    assert.equal(badFill.errors[0]?.code, "invalid_option");
+    const filled = await session.fillForm({ "Your name": "Grace", sdk_plan: "Pro" });
+    assert.equal(filled.ok, true);
+    assert.equal(filled.filled.length, 2);
 
     const logs = await networkLogsWith(session);
     assert.ok(logs.some((e) => e.event === "request" && e.url.includes("127.0.0.1")));
