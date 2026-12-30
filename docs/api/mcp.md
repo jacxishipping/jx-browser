@@ -137,6 +137,10 @@ in HAR `content.text`, capped per body and at 4 MiB total per page
 | `browser_list_downloads` | DOWNLOAD | `session_id` (see above) |
 | `browser_get_har` | NETWORK | `session_id` |
 | `browser_get_trace` | NETWORK | `session_id` |
+| `browser_reload` | INTERACT | `session_id` |
+| `browser_export_recording` | NETWORK | `session_id`; replayable steps + generated TS/Python SDK code, sensitive values as `{{placeholder}}` tokens |
+| `browser_replay` | INTERACT (+DOWNLOAD if steps contain upload_files) | `session_id`, `steps` (≤500, validated first; evaluate steps rejected), `substitutions?`, `step_timeout_ms?`, `stop_on_error?` (default true) |
+| `browser_capture_frames` | READ | `session_id`, `duration_ms?` (100–30000), `max_frames?` (≤300), `quality?`, `max_width?`, `max_height?`; timed JPEG frame bundle, not an encoded video |
 | `browser_save_profile` | ADMIN | `session_id`, `name` |
 
 ### Test emulation and cookies

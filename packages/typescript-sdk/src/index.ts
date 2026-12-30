@@ -22,6 +22,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type {
   AriaSnapshot,
   BodyCaptureState,
+  CaptureFramesOptions,
   BrowserMode,
   ClearRouteRulesResult,
   ClearStorageResult,
@@ -37,6 +38,7 @@ import type {
   ElementInfo,
   EmulationOptions,
   EmulationState,
+  FrameBundle,
   FramesResult,
   InteractiveQuery,
   LoadState,
@@ -44,6 +46,10 @@ import type {
   LocatorOutcome,
   NetworkEvent,
   PdfOptions,
+  RecordedStep,
+  RecordingExport,
+  ReplayOptions,
+  ReplayReport,
   PageErrorsResult,
   Permission,
   RouteRule,
@@ -386,6 +392,10 @@ export class Session {
     return jsonOf(await this.call("browser_forward"));
   }
 
+  async reload(): Promise<{ url: string }> {
+    return jsonOf(await this.call("browser_reload"));
+  }
+
   // ----- Tabs -----
 
   /** Open a new tab; returns its id. */
@@ -709,6 +719,34 @@ export class Session {
   /** Captured page errors (uncaught exceptions + Log errors, redacted). */
   async pageErrors(options: { clear?: boolean } = {}): Promise<PageErrorsResult> {
     return jsonOf(await this.call("browser_get_page_errors", options));
+  }
+
+  /**
+   * Export recorded actions as a replayable step list plus generated
+   * TypeScript/Python SDK code. Sensitive values are placeholders,
+   * never values; supply them as replay substitutions. NETWORK
+   * permission, like the trace bundle.
+   */
+  async exportRecording(): Promise<RecordingExport> {
+    return jsonOf(await this.call("browser_export_recording"));
+  }
+
+  /**
+   * Replay a recorded step list against this session. Steps are
+   * validated before anything runs; evaluate steps are rejected.
+   * A replay containing upload_files also requires DOWNLOAD.
+   */
+  async replay(steps: RecordedStep[], options: ReplayOptions = {}): Promise<ReplayReport> {
+    return jsonOf(await this.call("browser_replay", { steps, ...options }));
+  }
+
+  /**
+   * Timed JPEG frame bundle from the screencast (relative at_ms
+   * timestamps + manifest). Not an encoded video container; frames
+   * arrive on visual change, so a static page yields few.
+   */
+  async captureFrames(options: CaptureFramesOptions = {}): Promise<FrameBundle> {
+    return jsonOf(await this.call("browser_capture_frames", options));
   }
 
   /** Compact page; pass `since` (a previous snapshot_id) for a diff. */

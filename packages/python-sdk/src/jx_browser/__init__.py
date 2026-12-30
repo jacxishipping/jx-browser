@@ -287,6 +287,9 @@ class Session:
     def forward(self) -> dict[str, Any]:
         return _json_of(self._call("browser_forward"))
 
+    def reload(self) -> dict[str, Any]:
+        return _json_of(self._call("browser_reload"))
+
     # ----- Tabs -----
 
     def new_page(self) -> str:
@@ -642,6 +645,37 @@ class Session:
     def page_errors(self, clear: bool = False) -> dict[str, Any]:
         """Captured page errors (uncaught exceptions + Log errors, redacted)."""
         return _json_of(self._call("browser_get_page_errors", {"clear": clear}))
+
+    def export_recording(self) -> dict[str, Any]:
+        """Export recorded actions as a replayable step list plus
+        generated TypeScript/Python SDK code. Sensitive values are
+        placeholders, never values; supply them as replay
+        substitutions. NETWORK permission, like the trace bundle."""
+        return _json_of(self._call("browser_export_recording"))
+
+    def replay(
+        self,
+        steps: list[dict[str, Any]],
+        substitutions: Optional[dict[str, Any]] = None,
+        step_timeout_ms: Optional[int] = None,
+        stop_on_error: bool = True,
+    ) -> dict[str, Any]:
+        """Replay a recorded step list against this session. Steps
+        are validated before anything runs; evaluate steps are
+        rejected. A replay containing upload_files also requires
+        DOWNLOAD permission."""
+        args: dict[str, Any] = {"steps": steps, "stop_on_error": stop_on_error}
+        if substitutions is not None:
+            args["substitutions"] = substitutions
+        if step_timeout_ms is not None:
+            args["step_timeout_ms"] = step_timeout_ms
+        return _json_of(self._call("browser_replay", args))
+
+    def capture_frames(self, **options: Any) -> dict[str, Any]:
+        """Timed JPEG frame bundle from the screencast (relative
+        at_ms timestamps + manifest). Not an encoded video
+        container; frames arrive on visual change."""
+        return _json_of(self._call("browser_capture_frames", options))
 
     def compact_page(self, **options: Any) -> Any:
         """Compact page; pass since=<snapshot_id> for a diff, or

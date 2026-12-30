@@ -78,6 +78,11 @@ pub fn tools() -> Vec<ToolDef> {
             input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
         },
         ToolDef {
+            name: "browser_reload",
+            description: "Reload the active tab and wait for load.",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
             name: "browser_forward",
             description: "Go forward in history.",
             input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
@@ -275,6 +280,21 @@ pub fn tools() -> Vec<ToolDef> {
             name: "browser_get_trace",
             description: "Debugging bundle: action trace (typed text never recorded), compact page, network HAR, console logs and a viewport screenshot.",
             input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_export_recording",
+            description: "Export the session's recorded actions as a replayable step list plus generated TypeScript/Python SDK code (NETWORK permission, like the trace). Typed text, select values, upload paths, dialog prompt text, wait patterns and credential-bearing URLs are placeholders ({{fill_1}} etc.), never values; supply them as replay substitutions. Frame-scoped, emulation, cookie, routing and evaluate actions are not recorded.",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_replay",
+            description: "Replay a recorded step list (from browser_export_recording) against this session. Max 500 steps, validated before anything runs; unknown actions and evaluate steps are rejected (replay is not an arbitrary-code path). substitutions supplies placeholder values by name (upload_files placeholders take an array of paths). step_timeout_ms bounds each step (default: session action timeout, max 120000); stop_on_error defaults true and the report names the failed step index. A replay containing upload_files also requires DOWNLOAD permission.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "steps": { "type": "array", "maxItems": 500 }, "substitutions": { "type": "object" }, "step_timeout_ms": { "type": "integer", "minimum": 1, "maximum": 120000 }, "stop_on_error": { "type": "boolean", "default": true } }), &["session_id", "steps"]),
+        },
+        ToolDef {
+            name: "browser_capture_frames",
+            description: "Capture a timed JPEG frame bundle from the screencast (frames with relative at_ms timestamps + manifest). Not an encoded video container — assemble with ffmpeg if needed. Frames arrive on visual change, so a static page yields few. Bounded: duration_ms 100..=30000 (default 3000), max_frames 1..=300 (default 60), quality 1..=100 (default 70), max_width/max_height <=1920 (default 1280x720), 32MiB total.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "duration_ms": { "type": "integer", "minimum": 100, "maximum": 30000 }, "max_frames": { "type": "integer", "minimum": 1, "maximum": 300 }, "quality": { "type": "integer", "minimum": 1, "maximum": 100 }, "max_width": { "type": "integer", "minimum": 1, "maximum": 1920 }, "max_height": { "type": "integer", "minimum": 1, "maximum": 1920 } }), &["session_id"]),
         },
         ToolDef {
             name: "browser_add_route_rule",
@@ -651,6 +671,13 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let page = s.active()?;
             page.back()?;
+            Ok(json_text(&json!({ "url": page.title_and_url()?.1 })))
+        }
+        "browser_reload" => {
+            let handle = browser.get(&session_id, &agent, Operation::Navigate)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let page = s.active()?;
+            page.reload()?;
             Ok(json_text(&json!({ "url": page.title_and_url()?.1 })))
         }
         "browser_forward" => {
@@ -1056,6 +1083,65 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             let handle = browser.get(&session_id, &agent, Operation::GetNetworkLogs)?;
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             Ok(json_text(&s.active()?.trace_bundle()?))
+        }
+        "browser_export_recording" => {
+            let handle = browser.get(&session_id, &agent, Operation::ExportRecording)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.active()?.recording_export()))
+        }
+        "browser_replay" => {
+            let steps = args
+                .get("steps")
+                .cloned()
+                .ok_or_else(|| jx_core::JxError::invalid_argument("steps (array) is required"))?;
+            let substitutions = args.get("substitutions").cloned().unwrap_or(json!({}));
+            let stop_on_error = args
+                .get("stop_on_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            // Upload steps expose local files to the page, exactly
+            // like a live upload: DOWNLOAD permission on top of Replay.
+            let has_upload = steps
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .any(|st| st.get("action").and_then(Value::as_str) == Some("upload_files"))
+                })
+                .unwrap_or(false);
+            if has_upload {
+                browser.get(&session_id, &agent, Operation::UploadFile)?;
+            }
+            let handle = browser.get(&session_id, &agent, Operation::Replay)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let page = s.active()?;
+            let timeout = jx_session::page::wait_timeout(
+                args.get("step_timeout_ms").and_then(Value::as_u64),
+                page.action_timeout,
+            )?;
+            Ok(json_text(&page.replay(
+                &steps,
+                &substitutions,
+                timeout,
+                stop_on_error,
+            )?))
+        }
+        "browser_capture_frames" => {
+            let handle = browser.get(&session_id, &agent, Operation::Screenshot)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let bundle = s.active()?.capture_frame_bundle(
+                args.get("duration_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(3000),
+                args.get("max_frames").and_then(Value::as_u64).unwrap_or(60) as usize,
+                args.get("quality").and_then(Value::as_u64).unwrap_or(70) as u8,
+                args.get("max_width")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1280) as u32,
+                args.get("max_height")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(720) as u32,
+            )?;
+            Ok(json_text(&bundle))
         }
         "browser_add_route_rule" => {
             // Routing can fabricate responses and abort requests, so it

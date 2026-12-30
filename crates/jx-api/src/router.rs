@@ -959,6 +959,73 @@ impl Api {
                 Ok(Response::json(200, &bundle))
             }
 
+            // Recording export: placeholders, never sensitive values.
+            ["v1", "sessions", id, "recording"] => {
+                let handle = self.session(id, Operation::ExportRecording, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(Response::json(200, &s.active()?.recording_export()))
+            }
+
+            // Replay: validated step vocabulary only; evaluate steps
+            // are rejected, upload steps need DOWNLOAD on top.
+            ["v1", "sessions", id, "replay"] => {
+                if req.method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let steps = body
+                    .get("steps")
+                    .cloned()
+                    .ok_or_else(|| JxError::invalid_argument("steps (array) is required"))?;
+                let substitutions = body.get("substitutions").cloned().unwrap_or(json!({}));
+                let stop_on_error = body
+                    .get("stop_on_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let has_upload = steps
+                    .as_array()
+                    .map(|a| {
+                        a.iter().any(|st| {
+                            st.get("action").and_then(Value::as_str) == Some("upload_files")
+                        })
+                    })
+                    .unwrap_or(false);
+                if has_upload {
+                    self.session(id, Operation::UploadFile, &agent)?;
+                }
+                let handle = self.session(id, Operation::Replay, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let page = s.active()?;
+                let timeout = jx_session::page::wait_timeout(
+                    body.get("step_timeout_ms").and_then(Value::as_u64),
+                    page.action_timeout,
+                )?;
+                let report = page.replay(&steps, &substitutions, timeout, stop_on_error)?;
+                Ok(Response::json(200, &report))
+            }
+
+            // Timed JPEG frame bundle (not an encoded video).
+            ["v1", "sessions", id, "capture-frames"] => {
+                if req.method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let handle = self.session(id, Operation::Screenshot, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let bundle = s.active()?.capture_frame_bundle(
+                    body.get("duration_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(3000),
+                    body.get("max_frames").and_then(Value::as_u64).unwrap_or(60) as usize,
+                    body.get("quality").and_then(Value::as_u64).unwrap_or(70) as u8,
+                    body.get("max_width")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1280) as u32,
+                    body.get("max_height")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(720) as u32,
+                )?;
+                Ok(Response::json(200, &bundle))
+            }
+
             ["v1", "sessions", id, "wait"] => {
                 if req.method != "POST" {
                     return Ok(method_not_allowed("POST"));

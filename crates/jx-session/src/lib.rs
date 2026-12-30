@@ -9,6 +9,7 @@ pub mod actions;
 pub mod browser;
 pub mod emulation;
 pub mod page;
+pub mod recording;
 pub mod session;
 
 pub use browser::{Browser, BrowserHandle, SessionHandle};

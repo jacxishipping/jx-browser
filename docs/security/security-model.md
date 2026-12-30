@@ -34,7 +34,7 @@ session unless the caller asks for less/more):
 | `READ` | DOM, text, accessibility tree, interactive elements, screenshots, status |
 | `INTERACT` | + navigation, click, type, fill, press, hover, scroll, select, check, tabs, test emulation (viewport/locale/timezone/geolocation/UA overrides for testing your own sites; not anti-detection) |
 | `DOWNLOAD` | + downloads (still subject to the download policy) |
-| `NETWORK` | + network logs, interception, cookie/storage read-write (values are credentials; returned to the caller, never logged or traced) |
+| `NETWORK` | + network logs, interception, cookie/storage read-write (values are credentials; returned to the caller, never logged or traced), recording export |
 | `ADMIN` | + close/manage sessions, runtime configuration, permission management, arbitrary page JavaScript (`evaluate` — full page control; expression/result bounded, expression never logged or traced) |
 
 Downloads are denied at the browser level by default. A caller with
@@ -110,6 +110,20 @@ eviction, and header redaction is unchanged (Authorization/Cookie
 values are never stored). Captured bodies can contain secrets the
 page received — treat network logs/HAR from such a session as
 credential-bearing.
+
+Recording export (NETWORK, like the trace) contains replayable steps
+and generated SDK code, but sensitive values are placeholders, never
+values: typed/filled text, select values, upload file paths, dialog
+prompt text, wait-for-text/URL patterns, single-character key
+presses, and URLs whose redacted form differs from the original.
+Cookie values and evaluate expressions are never recorded. Replay
+(INTERACT; DOWNLOAD additionally when a step uploads files) executes
+only the validated recorded-step vocabulary through the same Page
+methods as live calls — SSRF policy, auto-wait and strict locators
+apply unchanged — and rejects evaluate steps outright, so replay is
+not an arbitrary-code path. The whole step list is validated
+(vocabulary, bounds, placeholder substitutions) before any step
+runs. Frame bundles are timed JPEG sequences, not encoded video.
 
 WebSocket handshakes are not paused by Fetch interception or
 `Network.setBlockedURLs` (verified against Chrome 159), so the
