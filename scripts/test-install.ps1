@@ -118,6 +118,9 @@ try {
 
     Write-Host "PASS: $Pass checks"
     if ($env:GITHUB_ACTIONS) { Write-Host "::notice::test-install.ps1 passed $Pass checks" }
+    # Explicit: $LASTEXITCODE still holds the last child install's
+    # expected failure (check 3), and pwsh would propagate it.
+    exit 0
 } finally {
     if ($Server -and -not $Server.HasExited) {
         Stop-Process -Id $Server.Id -Force -ErrorAction SilentlyContinue

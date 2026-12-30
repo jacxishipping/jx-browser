@@ -1406,7 +1406,8 @@ fn hardening_rate_limit_audit_and_live_revocation() {
         trusted_proxies: vec!["127.0.0.1".into()],
         ..Default::default()
     };
-    cfg.rate_limit.auth_failures_per_minute = 600;
+    // 20/min: refill (3s) must not outrun the burst sequence on slow runners.
+    cfg.rate_limit.auth_failures_per_minute = 20;
     cfg.rate_limit.auth_failure_burst = 2;
     std::fs::write(&config_path, serde_json::to_string(&cfg).unwrap()).unwrap();
     let server = start_server_config(b, Some(TOKEN), cfg.clone(), config_path.clone());

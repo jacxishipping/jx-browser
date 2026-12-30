@@ -263,7 +263,7 @@ jobs:
         run: |
           set -o pipefail
           pytest -q packages/python-sdk/tests 2>&1 | tee /tmp/pytest.log || {
-            tail -40 /tmp/pytest.log |
+            { grep -E "FAILED|assert|Error" /tmp/pytest.log | head -30; echo ---tail---; tail -30 /tmp/pytest.log; } |
               while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           }
