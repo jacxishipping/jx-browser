@@ -445,7 +445,7 @@ mod upload_tests {
         std::fs::write(&f, b"hello").unwrap();
         let ok = validate_upload_files(&[f.to_string_lossy().into_owned()]).unwrap();
         assert_eq!(ok.len(), 1);
-        assert!(ok[0].starts_with('/'));
+        assert!(std::path::Path::new(&ok[0]).is_absolute());
         let _ = std::fs::remove_file(&f);
     }
 }
