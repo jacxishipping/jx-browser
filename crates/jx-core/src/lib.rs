@@ -9,8 +9,8 @@ pub mod log;
 pub mod types;
 
 pub use config::{
-    ApiTokenConfig, AuditConfig, BrowserConfig, CdpTransport, NetworkPolicy, OptimizationConfig,
-    RateLimitConfig, WatchConfig,
+    validate_owner, ApiTokenConfig, AuditConfig, BrowserConfig, CdpTransport, NetworkPolicy,
+    OptimizationConfig, Principal, RateLimitConfig, WatchConfig,
 };
 pub use error::{ErrorKind, JxError, JxResult};
 pub use hardening::{AuditEntry, AuditLog, IpNet, LiveAuth, RateLimiter, ReloadReport};

@@ -15,6 +15,7 @@ jx-cdp = { workspace = true }
 jx-compress = { workspace = true }
 jx-network = { workspace = true }
 jx-permission = { workspace = true }
+jx-mcp = { workspace = true }
 jx-session = { workspace = true }
 serde_json = { workspace = true }
 

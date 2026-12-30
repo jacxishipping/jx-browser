@@ -285,6 +285,37 @@ caught by the constructor guard. For hostile multi-tenant hosting,
 put the browser behind an egress proxy/firewall that blocks private
 ranges at connect time.
 
+## Remote MCP (`POST /mcp`)
+
+The Streamable HTTP MCP endpoint shares the REST hardening gate
+and the stdio tool dispatch, so there is one authorization model:
+
+- **Auth**: the REST bearer credentials. Missing/invalid
+  credentials answer `401` + `WWW-Authenticate: Bearer`.
+  Unauthenticated access exists only in the no-credential loopback
+  mode (loopback `Host` required, same warnings as REST).
+- **Scoped confinement is identical to REST**: owner forced to the
+  credential's name (`owner`/`agent` arguments cannot
+  impersonate), session permission capped at the ceiling,
+  `max_sessions` quota, domain allowlist, session TTL and usage
+  quota applied at launch and checkpoint restore, status filtered
+  to the caller's sessions, audit-log/config-reload tools require
+  operator/ADMIN. A scoped credential gains nothing by switching
+  from REST to MCP.
+- **DNS-rebinding / CSRF**: a cross-origin `Origin` header is
+  rejected, as on REST; bind loopback or terminate TLS at a
+  reverse proxy for anything wider (bearer credentials are
+  visible on plain HTTP).
+- **Sessions**: `Mcp-Session-Id` is 128-bit random, bound to the
+  principal that initialized it (another principal's id reads as
+  unknown), capped at 256 live with a 30-minute idle expiry.
+  Browser sessions belong to the principal, not the MCP session,
+  and keep their own TTL/idle rules after `DELETE /mcp`.
+- **Rate limits and audit** apply per principal/IP exactly as on
+  REST (surface `mcp-http`, plus the per-tool audit entry).
+- **Kill switch**: `"mcp_http_enabled": false` (default on,
+  live-reloadable) removes the endpoint (`404` after auth).
+
 ## Server hardening
 
 - **Rate limiting**: token buckets per principal, per client IP, and
@@ -306,8 +337,9 @@ ranges at connect time.
   content-free by construction (route templates; no bodies,
   headers, tokens, typed text, expressions, or raw URLs). Bounded
   ring + optional rotated JSONL file (`0600`). Reading it and
-  reloading config require operator/ADMIN credentials on REST; the
-  MCP tools are operator surface under the stdio trust boundary.
+  reloading config require operator/ADMIN credentials on REST and
+  over remote MCP; under stdio they are operator surface (local
+  trust boundary).
 - **TLS**: deliberately no native TLS (no TLS dependency in the
   binary). Terminate at a reverse proxy, list it in
   `trusted_proxies`, and set `require_forwarded_https`.
@@ -335,8 +367,9 @@ download policy, network policy) to enforce that boundary.
 
 ## Tenancy
 
-One server process = one tenant. The REST bearer credential (or MCP
-stdio ownership) is the authentication boundary; `owner`/`x-agent`
+One server process = one tenant. The REST/remote-MCP bearer
+credential (or MCP stdio ownership) is the authentication
+boundary; `owner`/`x-agent`
 identify agents *within* that tenant for ownership checks and
 coordination, and permission levels are granted by the operator's
 client at launch. Do not share one server between mutually distrustful

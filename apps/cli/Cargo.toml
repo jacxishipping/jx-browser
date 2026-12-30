@@ -24,6 +24,7 @@ jx-api = { workspace = true }
 jx-network = { workspace = true }
 jx-resource = { workspace = true }
 jx-permission = { workspace = true }
+jx-mcp = { workspace = true }
 jx-session = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

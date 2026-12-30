@@ -16,6 +16,7 @@
 pub mod auth;
 pub mod events;
 pub mod http;
+pub mod mcp_http;
 pub mod router;
 pub mod server;
 pub mod ws;

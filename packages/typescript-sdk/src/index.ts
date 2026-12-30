@@ -1,9 +1,10 @@
 /**
  * @jx-browser/sdk: TypeScript client for the JX Browser MCP server.
  *
- * The SDK spawns `jx-browser mcp start` (or connects to a command you
- * provide), speaks MCP over stdio, and exposes the browser operations as
- * typed async methods. It never re-implements browser logic: everything is
+ * The SDK spawns `jx-browser mcp start` and speaks MCP over stdio, or
+ * connects to a running server's remote MCP endpoint (Streamable HTTP,
+ * `JXBrowser.connect`), and exposes the browser operations as typed
+ * async methods. It never re-implements browser logic: everything is
  * executed by the Rust engine.
  *
  * Usage:
@@ -178,10 +179,38 @@ export interface LaunchOptions {
   env?: Record<string, string>;
 }
 
+/** Options for connecting to a running server's remote MCP endpoint. */
+export interface ConnectOptions extends Omit<LaunchOptions, "command" | "args" | "env" | "viewerAddr"> {
+  /** Bearer token (operator or scoped). Omit only for a no-token loopback server. */
+  token?: string;
+  /** Extra headers sent with every MCP request. */
+  headers?: Record<string, string>;
+}
+
+/** The transport surface JXBrowser/Session drive: stdio or HTTP. */
+export interface McpTransport {
+  request<T = unknown>(method: string, params?: unknown): Promise<T>;
+  notify(method: string, params?: unknown): void | Promise<void>;
+  initialize(): Promise<void>;
+  listTools(): Promise<{ name: string; description?: string; inputSchema: unknown }[]>;
+  callTool(name: string, args?: Record<string, unknown>): Promise<ContentBlock[]>;
+  close(): Promise<void>;
+}
+
+function toolResult(content: ContentBlock[], isError?: boolean): ContentBlock[] {
+  if (isError) {
+    const message = content
+      .map((c) => (c.type === "text" ? c.text : `[${c.mimeType} image]`))
+      .join("\n");
+    throw new JXError(message, parseKind(message));
+  }
+  return content;
+}
+
 /**
  * Low-level MCP stdio client: newline-delimited JSON-RPC 2.0.
  */
-export class McpClient {
+export class McpClient implements McpTransport {
   private child: ChildProcessWithoutNullStreams;
   private nextId = 1;
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
@@ -267,13 +296,7 @@ export class McpClient {
   /** Call a tool; throws JXError on tool-level failure. */
   async callTool(name: string, args: Record<string, unknown> = {}): Promise<ContentBlock[]> {
     const result = await this.request<ToolCallResult>("tools/call", { name, arguments: args });
-    if (result.isError) {
-      const message = result.content
-        .map((c) => (c.type === "text" ? c.text : `[${c.mimeType} image]`))
-        .join("\n");
-      throw new JXError(message, parseKind(message));
-    }
-    return result.content;
+    return toolResult(result.content, result.isError);
   }
 
   /** Close stdin and wait for exit. */
@@ -288,6 +311,117 @@ export class McpClient {
         resolve();
       }, 5000);
     });
+  }
+}
+
+/**
+ * Low-level remote MCP client: Streamable HTTP (MCP 2025-06-18)
+ * against a running `jx-browser serve` (or the MCP viewer's HTTP
+ * surface). The URL is the `/mcp` endpoint, e.g.
+ * `http://127.0.0.1:8080/mcp`. Auth is the REST bearer token:
+ * operator, or a scoped token confined exactly as over REST.
+ */
+export class HttpMcpClient implements McpTransport {
+  private url: string;
+  private token: string | undefined;
+  private extraHeaders: Record<string, string>;
+  private nextId = 1;
+  private sessionId: string | undefined;
+  private closed = false;
+
+  constructor(url: string, options: { token?: string; headers?: Record<string, string> } = {}) {
+    this.url = url;
+    this.token = options.token;
+    this.extraHeaders = options.headers ?? {};
+  }
+
+  private async post(payload: RpcRequest): Promise<RpcResponse | undefined> {
+    if (this.closed) throw new JXError("MCP client is closed");
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      ...this.extraHeaders,
+    };
+    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    if (this.sessionId) {
+      headers["Mcp-Session-Id"] = this.sessionId;
+      headers["MCP-Protocol-Version"] = PROTOCOL_VERSION;
+    }
+    const resp = await fetch(this.url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const issued = resp.headers.get("mcp-session-id");
+    if (issued) this.sessionId = issued;
+    const text = await resp.text();
+    if (resp.status === 202) return undefined;
+    // JSON body, or a single SSE event carrying the reply.
+    let msg: RpcResponse | undefined;
+    const data = text
+      .split("\n")
+      .filter((l) => l.startsWith("data:"))
+      .map((l) => l.slice(5).trim())
+      .join("\n");
+    try {
+      msg = JSON.parse(data || text) as RpcResponse;
+    } catch {
+      msg = undefined;
+    }
+    if (!resp.ok) {
+      const detail = msg?.error?.message ?? text.slice(0, 200);
+      throw new JXError(`remote MCP HTTP ${resp.status}: ${detail}`);
+    }
+    return msg;
+  }
+
+  /** Send a request and await its result. */
+  async request<T = unknown>(method: string, params?: unknown): Promise<T> {
+    const id = this.nextId++;
+    const msg = await this.post({ jsonrpc: "2.0", id, method, params });
+    if (!msg) throw new JXError(`no response to ${method}`);
+    if (msg.error) throw new JXError(msg.error.message);
+    return msg.result as T;
+  }
+
+  /** Send a notification (no id, no reply). */
+  async notify(method: string, params?: unknown): Promise<void> {
+    await this.post({ jsonrpc: "2.0", method, params });
+  }
+
+  /** Initialize the session per MCP. */
+  async initialize(): Promise<void> {
+    await this.request("initialize", {
+      protocolVersion: PROTOCOL_VERSION,
+      capabilities: {},
+      clientInfo: { name: "@jx-browser/sdk", version: "0.6.0" },
+    });
+    await this.notify("notifications/initialized");
+  }
+
+  /** List the server's tools. */
+  async listTools(): Promise<{ name: string; description?: string; inputSchema: unknown }[]> {
+    const result = await this.request<{ tools: { name: string; description?: string; inputSchema: unknown }[] }>("tools/list");
+    return result.tools;
+  }
+
+  /** Call a tool; throws JXError on tool-level failure. */
+  async callTool(name: string, args: Record<string, unknown> = {}): Promise<ContentBlock[]> {
+    const result = await this.request<ToolCallResult>("tools/call", { name, arguments: args });
+    return toolResult(result.content, result.isError);
+  }
+
+  /** Terminate the MCP session (DELETE). Browser sessions created
+   * through it belong to the principal and are closed by
+   * JXBrowser.close() first. */
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    if (!this.sessionId) return;
+    const headers: Record<string, string> = { ...this.extraHeaders, "Mcp-Session-Id": this.sessionId };
+    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    await fetch(this.url, { method: "DELETE", headers }).catch(() => undefined);
+    this.sessionId = undefined;
   }
 }
 
@@ -319,12 +453,12 @@ function imageOf(blocks: ContentBlock[]): Screenshot {
 
 /** A browser manager: owns the MCP connection and created sessions. */
 export class JXBrowser {
-  private client: McpClient;
+  private client: McpTransport;
   private sessions = new Set<Session>();
   private launchArgs: Record<string, unknown>;
   private closed = false;
 
-  private constructor(client: McpClient, launchArgs: Record<string, unknown>) {
+  private constructor(client: McpTransport, launchArgs: Record<string, unknown>) {
     this.client = client;
     this.launchArgs = launchArgs;
   }
@@ -335,6 +469,29 @@ export class JXBrowser {
    */
   static async launch(options: LaunchOptions = {}): Promise<JXBrowser> {
     const client = new McpClient(options.command ?? "jx-browser", options.args ?? ["mcp", "start", ...(options.viewerAddr ? ["--viewer-addr", options.viewerAddr] : [])], options.env);
+    await client.initialize();
+    const browser = new JXBrowser(client, {
+      ...(options.mode ? { mode: options.mode } : {}),
+      ...(options.owner ? { owner: options.owner } : {}),
+      ...(options.permission ? { permission: options.permission } : {}),
+      ...(options.profile ? { profile: options.profile } : {}),
+      ...(options.storageState !== undefined ? { storage_state: options.storageState } : {}),
+      ...(options.isolation ? { isolation: options.isolation } : {}),
+      ...(options.emulation ? { emulation: options.emulation } : {}),
+    });
+    await browser.newSession();
+    return browser;
+  }
+
+  /**
+   * Connect to a running server's remote MCP endpoint (Streamable
+   * HTTP) and open a first session. `url` is the `/mcp` endpoint,
+   * e.g. `http://127.0.0.1:8080/mcp`; `token` is the REST bearer
+   * token (operator or scoped — a scoped token is confined exactly
+   * as over REST, so `owner`/`permission` beyond its scope fail).
+   */
+  static async connect(url: string, options: ConnectOptions = {}): Promise<JXBrowser> {
+    const client = new HttpMcpClient(url, { token: options.token, headers: options.headers });
     await client.initialize();
     const browser = new JXBrowser(client, {
       ...(options.mode ? { mode: options.mode } : {}),
@@ -465,7 +622,7 @@ export class JXBrowser {
   }
 
   /** The raw MCP client, for tools not wrapped by the SDK. */
-  get mcp(): McpClient {
+  get mcp(): McpTransport {
     return this.client;
   }
 
@@ -486,11 +643,11 @@ export class JXBrowser {
 export class Session {
   readonly id: string;
   private browser: JXBrowser;
-  private client: McpClient;
+  private client: McpTransport;
   private closed = false;
 
   /** @internal use JXBrowser.newSession */
-  constructor(browser: JXBrowser, client: McpClient, id: string) {
+  constructor(browser: JXBrowser, client: McpTransport, id: string) {
     this.browser = browser;
     this.client = client;
     this.id = id;

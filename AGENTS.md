@@ -8,7 +8,7 @@ measured reason.
 
 ## Layout
 
-- `apps/cli` — `jx-browser` binary: CLI commands + MCP server (`mcp.rs`)
+- `apps/cli` — `jx-browser` binary: CLI commands + MCP stdio transport (`mcp.rs`)
 - `crates/jx-core` — types, errors, config, logging, ids
 - `crates/jx-platform` — OS specifics: paths, process control, Chromium discovery
 - `crates/jx-process` — Chromium spawn/lifecycle/metrics
@@ -18,7 +18,8 @@ measured reason.
 - `crates/jx-resource` — adaptive resource controller (suspend/evict plan)
 - `crates/jx-permission` — ownership + permission guard
 - `crates/jx-session` — Browser/Session/Page API, reaper, warm pool
-- `crates/jx-api` — REST/WebSocket server + viewer
+- `crates/jx-mcp` — MCP tool catalog + JSON-RPC dispatch (shared by stdio and remote HTTP; principal confinement lives here)
+- `crates/jx-api` — REST/WebSocket server + viewer + remote MCP (`POST /mcp`, Streamable HTTP)
 - `crates/jx-compress` — compact page representation
 - `packages/` — TypeScript SDK (bundles its wire types; canonical copy in
   `packages/shared-types/src/index.ts`, keep in sync), Python SDK

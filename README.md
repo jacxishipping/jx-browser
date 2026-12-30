@@ -12,7 +12,7 @@ Rust core ──► Chromium (headless shell / full) ──► CDP
     ├── session manager (isolation, ownership, resources)
     ├── agent intelligence (DOM, accessibility, interactive elements, locators)
     ├── network intelligence (monitoring, redaction, SSRF policy)
-    ├── MCP server (stdio) ──► TypeScript / Python SDKs
+    ├── MCP server (stdio + remote Streamable HTTP) ──► TypeScript / Python SDKs
     └── CLI (jx-browser)
 ```
 
@@ -35,7 +35,7 @@ real Chromium on Linux (see `CHANGELOG.md`):
 | SSRF / private-network / metadata policy on every request (Fetch interception) | Implemented, unit + integration-tested |
 | Permissions (READ/INTERACT/DOWNLOAD/NETWORK/ADMIN) and ownership | Implemented, integration-tested |
 | Resource controller + background reaper (idle suspension, memory pressure, TTL, concurrency cap, warm pool) | Implemented, unit + integration-tested |
-| MCP server with 97 tools | Implemented, e2e-tested through the shipped binary |
+| MCP server with 97 tools, stdio + remote Streamable HTTP (`POST /mcp` on `serve`, REST bearer auth, scoped tokens confined as over REST) | Implemented, e2e-tested through the shipped binary and against real Chromium over HTTP |
 | REST/WebSocket API service (`jx-browser serve`) | Implemented, e2e-tested against real Chromium |
 | Browserless-compatible raw CDP endpoint (`/cdp`, `/json/version`; opt-in) | Implemented, Puppeteer + Playwright verified |
 | TypeScript SDK `@jx-browser/sdk` | Implemented, e2e-tested against real Chromium |
@@ -178,7 +178,10 @@ jx-browser benchmark --json bench.json
 
 ## Quick start (MCP)
 
-`jx-browser mcp start` speaks MCP over stdio. Any MCP-capable agent can drive it:
+`jx-browser mcp start` speaks MCP over stdio, and `jx-browser serve`
+also serves the same 97 tools remotely as Streamable HTTP at
+`POST /mcp` (bearer-token auth identical to REST; disable with
+`"mcp_http_enabled": false`). Any MCP-capable agent can drive either:
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"agent","version":"1"}}}
@@ -204,7 +207,7 @@ await browser.close();
 ## Repository layout
 
 ```
-apps/cli            jx-browser CLI + MCP server
+apps/cli            jx-browser CLI + MCP stdio transport
 crates/jx-core      shared types, errors, ids, configuration
 crates/jx-platform  the only OS-specific code: paths, process control, discovery
 crates/jx-process   Chromium lifecycle + /proc metrics
@@ -214,7 +217,8 @@ crates/jx-network   network recorder, redaction, SSRF policy
 crates/jx-resource  adaptive resource controller
 crates/jx-permission ownership and permission guard
 crates/jx-session   Browser/Session/Page automation API, reaper, warm pool
-crates/jx-api       REST/WebSocket API service + live viewer
+crates/jx-mcp       MCP tool catalog + dispatch (stdio and remote HTTP)
+crates/jx-api       REST/WebSocket API service + live viewer + remote MCP
 crates/jx-compress  compact agent page representation
 packages/…          TypeScript and Python SDKs
 tests/integration   end-to-end tests of the shipped binary over MCP

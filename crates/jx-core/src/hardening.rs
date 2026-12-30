@@ -664,6 +664,7 @@ struct LiveInner {
     rate_limit: RateLimitConfig,
     trusted_proxies: Vec<IpNet>,
     require_forwarded_https: bool,
+    mcp_http_enabled: bool,
     /// Full config as last applied, for restart-diff reporting.
     applied_config: BrowserConfig,
 }
@@ -699,6 +700,7 @@ impl LiveAuth {
                 rate_limit: cfg.rate_limit.clone(),
                 trusted_proxies: parse_trusted(&cfg.trusted_proxies),
                 require_forwarded_https: cfg.require_forwarded_https,
+                mcp_http_enabled: cfg.mcp_http_enabled,
                 applied_config: cfg.clone(),
             }),
             config_path,
@@ -770,6 +772,15 @@ impl LiveAuth {
             .require_forwarded_https
     }
 
+    /// Whether remote MCP (`POST /mcp`) is served. Live-reloadable:
+    /// turning it off takes effect on the next request.
+    pub fn mcp_http_enabled(&self) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .mcp_http_enabled
+    }
+
     /// Re-read and validate the startup config file, then swap the
     /// live sections. On any error nothing changes. The caller
     /// closes revoked principals' sessions and applies audit/quota
@@ -819,6 +830,7 @@ impl LiveAuth {
                 "rate_limit".into(),
                 "trusted_proxies".into(),
                 "require_forwarded_https".into(),
+                "mcp_http_enabled".into(),
                 "audit".into(),
                 "max_actions_per_session".into(),
                 "max_snapshot_bytes_per_session".into(),
@@ -836,6 +848,7 @@ impl LiveAuth {
         inner.rate_limit = cfg.rate_limit.clone();
         inner.trusted_proxies = parse_trusted(&cfg.trusted_proxies);
         inner.require_forwarded_https = cfg.require_forwarded_https;
+        inner.mcp_http_enabled = cfg.mcp_http_enabled;
         inner.applied_config = cfg.clone();
         drop(inner);
         self.reloads_ok.fetch_add(1, Ordering::Relaxed);
