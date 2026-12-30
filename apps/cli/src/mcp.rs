@@ -263,6 +263,11 @@ pub fn tools() -> Vec<ToolDef> {
             input_schema: obj(json!({ "session_id": session_id_prop(), "max_nodes": { "type": "integer", "minimum": 1, "maximum": 2000 } }), &["session_id"]),
         },
         ToolDef {
+            name: "browser_a11y_audit",
+            description: "Accessibility audit (READ): a bounded, labelled subset of checks, not a WCAG conformance verdict. From the accessibility tree: interactive controls with no accessible name. From the composed DOM (open shadow roots pierced): images without alt, form controls without a label, heading order/emptiness, generic link text, duplicate ids, missing html lang, positive tabindex, focusable content under aria-hidden, and text contrast only where solid fg/bg colors make it computable (gradients/images skipped, never guessed). Findings carry check/severity/selector/message; result has totals by severity/check, checks_run, scanned counts and truncated count. max_findings clamped 1..500 (default 100). Pass frame_id to audit an iframe (DOM checks only; the AX tree covers the whole page).",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "max_findings": { "type": "integer", "minimum": 1, "maximum": 500 }, "frame_id": frame_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
             name: "browser_get_interactive_elements",
             description: "Interactive elements with stable refs, bounding boxes and metadata.",
             input_schema: obj(json!({
@@ -373,8 +378,8 @@ pub fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "browser_get_console_logs",
-            description: "Console messages and page exceptions captured so far.",
-            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+            description: "Console messages from the bounded per-tab ring (500 entries, oldest dropped and counted). Entries: seq, normalized level (log|info|warning|error|debug), original type, bounded text with credential-bearing URLs scrubbed, redacted source/line/column, timestamp. Filter by level, page forward with since_seq, limit 1..500 (default 100, most recent matches), clear=true empties after reading. Returns {logs, dropped, total, next_seq}. Page exceptions are in browser_get_page_errors.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "level": { "type": "string", "enum": ["log", "info", "warning", "error", "debug"] }, "limit": { "type": "integer", "minimum": 1, "maximum": 500 }, "since_seq": { "type": "integer", "minimum": 0 }, "clear": { "type": "boolean" } }), &["session_id"]),
         },
         ToolDef {
             name: "browser_download",
@@ -444,6 +449,16 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef {
             name: "browser_reset_permissions",
             description: "Reset all DevTools-set browser permissions in the session (emulation geolocation grant is re-applied if emulation is active). Requires ADMIN permission.",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_clipboard_write",
+            description: "Write text to the page clipboard (INTERACT; max 256KiB). Grants clipboard-write for the active origin (visible in browser_list_permissions). The text is never logged, traced (length only) or recorded for replay.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "text": { "type": "string", "maxLength": 262144 } }), &["session_id", "text"]),
+        },
+        ToolDef {
+            name: "browser_clipboard_read",
+            description: "Read the page clipboard as text (ADMIN: it may hold passwords/tokens copied outside the browser). Grants clipboard-read for the active origin. Returns at most 256KiB with chars/truncated; content is never logged or traced (length only).",
             input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
         },
         ToolDef {
@@ -689,6 +704,7 @@ fn returned_bytes(name: &str, content: &[Value]) -> (Option<&'static str>, u64) 
         "browser_get_dom"
         | "browser_get_accessibility_tree"
         | "browser_aria_snapshot"
+        | "browser_a11y_audit"
         | "browser_get_interactive_elements"
         | "browser_extract_text"
         | "browser_extract"
@@ -1268,6 +1284,19 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             let snap = s.active()?.aria_snapshot(max_nodes)?;
             Ok(json_text(&snap))
         }
+        "browser_a11y_audit" => {
+            let max_findings = args
+                .get("max_findings")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let handle = browser.get(&session_id, &agent, Operation::A11yAudit)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let result = match args.get("frame_id").and_then(Value::as_str) {
+                Some(id) => s.active()?.a11y_audit_frame(id, max_findings)?,
+                None => s.active()?.a11y_audit(max_findings)?,
+            };
+            Ok(json_text(&result))
+        }
         "browser_get_interactive_elements" => {
             let query = InteractiveQuery {
                 element_type: args
@@ -1529,10 +1558,22 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             Ok(json_text(&json!({ "errors": errors, "dropped": dropped })))
         }
         "browser_get_console_logs" => {
-            let handle = browser.get(&session_id, &agent, Operation::GetDom)?;
+            let level = args
+                .get("level")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let since_seq = args.get("since_seq").and_then(Value::as_u64);
+            let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
+            let handle = browser.get(&session_id, &agent, Operation::GetConsoleLogs)?;
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
-            let logs = s.active()?.console_logs();
-            Ok(json_text(&serde_json::to_value(logs)?))
+            let logs = s
+                .active()?
+                .console_query(level.as_deref(), limit, since_seq, clear)?;
+            Ok(json_text(&logs))
         }
         "browser_download" => {
             let loc = parse_locator(args)?;
@@ -1774,6 +1815,17 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             let handle = browser.get(&session_id, &agent, Operation::ManageBrowserPermissions)?;
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             Ok(json_text(&s.reset_permissions()?))
+        }
+        "browser_clipboard_write" => {
+            let text = require_str(args, "text")?.to_string();
+            let handle = browser.get(&session_id, &agent, Operation::ClipboardWrite)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.clipboard_write(&text)?))
+        }
+        "browser_clipboard_read" => {
+            let handle = browser.get(&session_id, &agent, Operation::ClipboardRead)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.clipboard_read()?))
         }
         "browser_tab_events" => {
             let handle = browser.get(&session_id, &agent, Operation::GetTabEvents)?;
@@ -2317,6 +2369,11 @@ mod tests {
             "browser_get_page_errors",
             "browser_set_body_capture",
             "browser_get_console_logs",
+            "browser_a11y_audit",
+            "browser_clipboard_read",
+            "browser_clipboard_write",
+            "browser_clipboard_read",
+            "browser_clipboard_write",
             "browser_download",
             "browser_wait_for_selector",
             "browser_wait_for_text",

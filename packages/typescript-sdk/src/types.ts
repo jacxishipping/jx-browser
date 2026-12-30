@@ -164,6 +164,87 @@ export interface ExtractResult {
   errors: ExtractError[];
 }
 
+/** One accessibility-audit finding. */
+export interface A11yFinding {
+  check: string;
+  severity: "serious" | "moderate" | "minor" | "info";
+  /** "accessibility_tree" (unnamed interactive) or "dom" (composed tree). */
+  source: string;
+  selector: string | null;
+  message: string;
+  role?: string;
+  snippet?: string;
+  /** Contrast findings only. */
+  ratio?: number;
+  threshold?: number;
+}
+
+/**
+ * Accessibility audit result: a labelled subset of checks, NOT a
+ * WCAG conformance verdict. Totals count everything found;
+ * `findings` is capped (see `truncated`).
+ */
+export interface A11yAuditResult {
+  findings: A11yFinding[];
+  total: number;
+  returned: number;
+  truncated: number;
+  by_severity: Record<string, number>;
+  by_check: Record<string, number>;
+  checks_run: string[];
+  scanned: {
+    elements: number;
+    images: number;
+    controls: number;
+    headings: number;
+    contrast_checked: number;
+    contrast_skipped_unknown: number;
+  };
+  scan_truncated: boolean;
+  /** Null when auditing a frame (AX tree covers the whole page). */
+  accessibility_tree: {
+    nodes: number;
+    interactive: number;
+    unnamed_interactive: number;
+  } | null;
+  note: string;
+}
+
+/** One console-ring entry. Text is bounded, URLs scrubbed. */
+export interface ConsoleLogEntry {
+  seq: number;
+  level: "log" | "info" | "warning" | "error" | "debug";
+  /** Original console method (log, warn->warning type stays "warning", table, ...). */
+  type: string;
+  text: string;
+  source: string | null;
+  line: number | null;
+  column: number | null;
+  timestamp: number | null;
+}
+
+/** Console ring query result. */
+export interface ConsoleLogsResult {
+  logs: ConsoleLogEntry[];
+  /** Entries dropped because the 500-entry ring was full. */
+  dropped: number;
+  total: number;
+  next_seq: number;
+}
+
+/** Clipboard read result (ADMIN). Content is never logged server-side. */
+export interface ClipboardReadResult {
+  text: string;
+  chars: number;
+  truncated: boolean;
+}
+
+/** Clipboard write result (INTERACT). */
+export interface ClipboardWriteResult {
+  written: boolean;
+  chars: number;
+}
+
 export type ScreenshotFormat = "png" | "jpeg";
 
 export interface BoundingBox {

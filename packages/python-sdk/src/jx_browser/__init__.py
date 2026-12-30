@@ -715,6 +715,22 @@ class Session:
             args["frame_id"] = frame_id
         return _json_of(self._call("browser_extract", args))
 
+    def a11y_audit(
+        self,
+        max_findings: Optional[int] = None,
+        frame_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Accessibility audit (READ): bounded subset of checks
+        over the accessibility tree + composed DOM — not a WCAG
+        verdict. Returns findings plus totals by severity/check,
+        checks_run and scanned counts."""
+        args: dict[str, Any] = {}
+        if max_findings is not None:
+            args["max_findings"] = max_findings
+        if frame_id is not None:
+            args["frame_id"] = frame_id
+        return _json_of(self._call("browser_a11y_audit", args))
+
     # ----- Visual -----
 
     def screenshot(
@@ -766,8 +782,37 @@ class Session:
     def network_logs(self, clear: bool = False) -> list[dict[str, Any]]:
         return _json_of(self._call("browser_get_network_logs", {"clear": clear}))
 
-    def console_logs(self) -> list[Any]:
-        return _json_of(self._call("browser_get_console_logs"))
+    def console_logs(
+        self,
+        level: Optional[str] = None,
+        limit: Optional[int] = None,
+        since_seq: Optional[int] = None,
+        clear: bool = False,
+    ) -> dict[str, Any]:
+        """Console messages from the bounded ring (500 entries).
+
+        Returns {"logs": [{seq, level, type, text, source, line,
+        column, timestamp}], "dropped", "total", "next_seq"}.
+        Text is bounded with credential-bearing URLs scrubbed.
+        """
+        args: dict[str, Any] = {"clear": clear}
+        if level is not None:
+            args["level"] = level
+        if limit is not None:
+            args["limit"] = limit
+        if since_seq is not None:
+            args["since_seq"] = since_seq
+        return _json_of(self._call("browser_get_console_logs", args))
+
+    def clipboard_write(self, text: str) -> dict[str, Any]:
+        """Write text to the page clipboard (INTERACT, max
+        256KiB; never logged or traced)."""
+        return _json_of(self._call("browser_clipboard_write", {"text": text}))
+
+    def clipboard_read(self) -> dict[str, Any]:
+        """Read the page clipboard (ADMIN: may hold copied
+        secrets; never logged). Returns {text, chars, truncated}."""
+        return _json_of(self._call("browser_clipboard_read"))
 
     def add_route_rule(self, rule: dict[str, Any]) -> dict[str, Any]:
         """Add a request routing rule; returns the stored rule.

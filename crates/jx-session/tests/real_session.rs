@@ -4011,3 +4011,153 @@ fn structured_extraction_schema_errors_shadow_frame_and_caps() {
     drop(s);
     b.shutdown();
 }
+
+#[test]
+fn a11y_audit_console_ring_and_clipboard() {
+    let base = serve(&[
+        (
+            "/bad",
+            r#"<!doctype html><html><head><title>bad</title></head><body>
+            <h1>Title</h1><h3>Skipped</h3><h2></h2>
+            <img src="/x.png">
+            <img src="/y.png" alt="">
+            <input id="nolabel" type="text" placeholder="Name">
+            <button id="icon"></button>
+            <a href="/clean">click here</a>
+            <div id="dup"></div><span id="dup"></span>
+            <p style="color:#bbbbbb;background:#ffffff">faint text</p>
+            <div tabindex="3">tab</div>
+            <div aria-hidden="true"><button>hidden btn</button></div>
+            <script>
+              console.log('hello log');
+              console.warn('careful https://api.example.com/x?token=secret123');
+              console.error('bad thing', 42);
+            </script>
+            </body></html>"#,
+        ),
+        (
+            "/clean",
+            r#"<!doctype html><html lang="en"><head><title>clean</title></head><body>
+            <h1>Welcome</h1><h2>Section</h2>
+            <img src="/x.png" alt="A chart">
+            <label for="email">Email</label><input id="email" type="email">
+            <button>Save changes</button>
+            <a href="/bad">Read the audit guide</a>
+            <p style="color:#111111;background:#ffffff">readable text</p>
+            </body></html>"#,
+        ),
+    ]);
+    let Some(b) = browser("a11y") else { return };
+    let handle = b.new_session("agent-a").unwrap();
+    let mut s = handle.lock().unwrap();
+    let page = s.active().unwrap();
+    page.goto(&format!("{base}/bad")).unwrap();
+
+    let audit = page.a11y_audit(None).unwrap();
+    let checks: Vec<&str> = audit["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["check"].as_str())
+        .collect();
+    for expected in [
+        "interactive_missing_name",
+        "img_missing_alt",
+        "form_control_missing_label",
+        "heading_order_skip",
+        "empty_heading",
+        "generic_link_text",
+        "duplicate_id",
+        "html_missing_lang",
+        "positive_tabindex",
+        "aria_hidden_focusable",
+        "low_contrast",
+    ] {
+        assert!(checks.contains(&expected), "missing {expected}: {audit}");
+    }
+    assert_eq!(audit["by_check"]["img_missing_alt"], 1, "{audit}");
+    assert!(audit["total"].as_u64().unwrap() >= 11, "{audit}");
+    assert!(audit["note"].as_str().unwrap().contains("not a WCAG"));
+    assert!(
+        audit["accessibility_tree"]["unnamed_interactive"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    // Bounded findings: totals still count everything.
+    let capped = page.a11y_audit(Some(2)).unwrap();
+    assert_eq!(capped["returned"], 2);
+    assert!(capped["truncated"].as_u64().unwrap() >= 9, "{capped}");
+    assert_eq!(capped["findings"][0]["severity"], "serious");
+
+    // Console ring: levels, seq paging, redaction, non-destructive.
+    let logs = page.console_query(None, None, None, false).unwrap();
+    let entries = logs["logs"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["level"] == "log" && e["text"].as_str().unwrap().contains("hello log")),
+        "{logs}"
+    );
+    let warn = entries.iter().find(|e| e["level"] == "warning").unwrap();
+    assert!(
+        !warn["text"].as_str().unwrap().contains("secret123"),
+        "{warn}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["level"] == "error" && e["text"].as_str().unwrap().contains("42")),
+        "{logs}"
+    );
+    let errors_only = page
+        .console_query(Some("error"), None, None, false)
+        .unwrap();
+    assert!(errors_only["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["level"] == "error"));
+    let first_seq = entries[0]["seq"].as_u64().unwrap();
+    let paged = page
+        .console_query(None, None, Some(first_seq), false)
+        .unwrap();
+    assert!(paged["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["seq"].as_u64().unwrap() > first_seq));
+    // Non-destructive until clear.
+    assert_eq!(
+        page.console_query(None, None, None, false).unwrap()["total"],
+        logs["total"]
+    );
+    let cleared = page.console_query(None, None, None, true).unwrap();
+    assert!(!cleared["logs"].as_array().unwrap().is_empty());
+    assert_eq!(
+        page.console_query(None, None, None, false).unwrap()["total"],
+        0
+    );
+    assert!(page
+        .console_query(Some("shout"), None, None, false)
+        .is_err());
+
+    // Clean page: no findings from the subset.
+    page.goto(&format!("{base}/clean")).unwrap();
+    let clean = page.a11y_audit(None).unwrap();
+    assert_eq!(clean["total"], 0, "{clean}");
+    assert!(clean["findings"].as_array().unwrap().is_empty());
+
+    // Clipboard round-trip (loopback is a secure context). Content
+    // must not land in the trace.
+    let written = s.clipboard_write("clip-secret-value").unwrap();
+    assert_eq!(written["written"], true);
+    let read = s.clipboard_read().unwrap();
+    assert_eq!(read["text"], "clip-secret-value", "{read}");
+    assert_eq!(read["truncated"], false);
+    let trace = serde_json::to_string(s.active().unwrap().trace()).unwrap();
+    assert!(!trace.contains("clip-secret-value"), "{trace}");
+    assert!(s.clipboard_write(&"x".repeat(256 * 1024 + 1)).is_err());
+    drop(s);
+    b.shutdown();
+}

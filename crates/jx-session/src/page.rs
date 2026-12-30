@@ -260,8 +260,12 @@ pub struct Page {
     /// Bounded ring of page errors (exceptions + Log-domain errors).
     page_errors: Vec<Value>,
     page_errors_dropped: u64,
-    /// Console messages not yet drained by `console_logs` (bounded).
-    console_pending: Vec<Value>,
+    /// Bounded console-message ring (oldest drop past capacity).
+    /// `console_logs` drains it for the trace bundle; the query API
+    /// reads it non-destructively by seq/level.
+    console_ring: Vec<Value>,
+    console_next_seq: u64,
+    console_dropped: u64,
     /// Isolated-world execution contexts per frame id (bounded by the
     /// frame-tree cap; entries die with their frame and are recreated
     /// on demand after navigation).
@@ -275,8 +279,8 @@ pub struct Page {
 
 /// Page-error ring capacity; oldest drop past this.
 pub const MAX_PAGE_ERRORS: usize = 200;
-/// Undrained console-message capacity; oldest drop past this.
-const MAX_CONSOLE_PENDING: usize = 500;
+/// Console ring capacity; oldest drop past this (counted).
+pub const MAX_CONSOLE_RING: usize = 500;
 
 /// One frame from a live screencast.
 #[derive(Debug, Clone)]
@@ -535,7 +539,9 @@ impl Page {
             routes,
             page_errors: Vec::new(),
             page_errors_dropped: 0,
-            console_pending: Vec::new(),
+            console_ring: Vec::new(),
+            console_next_seq: 1,
+            console_dropped: 0,
             frame_contexts: std::collections::HashMap::new(),
             children,
             pending_tab_events: Vec::new(),
@@ -1922,6 +1928,41 @@ impl Page {
         Ok(render_aria_snapshot(&nodes, max_nodes))
     }
 
+    /// Accessibility audit (see [`super::a11y`]): AX-tree unnamed
+    /// interactive controls plus composed-DOM checks (alt text,
+    /// labels, headings, contrast where computable, ...). A
+    /// labelled subset, not a WCAG verdict.
+    pub fn a11y_audit(&mut self, max_findings: Option<usize>) -> JxResult<Value> {
+        let tree = self.conn.call("Accessibility.getFullAXTree", json!({}))?;
+        let nodes = tree
+            .get("nodes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        super::a11y::audit(&mut self.conn, max_findings, Some(&nodes), None)
+    }
+
+    /// Audit inside a frame: DOM checks run in the frame context;
+    /// the AX tree covers the whole page, so it is not attributed
+    /// to one frame (`accessibility_tree` is null in the result).
+    pub fn a11y_audit_frame(
+        &mut self,
+        frame_id: &str,
+        max_findings: Option<usize>,
+    ) -> JxResult<Value> {
+        self.frame_entry(frame_id)?;
+        let context_id = self.frame_context(frame_id)?;
+        match super::a11y::audit(&mut self.conn, max_findings, None, Some(context_id)) {
+            Ok(v) => Ok(v),
+            Err(e) if e.kind == ErrorKind::InvalidArgument => Err(e),
+            Err(_) => {
+                self.frame_contexts.remove(frame_id);
+                let context_id = self.frame_context(frame_id)?;
+                super::a11y::audit(&mut self.conn, max_findings, None, Some(context_id))
+            }
+        }
+    }
+
     pub fn evaluate(&mut self, expression: &str) -> JxResult<Value> {
         jx_dom::dom::evaluate(&mut self.conn, expression)
     }
@@ -2415,14 +2456,14 @@ impl Page {
                 self.push_tab_event(json!({ "type": "tab_crashed" }));
             }
             "Runtime.consoleAPICalled" => {
-                if self.console_pending.len() >= MAX_CONSOLE_PENDING {
-                    self.console_pending.remove(0);
+                if self.console_ring.len() >= MAX_CONSOLE_RING {
+                    self.console_ring.remove(0);
+                    self.console_dropped += 1;
                 }
-                self.console_pending.push(json!({
-                    "type": ev.params.get("type"),
-                    "text": ev.params.get("args").and_then(Value::as_array).map(|args| args.iter().map(|a| a.get("value").cloned().unwrap_or(Value::Null)).collect::<Vec<_>>()),
-                    "timestamp": ev.params.get("timestamp"),
-                }));
+                let seq = self.console_next_seq;
+                self.console_next_seq += 1;
+                self.console_ring
+                    .push(console_entry_from_event(seq, &ev.params));
             }
             "Runtime.exceptionThrown" | "Log.entryAdded" => {
                 if let Some(err) = page_error_from_event(&ev.method, &ev.params) {
@@ -2530,10 +2571,60 @@ impl Page {
         self.recorder.clear();
     }
 
-    /// Console messages captured since the last call.
+    /// Console messages in the ring, drained (trace-bundle path).
     pub fn console_logs(&mut self) -> Vec<Value> {
         self.drain_buffered();
-        std::mem::take(&mut self.console_pending)
+        std::mem::take(&mut self.console_ring)
+    }
+
+    /// Query the console ring without draining it: filter by
+    /// normalized level (`log|info|warning|error|debug`), page
+    /// forward with `since_seq`, cap with `limit` (clamped
+    /// 1..=500, default 100; most recent matches win), and
+    /// optionally `clear` after reading. Entries carry seq, level,
+    /// original type, bounded scrubbed text, and a redacted source
+    /// location. Returns `{logs, dropped, total, next_seq}`.
+    pub fn console_query(
+        &mut self,
+        level: Option<&str>,
+        limit: Option<usize>,
+        since_seq: Option<u64>,
+        clear: bool,
+    ) -> JxResult<Value> {
+        if let Some(level) = level {
+            if !matches!(level, "log" | "info" | "warning" | "error" | "debug") {
+                return Err(JxError::invalid_argument(
+                    "level must be log, info, warning, error, or debug",
+                ));
+            }
+        }
+        self.drain_buffered();
+        let limit = limit.unwrap_or(100).clamp(1, MAX_CONSOLE_RING);
+        let mut logs: Vec<Value> = self
+            .console_ring
+            .iter()
+            .filter(|e| {
+                level.is_none_or(|l| e.get("level").and_then(Value::as_str) == Some(l))
+                    && since_seq.is_none_or(|since| {
+                        e.get("seq").and_then(Value::as_u64).unwrap_or(0) > since
+                    })
+            })
+            .cloned()
+            .collect();
+        if logs.len() > limit {
+            logs = logs.split_off(logs.len() - limit);
+        }
+        let out = json!({
+            "logs": logs,
+            "dropped": self.console_dropped,
+            "total": self.console_ring.len(),
+            "next_seq": self.console_next_seq,
+        });
+        if clear {
+            self.console_ring.clear();
+            self.console_dropped = 0;
+        }
+        Ok(out)
     }
 
     /// Page errors captured so far (bounded ring, oldest first):
@@ -2583,6 +2674,63 @@ fn scrub_urls(text: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// One console-ring entry from `Runtime.consoleAPICalled`:
+/// `{seq, level, type, text, source, line, column, timestamp}`.
+/// Argument values are formatted bounded (<=10 args, text <=2048
+/// bytes) with credential-bearing URLs scrubbed; objects render as
+/// their CDP description/type, never a deep dump.
+fn console_entry_from_event(seq: u64, params: &Value) -> Value {
+    let raw_type = params.get("type").and_then(Value::as_str).unwrap_or("log");
+    let level = match raw_type {
+        "error" | "assert" => "error",
+        "warning" => "warning",
+        "info" => "info",
+        "debug" => "debug",
+        _ => "log",
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(args) = params.get("args").and_then(Value::as_array) {
+        for arg in args.iter().take(10) {
+            let part = match arg.get("value") {
+                Some(Value::String(s)) => truncate_str(s, 512),
+                Some(Value::Number(n)) => n.to_string(),
+                Some(Value::Bool(b)) => b.to_string(),
+                Some(Value::Null) => "null".to_string(),
+                _ => {
+                    let desc = arg
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(|d| truncate_str(d.lines().next().unwrap_or(d), 200));
+                    match desc {
+                        Some(d) if !d.is_empty() => d,
+                        _ => format!(
+                            "[{}]",
+                            arg.get("type").and_then(Value::as_str).unwrap_or("object")
+                        ),
+                    }
+                }
+            };
+            parts.push(part);
+        }
+        if args.len() > 10 {
+            parts.push(format!("[+{} more args]", args.len() - 10));
+        }
+    }
+    let frame = params.pointer("/stackTrace/callFrames/0");
+    json!({
+        "seq": seq,
+        "level": level,
+        "type": raw_type,
+        "text": truncate_str(&scrub_urls(&parts.join(" ")), 2048),
+        "source": frame.and_then(|f| f.get("url")).and_then(Value::as_str)
+            .filter(|u| !u.is_empty())
+            .map(|u| truncate_str(&jx_network::redact::redact_url(u), 512)),
+        "line": frame.and_then(|f| f.get("lineNumber")),
+        "column": frame.and_then(|f| f.get("columnNumber")),
+        "timestamp": params.get("timestamp"),
+    })
 }
 
 /// Extract one page-error record from a CDP event, or `None` when the
@@ -2792,8 +2940,43 @@ pub fn render_aria_snapshot(nodes: &[Value], max_nodes: usize) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64_decode, page_error_from_event, render_aria_snapshot};
+    use super::{
+        base64_decode, console_entry_from_event, page_error_from_event, render_aria_snapshot,
+    };
     use serde_json::json;
+
+    #[test]
+    fn console_entry_levels_bounds_and_redaction() {
+        let entry = console_entry_from_event(
+            7,
+            &json!({
+                "type": "warning",
+                "args": [
+                    {"type": "string", "value": "fetch https://api.example.com/x?token=secret123 failed"},
+                    {"type": "number", "value": 503},
+                    {"type": "object", "description": "Object"},
+                ],
+                "timestamp": 1.5,
+                "stackTrace": {"callFrames": [{
+                    "url": "https://api.example.com/app.js?token=secret123",
+                    "lineNumber": 3, "columnNumber": 9,
+                }]},
+            }),
+        );
+        assert_eq!(entry["seq"], 7);
+        assert_eq!(entry["level"], "warning");
+        assert_eq!(entry["type"], "warning");
+        let text = entry["text"].as_str().unwrap();
+        assert!(text.contains("503"), "{text}");
+        assert!(!text.contains("secret123"), "{text}");
+        assert!(!entry["source"].as_str().unwrap().contains("secret123"));
+        assert_eq!(entry["line"], 3);
+        // assert -> error, unknown types -> log.
+        let e = console_entry_from_event(8, &json!({"type": "assert", "args": []}));
+        assert_eq!(e["level"], "error");
+        let e = console_entry_from_event(9, &json!({"type": "table", "args": []}));
+        assert_eq!(e["level"], "log");
+    }
 
     #[test]
     fn aria_snapshot_renders_bounded_role_name_state() {

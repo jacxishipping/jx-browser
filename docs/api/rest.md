@@ -111,7 +111,10 @@ asks for the token itself and talks to the same API.
 | POST | `/v1/sessions/{id}/pdf` | PDF options (inches; see MCP `browser_pdf`); returns `{mime_type, bytes, data}` base64. Headless only |
 | POST | `/v1/sessions/{id}/evaluate` | `{"expression"}` — ADMIN only, bounded expression/result; returns `{"value"}` |
 | GET | `/v1/sessions/{id}/network` | Recorded network events |
-| GET | `/v1/sessions/{id}/console` | Console logs |
+| GET | `/v1/sessions/{id}/console` | Console ring: `?level=&limit=&since_seq=&clear=true`; returns `{logs, dropped, total, next_seq}` (bounded, URLs scrubbed) |
+| GET | `/v1/sessions/{id}/a11y-audit` | Accessibility subset audit (not a WCAG verdict): `?max_findings=&frame_id=` |
+| GET | `/v1/sessions/{id}/clipboard` | Read clipboard text (ADMIN; ≤256 KiB, never logged) |
+| POST | `/v1/sessions/{id}/clipboard` | `{"text": ...}` write clipboard (INTERACT, ≤256 KiB, never logged) |
 | POST | `/v1/sessions/{id}/wait` | `{"kind": "selector\|text\|url\|load_state\|frame", ...} (`frame`: `frame_id?`, `url_pattern?`)` (same fields as the MCP wait tools; bounded `timeout_ms`) |
 | POST | `/v1/sessions/{id}/dialog-policy` | `{"policy": "accept\|dismiss", "prompt_text"?}` |
 | GET | `/v1/sessions/{id}/dialogs` | Recent dialogs + current policy |

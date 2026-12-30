@@ -36,7 +36,7 @@ session unless the caller asks for less/more):
 | `INTERACT` | + navigation, click, type, fill, press, hover, scroll, select, check, tabs, test emulation (viewport/locale/timezone/geolocation/UA overrides for testing your own sites; not anti-detection) |
 | `DOWNLOAD` | + downloads (still subject to the download policy) |
 | `NETWORK` | + network logs, interception, cookie/storage read-write (values are credentials; returned to the caller, never logged or traced), recording export |
-| `ADMIN` | + close/manage sessions, runtime configuration, permission management, arbitrary page JavaScript (`evaluate` — full page control; expression/result bounded, expression never logged or traced), browser permission grant/deny/reset (camera/microphone/clipboard/geolocation handed to a page without a user prompt; the narrower geolocation grant tied to test emulation stays INTERACT) |
+| `ADMIN` | + close/manage sessions, runtime configuration, permission management, arbitrary page JavaScript (`evaluate` — full page control; expression/result bounded, expression never logged or traced), browser permission grant/deny/reset (camera/microphone/clipboard/geolocation handed to a page without a user prompt; the narrower geolocation grant tied to test emulation stays INTERACT), clipboard read (it may hold passwords/tokens copied outside the browser; content never logged/traced, length only; clipboard write is INTERACT with the same no-logging rule) |
 
 Downloads are denied at the browser level by default. A caller with
 DOWNLOAD permission enables them for a single `browser_download` call;

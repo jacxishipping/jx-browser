@@ -77,6 +77,7 @@ const PAGE = `<!doctype html><html><head><meta name="viewport" content="width=de
   document.getElementById('boom').addEventListener('click', () => {
     setTimeout(() => { throw new Error('sdk e2e boom'); }, 10);
   });
+  console.log('sdk-console-hello');
   document.getElementById('env').innerText =
     'env:' + window.innerWidth + ':' + navigator.language + ':' +
     Intl.DateTimeFormat().resolvedOptions().timeZone + ':' + navigator.userAgent;
@@ -169,6 +170,27 @@ test("launch, navigate, inspect, screenshot, close", { skip: !CHROMIUM && "set J
 
     const logs = await networkLogsWith(session);
     assert.ok(logs.some((e) => e.event === "request" && e.url.includes("127.0.0.1")));
+
+    const audit = await session.a11yAudit();
+    const checks = new Set(audit.findings.map((f) => f.check));
+    assert.ok(checks.has("form_control_missing_label"), JSON.stringify(audit));
+    assert.ok(checks.has("html_missing_lang"), JSON.stringify(audit));
+    assert.match(audit.note, /not a WCAG/);
+
+    const consoleLogs = await session.consoleLogs({ level: "log" });
+    assert.ok(consoleLogs.logs.some((e) => e.text.includes("sdk-console-hello")));
+    assert.ok(consoleLogs.logs.every((e) => e.level === "log"));
+
+    // Clipboard write is INTERACT; read is ADMIN.
+    assert.equal((await session.clipboardWrite("sdk-clip")).written, true);
+    await assert.rejects(
+      () => session.clipboardRead(),
+      (err: unknown) => err instanceof JXError && err.kind === "permission_denied",
+    );
+    const admin = await browser.newSession({ permission: "ADMIN" });
+    await admin.goto(page.url);
+    await admin.clipboardWrite("sdk-clip-admin");
+    assert.equal((await admin.clipboardRead()).text, "sdk-clip-admin");
 
     // Clicking a locator that never appears auto-waits, then times out
     // naming the blocker.

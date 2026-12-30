@@ -507,8 +507,8 @@ impl Api {
                 Some("snapshot"),
                 explicit_bytes.unwrap_or(resp.body.len() as u64),
             ),
-            "text" | "a11y" | "aria-snapshot" | "elements" | "links" | "forms" | "frames"
-            | "extract" => (Some("snapshot"), resp.body.len() as u64),
+            "text" | "a11y" | "a11y-audit" | "aria-snapshot" | "elements" | "links" | "forms"
+            | "frames" | "extract" => (Some("snapshot"), resp.body.len() as u64),
             _ => (None, 0),
         };
         if kind.is_some() {
@@ -1921,12 +1921,53 @@ impl Api {
                 _ => Ok(method_not_allowed("GET")),
             },
 
-            ["v1", "sessions", id, "console"] => {
-                let handle = self.session(id, Operation::GetStatus, &agent)?;
-                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
-                let logs = s.active()?.console_logs();
-                Ok(Response::json(200, &json!(logs)))
-            }
+            ["v1", "sessions", id, "console"] => match req.method.as_str() {
+                "GET" => {
+                    let level = req.query("level");
+                    let limit = req.query("limit").and_then(|v| v.parse().ok());
+                    let since_seq = req.query("since_seq").and_then(|v| v.parse().ok());
+                    let clear = req.query("clear").as_deref() == Some("true");
+                    let handle = self.session(id, Operation::GetConsoleLogs, &agent)?;
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    let logs =
+                        s.active()?
+                            .console_query(level.as_deref(), limit, since_seq, clear)?;
+                    Ok(Response::json(200, &logs))
+                }
+                _ => Ok(method_not_allowed("GET")),
+            },
+
+            ["v1", "sessions", id, "a11y-audit"] => match req.method.as_str() {
+                "GET" => {
+                    let max_findings = req.query("max_findings").and_then(|v| v.parse().ok());
+                    let handle = self.session(id, Operation::A11yAudit, &agent)?;
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    let result = match req.query("frame_id") {
+                        Some(fid) => s.active()?.a11y_audit_frame(&fid, max_findings)?,
+                        None => s.active()?.a11y_audit(max_findings)?,
+                    };
+                    Ok(Response::json(200, &result))
+                }
+                _ => Ok(method_not_allowed("GET")),
+            },
+
+            // Clipboard: GET reads (ADMIN — may hold copied
+            // secrets), POST {text} writes (INTERACT). Content is
+            // never logged; audit records route/status only.
+            ["v1", "sessions", id, "clipboard"] => match req.method.as_str() {
+                "GET" => {
+                    let handle = self.session(id, Operation::ClipboardRead, &agent)?;
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    Ok(Response::json(200, &s.clipboard_read()?))
+                }
+                "POST" => {
+                    let text = required_str(&body, "text")?;
+                    let handle = self.session(id, Operation::ClipboardWrite, &agent)?;
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    Ok(Response::json(200, &s.clipboard_write(&text)?))
+                }
+                _ => Ok(method_not_allowed("GET, POST")),
+            },
 
             _ => Ok(Response::error(404, "not_found", "no such route")),
         }

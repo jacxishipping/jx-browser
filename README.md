@@ -34,7 +34,7 @@ real Chromium on Linux (see `CHANGELOG.md`):
 | SSRF / private-network / metadata policy on every request (Fetch interception) | Implemented, unit + integration-tested |
 | Permissions (READ/INTERACT/DOWNLOAD/NETWORK/ADMIN) and ownership | Implemented, integration-tested |
 | Resource controller + background reaper (idle suspension, memory pressure, TTL, concurrency cap, warm pool) | Implemented, unit + integration-tested |
-| MCP server with 81 tools | Implemented, e2e-tested through the shipped binary |
+| MCP server with 84 tools | Implemented, e2e-tested through the shipped binary |
 | REST/WebSocket API service (`jx-browser serve`) | Implemented, e2e-tested against real Chromium |
 | Browserless-compatible raw CDP endpoint (`/cdp`, `/json/version`; opt-in) | Implemented, Puppeteer + Playwright verified |
 | TypeScript SDK `@jx-browser/sdk` | Implemented, e2e-tested against real Chromium |
@@ -57,6 +57,7 @@ real Chromium on Linux (see `CHANGELOG.md`):
 | Popups (`target=_blank`/`window.open`) captured with opener, SSRF-intercepted before first navigation, adopted as tabs or auto-closed by policy; tab focus + lifecycle events; browser permissions API (grant/deny/reset per origin, ADMIN) | Implemented, integration-tested |
 | Server hardening: per-principal/per-IP token-bucket rate limits + failed-auth brake (explicit 429 + Retry-After), live token rotation/revocation via config reload (revoked sessions closed), content-free audit log (ring + optional JSONL file), trusted-proxy forwarded-header handling | Implemented, integration-tested; native TLS deliberately not implemented — terminate at a reverse proxy (see docs/deployment) |
 | Release workflow, Docker image (GHCR), `install --download` | Implemented; releases published by the workflow |
+| Accessibility audit (AX-tree unnamed controls + composed-DOM checks: alt/labels/headings/contrast where computable; labelled subset, not a WCAG verdict), console ring (levels, seq paging, redacted), clipboard read (ADMIN) / write (INTERACT), never logged | Implemented, integration-tested |
 | Install scripts (`install.sh`/`install.ps1`, SHA256SUMS-verified, fail-closed), CycloneDX SBOM + build-provenance attestation in releases | Implemented; install.sh fixture-tested (`scripts/test-install.sh`), attestation first exercised on the next tag |
 | Desktop UI, packaged installers (msi/pkg) | Not built yet (see `ROADMAP.md`) |
 

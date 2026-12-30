@@ -1026,7 +1026,13 @@ impl Session {
         }
         if matches!(
             op,
-            GetDom | GetAccessibilityTree | GetInteractiveElements | GetCompactPage | GetText
+            GetDom
+                | GetAccessibilityTree
+                | GetInteractiveElements
+                | GetCompactPage
+                | GetText
+                | A11yAudit
+                | Extract
         ) {
             if let Some(max) = quota.max_snapshot_bytes {
                 let used = self

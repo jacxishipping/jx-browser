@@ -20,7 +20,11 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type {
+  A11yAuditResult,
   AriaSnapshot,
+  ClipboardReadResult,
+  ClipboardWriteResult,
+  ConsoleLogsResult,
   BodyCaptureState,
   CaptureFramesOptions,
   CheckpointList,
@@ -801,6 +805,16 @@ export class Session {
     return jsonOf(await this.call("browser_extract", { fields, ...options }));
   }
 
+  /**
+   * Accessibility audit (READ): bounded subset of checks over the
+   * accessibility tree + composed DOM — not a WCAG verdict.
+   */
+  async a11yAudit(
+    options: { max_findings?: number; frame_id?: string } = {},
+  ): Promise<A11yAuditResult> {
+    return jsonOf(await this.call("browser_a11y_audit", options));
+  }
+
   // ----- Visual -----
 
   /** Capture a screenshot as raw bytes. */
@@ -846,8 +860,29 @@ export class Session {
     return jsonOf(await this.call("browser_get_network_logs", options));
   }
 
-  async consoleLogs(): Promise<unknown[]> {
-    return jsonOf(await this.call("browser_get_console_logs"));
+  /**
+   * Console messages from the bounded ring (500 entries).
+   * Filter by level, page with since_seq, clear after reading.
+   */
+  async consoleLogs(
+    options: {
+      level?: "log" | "info" | "warning" | "error" | "debug";
+      limit?: number;
+      since_seq?: number;
+      clear?: boolean;
+    } = {},
+  ): Promise<ConsoleLogsResult> {
+    return jsonOf(await this.call("browser_get_console_logs", options));
+  }
+
+  /** Write text to the page clipboard (INTERACT, max 256KiB; never logged). */
+  async clipboardWrite(text: string): Promise<ClipboardWriteResult> {
+    return jsonOf(await this.call("browser_clipboard_write", { text }));
+  }
+
+  /** Read the page clipboard (ADMIN: may hold copied secrets; never logged). */
+  async clipboardRead(): Promise<ClipboardReadResult> {
+    return jsonOf(await this.call("browser_clipboard_read"));
   }
 
   /**

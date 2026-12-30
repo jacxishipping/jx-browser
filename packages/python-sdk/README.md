@@ -29,6 +29,6 @@ Navigation/tabs: `goto`, `back`, `forward`, `new_page`, `close_page`,
 Emulation/cookies: `set_emulation` (also a launch option), `get_emulation`, `cookies`,
 `set_cookie`, `delete_cookies`, `clear_storage`. Inspection: `content`,
 `text`, `accessibility_tree`, `aria_snapshot`, `interactive_elements`, `links`, `tables`,
-`compact_page`, `screenshot`, `element_screenshot`, `pdf`, `evaluate` (ADMIN). Network: `network_logs`, `console_logs`,
+`compact_page`, `screenshot`, `element_screenshot`, `pdf`, `evaluate` (ADMIN). Network: `network_logs`, `console_logs`, `a11y_audit`, `clipboard_read` (ADMIN), `clipboard_write`,
 `add_route_rule`, `list_route_rules`, `clear_route_rules`,
 `set_body_capture`, `page_errors`, `export_recording`, `replay`, `capture_frames`, `reload`, `har`, `trace`. Plus `save_profile`, `checkpoint` (ADMIN), `status`, `close`; browser-level `list_checkpoints` / `restore_checkpoint` / `delete_checkpoint` resume sessions after a server restart.
