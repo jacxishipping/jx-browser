@@ -7,6 +7,9 @@
 //! - navigation latency: time for `Page.navigate` + load event, median of N.
 //! - screenshot time: `Page.captureScreenshot` median of N.
 //! - DOM extraction time: interactive snapshot median of N.
+//! - click latency and compact-snapshot time/size: median of N.
+//! - density: create+navigate 1/5/10 sessions, process vs context
+//!   isolation, wall time + summed RSS (shared RSS split per context).
 //!
 //! Outputs JSON (and prints a table). Numbers are only meaningful for this
 //! host and this Chromium build; the JSON records both.
@@ -54,7 +57,7 @@ fn serve(body: &'static str) -> String {
 
 const PAGE: &str = r#"<!doctype html><html><head><title>Bench</title></head><body>
 <h1>Benchmark page</h1>
-<form><input name="a" placeholder="a"><button>Go</button><select><option>1</option></select></form>
+<form><input name="a" placeholder="a"><button id="counter" type="button" onclick="this.textContent=+this.textContent+1">0</button><select><option>1</option></select></form>
 <div id="list"></div>
 <script>
   const list = document.getElementById('list');
@@ -220,7 +223,7 @@ pub fn run(args: &[String]) -> JxResult<ExitCode> {
         std::env::temp_dir().join(format!("jx-bench-main-{}", std::process::id())),
     );
     let handle = BrowserHandle {
-        binary,
+        binary: binary.clone(),
         paths,
         no_sandbox: cfg.no_sandbox,
         optimization: cfg.optimization.clone(),
@@ -238,6 +241,9 @@ pub fn run(args: &[String]) -> JxResult<ExitCode> {
     let mut nav = Vec::new();
     let mut shot = Vec::new();
     let mut dom = Vec::new();
+    let mut click = Vec::new();
+    let mut compact = Vec::new();
+    let mut compact_bytes = 0usize;
     {
         let handle = browser.new_session("bench")?;
         let mut session = handle.lock().unwrap();
@@ -252,11 +258,92 @@ pub fn run(args: &[String]) -> JxResult<ExitCode> {
             let t = Instant::now();
             let _ = page.snapshot()?;
             dom.push(t.elapsed());
+            let t = Instant::now();
+            let cp = page.get_compact_page(&jx_compress::CompressOptions::default())?;
+            compact.push(t.elapsed());
+            compact_bytes = jx_compress::to_markdown(&cp).len();
+            for _ in 0..4 {
+                let t = Instant::now();
+                page.click(&jx_core::Locator::css("#counter"))?;
+                click.push(t.elapsed());
+            }
         }
     }
     result.insert("navigation_ms_p50".into(), json!(p50_ms(&nav)));
     result.insert("screenshot_ms_p50".into(), json!(p50_ms(&shot)));
     result.insert("dom_snapshot_ms_p50".into(), json!(p50_ms(&dom)));
+    result.insert("compact_snapshot_ms_p50".into(), json!(p50_ms(&compact)));
+    result.insert("compact_markdown_bytes".into(), json!(compact_bytes));
+    result.insert("click_ms_p50".into(), json!(p50_ms(&click)));
+    // --- density: 1/5/10 sessions, process vs context ---
+    let mut density = serde_json::Map::new();
+    for context in [false, true] {
+        for n in [1usize, 5, 10] {
+            let paths = jx_session::browser::paths_at(std::env::temp_dir().join(format!(
+                "jx-bench-density-{}-{n}-{}",
+                if context { "context" } else { "process" },
+                std::process::id()
+            )));
+            let handle = BrowserHandle {
+                binary: binary.clone(),
+                paths,
+                no_sandbox: cfg.no_sandbox,
+                optimization: jx_core::OptimizationConfig {
+                    max_concurrent_sessions: 16,
+                    ..cfg.optimization.clone()
+                },
+                policy: jx_network::NavigationPolicy::new(jx_core::NetworkPolicy {
+                    block_private_addresses: false,
+                    ..Default::default()
+                }),
+                navigation_timeout: Duration::from_secs(30),
+                action_timeout: Duration::from_secs(10),
+                default_mode: jx_core::BrowserMode::Lightweight,
+                headless_shell: None,
+                extra_args: Vec::new(),
+            };
+            let b = Browser::new(handle)?;
+            let started = Instant::now();
+            let mut ids = Vec::new();
+            for i in 0..n {
+                let owner = format!("bench-{i}");
+                let h = if context {
+                    b.new_session_context(
+                        &owner,
+                        jx_core::BrowserMode::Lightweight,
+                        jx_core::Permission::Interact,
+                        None,
+                        &[],
+                        0,
+                    )?
+                } else {
+                    b.new_session_profile(
+                        &owner,
+                        jx_core::BrowserMode::Lightweight,
+                        jx_core::Permission::Interact,
+                        None,
+                    )?
+                };
+                let mut sess = h.lock().unwrap();
+                ids.push(sess.id.clone());
+                sess.active()?.goto(&url)?;
+            }
+            let elapsed = started.elapsed();
+            let rss: f64 = b.usages().iter().map(|u| u.rss_mb).sum();
+            density.insert(
+                format!("{}_{n}", if context { "context" } else { "process" }),
+                json!({
+                    "create_navigate_ms": elapsed.as_secs_f64() * 1000.0,
+                    "sum_rss_mb": rss,
+                }),
+            );
+            for id in &ids {
+                let _ = b.close_session(id, Duration::from_secs(5));
+            }
+            b.shutdown();
+        }
+    }
+    result.insert("density".into(), serde_json::Value::Object(density));
     result.insert("rounds".into(), json!(rounds));
     result.insert("page_url".into(), json!(url));
     browser.shutdown();
