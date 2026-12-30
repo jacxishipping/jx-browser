@@ -19,6 +19,9 @@ pub enum Operation {
     GetStatus,
     Wait,
     GetDialogs,
+    GetPopups,
+    GetTabEvents,
+    GetPermissions,
     // INTERACT
     Navigate,
     Click,
@@ -31,6 +34,7 @@ pub enum Operation {
     Check,
     DragAndDrop,
     SetDialogPolicy,
+    SetPopupPolicy,
     Emulate,
     // DOWNLOAD
     Download,
@@ -46,6 +50,12 @@ pub enum Operation {
     /// non-HttpOnly cookies/storage, act as the logged-in user), so
     /// it sits with raw CDP at ADMIN, not INTERACT.
     Evaluate,
+    /// Granting browser permissions (camera, microphone, clipboard,
+    /// geolocation...) hands the page capabilities the user never
+    /// approved in a prompt; same class as evaluate at ADMIN. (The
+    /// narrower geolocation grant tied to test emulation stays
+    /// INTERACT via `Emulate`.)
+    ManageBrowserPermissions,
     ManageSession,
     ConfigureRuntime,
     ManagePermissions,
@@ -64,12 +74,19 @@ impl Operation {
             | GetText
             | GetStatus
             | Wait
-            | GetDialogs => Permission::Read,
+            | GetDialogs
+            | GetPopups
+            | GetTabEvents
+            | GetPermissions => Permission::Read,
             Navigate | Click | Type | Fill | Press | Hover | Scroll | SelectOption | Check
-            | DragAndDrop | SetDialogPolicy | Emulate => Permission::Interact,
+            | DragAndDrop | SetDialogPolicy | SetPopupPolicy | Emulate => Permission::Interact,
             Download | UploadFile => Permission::Download,
             GetNetworkLogs | InterceptNetwork | ManageCookies => Permission::Network,
-            Evaluate | ManageSession | ConfigureRuntime | ManagePermissions => Permission::Admin,
+            Evaluate
+            | ManageBrowserPermissions
+            | ManageSession
+            | ConfigureRuntime
+            | ManagePermissions => Permission::Admin,
         }
     }
 
@@ -86,6 +103,9 @@ impl Operation {
             GetStatus => "get_status",
             Wait => "wait",
             GetDialogs => "get_dialogs",
+            GetPopups => "get_popups",
+            GetTabEvents => "get_tab_events",
+            GetPermissions => "get_permissions",
             Navigate => "navigate",
             Click => "click",
             Type => "type",
@@ -98,12 +118,14 @@ impl Operation {
             DragAndDrop => "drag_and_drop",
             UploadFile => "upload_file",
             SetDialogPolicy => "set_dialog_policy",
+            SetPopupPolicy => "set_popup_policy",
             Emulate => "emulate",
             Download => "download",
             GetNetworkLogs => "get_network_logs",
             InterceptNetwork => "intercept_network",
             ManageCookies => "manage_cookies",
             Evaluate => "evaluate",
+            ManageBrowserPermissions => "manage_browser_permissions",
             ManageSession => "manage_session",
             ConfigureRuntime => "configure_runtime",
             ManagePermissions => "manage_permissions",

@@ -22,6 +22,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type {
   AriaSnapshot,
   BodyCaptureState,
+  BrowserPermission,
   BrowserMode,
   ClearRouteRulesResult,
   ClearStorageResult,
@@ -46,14 +47,22 @@ import type {
   PdfOptions,
   PageErrorsResult,
   Permission,
+  PermissionSetting,
+  PermissionsResult,
+  PopupInfo,
+  PopupPolicy,
+  PopupsResult,
+  ResetPermissionsResult,
   RouteRule,
   RouteRuleInput,
   ScreenshotOptions,
   SessionInfo,
+  TabEventsResult,
   TabInfo,
   UploadOutcome,
   WaitForSelectorOptions,
   WaitForFrameOptions,
+  WaitForPopupOptions,
   WaitForTextOptions,
   WaitOptions,
   WaitResult,
@@ -400,6 +409,56 @@ export class Session {
 
   async listTabs(): Promise<TabInfo[]> {
     return jsonOf(await this.call("browser_list_tabs"));
+  }
+
+
+  /** Make a tab the active tab. */
+  async focusTab(tabId: string): Promise<{ active_tab_id: string }> {
+    return jsonOf(await this.call("browser_focus_tab", { tab_id: tabId }));
+  }
+
+  /** Popup tabs the page opened; pending popups are adopted as tabs
+   * (not auto-focused). SSRF-intercepted before first navigation. */
+  async listPopups(): Promise<PopupsResult> {
+    return jsonOf(await this.call("browser_list_popups"));
+  }
+
+  /** Wait for the next popup and adopt it. */
+  async waitForPopup(options: WaitForPopupOptions = {}): Promise<PopupInfo> {
+    return jsonOf(await this.call("browser_wait_for_popup", options));
+  }
+
+  async setPopupPolicy(policy: PopupPolicy): Promise<{ policy: PopupPolicy }> {
+    return jsonOf(await this.call("browser_set_popup_policy", { policy }));
+  }
+
+  /** Bounded tab lifecycle event log. */
+  async tabEvents(): Promise<TabEventsResult> {
+    return jsonOf(await this.call("browser_tab_events"));
+  }
+
+  /** Grant/deny/prompt a browser permission (geolocation,
+   * notifications, camera, microphone, clipboard-read/write, or a
+   * CDP PermissionType name) for an origin (default: active page).
+   * Requires ADMIN permission. */
+  async setPermission(
+    permission: string,
+    setting: PermissionSetting,
+    origin?: string,
+  ): Promise<BrowserPermission> {
+    return jsonOf(
+      await this.call("browser_set_permission", { permission, setting, origin }),
+    );
+  }
+
+  async listPermissions(): Promise<PermissionsResult> {
+    return jsonOf(await this.call("browser_list_permissions"));
+  }
+
+  /** Reset all DevTools-set permissions (ADMIN). Active geolocation
+   * emulation re-applies its grant. */
+  async resetPermissions(): Promise<ResetPermissionsResult> {
+    return jsonOf(await this.call("browser_reset_permissions"));
   }
 
   // ----- Interaction -----

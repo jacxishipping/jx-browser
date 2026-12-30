@@ -46,6 +46,7 @@ PAGE = """<!doctype html><html><head><meta name="viewport" content="width=device
 <a id="dl" href="/file" download>download</a>
 <button id="fetch" type="button">Fetch</button><div id="fetchout"></div>
 <button id="boom" type="button">Boom</button>
+<button id="popup" type="button" onclick="window.open('/more','_blank')">Popup</button>
 <iframe name="kid" width="300" height="120" srcdoc="&lt;p&gt;kid-content&lt;/p&gt;&lt;input id=&quot;kn&quot;&gt;&lt;button id=&quot;kb&quot; onclick=&quot;document.getElementById('ko').innerText='kid:'+document.getElementById('kn').value&quot;&gt;Kid Go&lt;/button&gt;&lt;div id=&quot;ko&quot;&gt;&lt;/div&gt;"></iframe>
 <div id="env"></div>
 <script>
@@ -371,3 +372,34 @@ def test_actions_waits_dialogs_downloads_emulation_cookies_routes_errors(
         e.get("body") == "real-api" and e.get("body_encoding") == "utf-8" for e in logs
     ), logs
     assert session.set_body_capture(False)["enabled"] is False
+
+    # Popups: captured with opener, adopted, focusable; tab events.
+    opener = session.list_tabs()[0]["id"]
+    session.click({"css": "#popup"})
+    popup = session.wait_for_popup(url_pattern="/more", timeout_ms=10000)
+    assert popup["state"] == "adopted", popup
+    assert popup["opener_tab_id"] == opener
+    session.focus_tab(popup["tab_id"])
+    session.wait_for_text("SDK E2E", timeout_ms=10000)
+    session.focus_tab(opener)
+    assert session.list_popups()["popups"][-1]["state"] == "adopted"
+    kinds = [e["type"] for e in session.tab_events()["events"]]
+    assert "popup_opened" in kinds and "tab_opened" in kinds, kinds
+    # Auto-close policy.
+    session.set_popup_policy("auto_close")
+    session.click({"css": "#popup"})
+    popup = session.wait_for_popup(since_seq=popup["seq"], timeout_ms=10000)
+    assert popup["state"] == "auto_closed", popup
+    session.set_popup_policy("allow")
+
+    # Browser permissions (ADMIN session): grant/deny/list/reset.
+    session.set_permission("geolocation", "granted")
+    assert session.evaluate(
+        "navigator.permissions.query({name:'geolocation'}).then(p => p.state)"
+    ) == "granted"
+    assert any(
+        p["permission"] == "geolocation"
+        for p in session.list_permissions()["permissions"]
+    )
+    session.reset_permissions()
+    assert session.list_permissions()["permissions"] == []

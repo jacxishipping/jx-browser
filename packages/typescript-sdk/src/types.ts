@@ -155,6 +155,82 @@ export interface TabInfo {
   is_active: boolean;
 }
 
+/** How page-opened popup tabs are handled. Default: "allow". */
+export type PopupPolicy = "allow" | "auto_close";
+
+/** One popup tab the page opened (target=_blank / window.open).
+ * Popups are Fetch-SSRF-intercepted before their first navigation. */
+export interface PopupInfo {
+  seq: number;
+  target_id: string;
+  opener_target_id: string | null;
+  opener_tab_id: string | null;
+  /** Redacted URL the popup was opened with. */
+  url: string;
+  state: "pending" | "adopted" | "auto_closed" | "closed_limit" | "closed";
+  /** Session tab id once adopted (focus it with focusTab). */
+  tab_id: string | null;
+}
+
+export interface PopupsResult {
+  policy: PopupPolicy;
+  popups: PopupInfo[];
+}
+
+export interface WaitForPopupOptions {
+  /** Only popups with seq greater than this. */
+  since_seq?: number;
+  /** Substring, or `*`-glob; matched against the redacted URL. */
+  url_pattern?: string;
+  timeout_ms?: number;
+}
+
+/** One tab lifecycle event. */
+export interface TabEvent {
+  type:
+    | "tab_opened"
+    | "tab_closed"
+    | "tab_navigated"
+    | "tab_crashed"
+    | "popup_opened"
+    | "popup_auto_closed"
+    | "popup_closed_limit";
+  tab_id?: string | null;
+  target_id?: string;
+  opener_target_id?: string | null;
+  opener_tab_id?: string | null;
+  source?: string;
+  /** Redacted URL where relevant. */
+  url?: string;
+  at_ms: number;
+}
+
+export interface TabEventsResult {
+  events: TabEvent[];
+  dropped: number;
+}
+
+/** Browser permission setting (Browser.setPermission). */
+export type PermissionSetting = "granted" | "denied" | "prompt";
+
+/** One DevTools-set browser permission for an origin. */
+export interface BrowserPermission {
+  origin: string;
+  /** CDP PermissionType name (e.g. "geolocation", "videoCapture"). */
+  permission: string;
+  setting: PermissionSetting;
+}
+
+export interface PermissionsResult {
+  permissions: BrowserPermission[];
+}
+
+export interface ResetPermissionsResult {
+  reset: true;
+  /** True when active geolocation emulation re-applied its grant. */
+  emulation_geolocation_regranted: boolean;
+}
+
 export interface SessionInfo {
   id: string;
   owner: string;

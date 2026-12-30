@@ -618,6 +618,93 @@ impl Api {
                 _ => Ok(method_not_allowed("GET")),
             },
 
+            ["v1", "sessions", id, "tabs", "focus"] => {
+                if req.method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let tab_id = required_str(&body, "tab_id")?;
+                let handle = self.session(id, Operation::Navigate, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                s.sync_tabs();
+                s.focus_page(&tab_id)?;
+                Ok(Response::json(200, &json!({ "active_tab_id": tab_id })))
+            }
+
+            // Popups are Fetch-SSRF-intercepted before their first
+            // navigation by the session watcher; listing adopts them.
+            ["v1", "sessions", id, "popups"] => match req.method.as_str() {
+                "GET" => {
+                    let handle = self.session(id, Operation::GetPopups, &agent)?;
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    Ok(Response::json(200, &s.popups()))
+                }
+                _ => Ok(method_not_allowed("GET")),
+            },
+
+            ["v1", "sessions", id, "popups", "wait"] => {
+                if req.method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let since_seq = body.get("since_seq").and_then(Value::as_u64);
+                let pattern = body
+                    .get("url_pattern")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let timeout_ms = body.get("timeout_ms").and_then(Value::as_u64);
+                let handle = self.session(id, Operation::Wait, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let timeout = jx_session::page::wait_timeout(timeout_ms, s.navigation_timeout)?;
+                let popup = s.wait_for_popup(timeout, since_seq, pattern.as_deref())?;
+                Ok(Response::json(200, &popup))
+            }
+
+            ["v1", "sessions", id, "popup-policy"] => {
+                if req.method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let policy_str = required_str(&body, "policy")?;
+                let policy = jx_session::PopupPolicy::parse(&policy_str).ok_or_else(|| {
+                    JxError::invalid_argument(format!("unknown popup policy {policy_str}"))
+                })?;
+                let handle = self.session(id, Operation::SetPopupPolicy, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(Response::json(200, &s.set_popup_policy(policy)))
+            }
+
+            // Granting camera/mic/clipboard/geolocation hands the
+            // page capabilities no prompt approved: ADMIN.
+            ["v1", "sessions", id, "permissions"] => match req.method.as_str() {
+                "GET" => {
+                    let handle = self.session(id, Operation::GetPermissions, &agent)?;
+                    let s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    Ok(Response::json(200, &s.list_permissions()))
+                }
+                "POST" => {
+                    let permission = required_str(&body, "permission")?;
+                    let setting = required_str(&body, "setting")?;
+                    let origin = body.get("origin").and_then(Value::as_str);
+                    let handle = self.session(id, Operation::ManageBrowserPermissions, &agent)?;
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    let out = s.set_permission(&permission, &setting, origin)?;
+                    Ok(Response::json(200, &out))
+                }
+                "DELETE" => {
+                    let handle = self.session(id, Operation::ManageBrowserPermissions, &agent)?;
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    Ok(Response::json(200, &s.reset_permissions()?))
+                }
+                _ => Ok(method_not_allowed("GET, POST, DELETE")),
+            },
+
+            ["v1", "sessions", id, "tab-events"] => match req.method.as_str() {
+                "GET" => {
+                    let handle = self.session(id, Operation::GetTabEvents, &agent)?;
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    Ok(Response::json(200, &s.tab_events()))
+                }
+                _ => Ok(method_not_allowed("GET")),
+            },
+
             ["v1", "sessions", id, "click"] => {
                 let loc = parse_locator(&body)?;
                 let frame_id = body

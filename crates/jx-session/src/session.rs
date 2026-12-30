@@ -185,6 +185,20 @@ pub struct Session {
     /// Opt-in response-body capture state (off by default), applied
     /// to every tab; new tabs inherit it.
     pub body_capture: (bool, usize),
+    /// Navigation policy + timeouts, retained so popup tabs can be
+    /// adopted with the same settings as session-created tabs.
+    pub policy: NavigationPolicy,
+    pub navigation_timeout: Duration,
+    pub action_timeout: Duration,
+    /// Browser-level popup watcher (see `crate::tabs`).
+    pub(crate) watcher: Option<crate::tabs::TabWatcher>,
+    /// Popup handling policy (allow as tab / auto-close).
+    pub popup_policy: crate::tabs::PopupPolicy,
+    /// Bounded tab lifecycle event ring.
+    pub tab_events: Vec<serde_json::Value>,
+    pub tab_events_dropped: u64,
+    /// DevTools-set browser permissions (see `crate::tabs`).
+    pub permissions: crate::tabs::PermissionRecord,
 }
 
 /// Maximum tabs per session. Each tab is a renderer; uncapped tab
@@ -251,8 +265,17 @@ impl Session {
             permission_conn: None,
             routes: RouteRuleSet::new(),
             body_capture: (false, jx_network::recorder::DEFAULT_MAX_BODY_BYTES),
+            policy: opts.policy.clone(),
+            navigation_timeout: opts.navigation_timeout,
+            action_timeout: opts.action_timeout,
+            watcher: None,
+            popup_policy: crate::tabs::PopupPolicy::default(),
+            tab_events: Vec::new(),
+            tab_events_dropped: 0,
+            permissions: Default::default(),
         };
         session.new_page_with(&opts)?;
+        session.start_tab_watcher();
         if let Some(state) = &opts.auth_profile {
             if state.is_file() {
                 session.restore_storage_state(state)?;
@@ -339,8 +362,17 @@ impl Session {
             permission_conn: None,
             routes: RouteRuleSet::new(),
             body_capture: (false, jx_network::recorder::DEFAULT_MAX_BODY_BYTES),
+            policy: opts.policy.clone(),
+            navigation_timeout: opts.navigation_timeout,
+            action_timeout: opts.action_timeout,
+            watcher: None,
+            popup_policy: crate::tabs::PopupPolicy::default(),
+            tab_events: Vec::new(),
+            tab_events_dropped: 0,
+            permissions: Default::default(),
         };
         session.attach_target(&opts, &target_id)?;
+        session.start_tab_watcher();
         if let Some(state) = &opts.auth_profile {
             if state.is_file() {
                 session.restore_storage_state(state)?;
@@ -450,6 +482,7 @@ impl Session {
     /// connection to. Best effort per page: tabs the external CDP
     /// client opened/closed are not in our list.
     pub fn set_fetch_interception(&mut self, enabled: bool) {
+        self.watcher_set_interception(enabled);
         for page in &mut self.pages {
             let _ = page.set_fetch_interception(enabled);
         }
@@ -552,6 +585,12 @@ impl Session {
         if enabled {
             self.active()?.set_body_capture(true, max)?;
         }
+        self.record_tab_event(serde_json::json!({
+            "type": "tab_opened",
+            "tab_id": self.pages.last().map(|p| p.id.to_string()),
+            "source": "session",
+        }));
+        self.sync_watcher_state();
         Ok(())
     }
 
@@ -575,6 +614,7 @@ impl Session {
         for page in &mut self.pages {
             page.set_dialog_policy(policy, self.dialog_prompt_text.clone());
         }
+        self.sync_watcher_state();
         self.touch();
         Ok(())
     }
@@ -731,7 +771,13 @@ impl Session {
         self.pages[idx]
             .conn
             .send_raw("Page.close", serde_json::json!({}))?;
-        self.pages.remove(idx);
+        let closed = self.pages.remove(idx);
+        self.record_tab_event(serde_json::json!({
+            "type": "tab_closed",
+            "tab_id": closed.id.to_string(),
+            "source": "session",
+        }));
+        self.sync_watcher_state();
         if self.active_page >= self.pages.len() {
             self.active_page = self.pages.len() - 1;
         }
@@ -806,6 +852,8 @@ impl Session {
 
     /// Metadata for listing.
     pub fn info(&mut self) -> SessionInfo {
+        // Adopt popups / drop page-closed tabs so listings are true.
+        self.sync_tabs();
         let tabs = self
             .pages
             .iter_mut()
@@ -941,6 +989,7 @@ impl Session {
         // A stopped (suspended) process cannot act on SIGTERM; resume the
         // group first so shutdown is graceful instead of grace+SIGKILL.
         let _ = self.resume();
+        self.stop_tab_watcher();
         for p in &mut self.pages {
             p.conn.close();
         }

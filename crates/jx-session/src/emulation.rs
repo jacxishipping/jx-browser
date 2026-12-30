@@ -781,7 +781,7 @@ impl Session {
         Ok(())
     }
 
-    fn grant_geolocation_permission(&mut self) -> JxResult<()> {
+    pub(crate) fn grant_geolocation_permission(&mut self) -> JxResult<()> {
         let mut params = json!({ "permissions": ["geolocation"] });
         // Scope the grant to the origin under test when there is one;
         // an origin-less grant applies session-wide (launch-time
@@ -798,23 +798,66 @@ impl Session {
         if let Some(ctx) = self.process.context_id() {
             params["browserContextId"] = json!(ctx);
         }
+        let origin = params
+            .get("origin")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
         if self.permission_conn.is_none() {
             self.permission_conn = Some(self.browser_conn()?);
         }
         let conn = self.permission_conn.as_mut().expect("just set");
         conn.call("Browser.grantPermissions", params)?;
+        // Recorded so list_permissions shows it and clearing
+        // emulation can undo exactly this grant (not every
+        // permission set through the permissions API).
+        self.permissions
+            .insert((origin, "geolocation".to_string()), "granted".to_string());
         Ok(())
     }
 
     fn reset_geolocation_permission(&mut self) {
-        let mut params = json!({});
-        if let Some(ctx) = self.process.context_id() {
-            params["browserContextId"] = json!(ctx);
-        }
+        // Undo only the emulation geolocation grant(s): a blanket
+        // Browser.resetPermissions would also wipe permissions set
+        // through the permissions API. Session-wide grants (empty
+        // origin, made before first navigation) can only be undone
+        // by a full reset; do that only when nothing else is set.
+        let geo_origins: Vec<String> = self
+            .permissions
+            .keys()
+            .filter(|(_, name)| name == "geolocation")
+            .map(|(origin, _)| origin.clone())
+            .collect();
+        let others = self
+            .permissions
+            .keys()
+            .any(|(_, name)| name != "geolocation");
         if let Some(conn) = &mut self.permission_conn {
-            let _ = conn.call("Browser.resetPermissions", params);
+            if geo_origins.iter().any(|o| o.is_empty()) && !others {
+                let mut params = json!({});
+                if let Some(ctx) = self.process.context_id() {
+                    params["browserContextId"] = json!(ctx);
+                }
+                let _ = conn.call("Browser.resetPermissions", params);
+            } else {
+                for origin in geo_origins.iter().filter(|o| !o.is_empty()) {
+                    let mut params = json!({
+                        "permission": { "name": "geolocation" },
+                        "setting": "prompt",
+                        "origin": origin,
+                    });
+                    if let Some(ctx) = self.process.context_id() {
+                        params["browserContextId"] = json!(ctx);
+                    }
+                    let _ = conn.call("Browser.setPermission", params);
+                }
+            }
         }
-        self.permission_conn = None;
+        self.permissions
+            .retain(|(_, name), _| name != "geolocation");
+        if self.permissions.is_empty() {
+            self.permission_conn = None;
+        }
     }
 }
 

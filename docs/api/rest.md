@@ -74,6 +74,14 @@ asks for the token itself and talks to the same API.
 | POST | `/v1/sessions/{id}/dialog-policy` | `{"policy": "accept\|dismiss", "prompt_text"?}` |
 | GET | `/v1/sessions/{id}/dialogs` | Recent dialogs + current policy |
 | GET | `/v1/sessions/{id}/downloads` | Download filename/bytes/state (no paths) |
+| POST | `/v1/sessions/{id}/tabs/focus` | `{"tab_id"}` — make a tab active |
+| GET | `/v1/sessions/{id}/popups` | Popup records with opener (pending popups adopted as tabs) |
+| POST | `/v1/sessions/{id}/popups/wait` | `{"since_seq"?, "url_pattern"?, "timeout_ms"?}` — wait for and adopt the next popup |
+| POST | `/v1/sessions/{id}/popup-policy` | `{"policy": "allow\|auto_close"}` |
+| GET | `/v1/sessions/{id}/tab-events` | Bounded tab lifecycle event log |
+| GET | `/v1/sessions/{id}/permissions` | Browser permissions set in this session |
+| POST | `/v1/sessions/{id}/permissions` | `{"permission", "setting": "granted\|denied\|prompt", "origin"?}` (ADMIN) |
+| DELETE | `/v1/sessions/{id}/permissions` | Reset all DevTools-set permissions (ADMIN) |
 | GET | `/v1/sessions/{id}/emulation` | Current test-emulation state |
 | POST | `/v1/sessions/{id}/emulation` | Set emulation overrides (partial merge; `{"clear": true}` resets) |
 | GET | `/v1/sessions/{id}/cookies?url=` | Session cookies (all, or for `url`); NETWORK permission |

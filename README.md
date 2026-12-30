@@ -34,7 +34,7 @@ real Chromium on Linux (see `CHANGELOG.md`):
 | SSRF / private-network / metadata policy on every request (Fetch interception) | Implemented, unit + integration-tested |
 | Permissions (READ/INTERACT/DOWNLOAD/NETWORK/ADMIN) and ownership | Implemented, integration-tested |
 | Resource controller + background reaper (idle suspension, memory pressure, TTL, concurrency cap, warm pool) | Implemented, unit + integration-tested |
-| MCP server with 58 tools | Implemented, e2e-tested through the shipped binary |
+| MCP server with 66 tools | Implemented, e2e-tested through the shipped binary |
 | REST/WebSocket API service (`jx-browser serve`) | Implemented, e2e-tested against real Chromium |
 | Browserless-compatible raw CDP endpoint (`/cdp`, `/json/version`; opt-in) | Implemented, Puppeteer + Playwright verified |
 | TypeScript SDK `@jx-browser/sdk` | Implemented, e2e-tested against real Chromium |
@@ -50,6 +50,7 @@ real Chromium on Linux (see `CHANGELOG.md`):
 | Iframe support: frame listing/wait, frame-scoped compact page, text, interactive elements, click and fill via isolated-world contexts (cross-origin frames included; ids change on navigation) | Implemented, integration-tested |
 | Request routing rules (fulfill/abort/continue, NETWORK permission) + page-error capture | Implemented, integration-tested; rules compose with the SSRF policy and cannot allowlist private addresses; service-worker/worker requests are intercepted on their own sessions (auto-attach) and get the same policy + rules |
 | Opt-in response-body capture (off by default, NETWORK permission) | Implemented, integration-tested; text/JSON/XML only, per-body cap 64 KiB default / 256 KiB hard, 4 MiB total per page, in network logs + HAR |
+| Popups (`target=_blank`/`window.open`) captured with opener, SSRF-intercepted before first navigation, adopted as tabs or auto-closed by policy; tab focus + lifecycle events; browser permissions API (grant/deny/reset per origin, ADMIN) | Implemented, integration-tested |
 | Release workflow, Docker image (GHCR), `install --download` | Implemented; releases published by the workflow |
 | Desktop UI, installers | Not built yet (see `ROADMAP.md`) |
 

@@ -260,6 +260,9 @@ pub struct Page {
     frame_contexts: std::collections::HashMap<String, i64>,
     /// Auto-attached service-worker/worker sessions (see ChildTargets).
     children: Arc<Mutex<ChildTargets>>,
+    /// Tab lifecycle events observed on this page (main-frame
+    /// navigations, crashes), drained by the session. Bounded.
+    pending_tab_events: Vec<Value>,
 }
 
 /// Page-error ring capacity; oldest drop past this.
@@ -524,6 +527,7 @@ impl Page {
             console_pending: Vec::new(),
             frame_contexts: std::collections::HashMap::new(),
             children,
+            pending_tab_events: Vec::new(),
         }
     }
 
@@ -532,6 +536,8 @@ impl Page {
         // Independent enables: pipeline them into one round trip of waiting.
         self.conn.call_many(&[
             ("Page.enable", json!({})),
+            // Inspector.targetCrashed -> tab lifecycle events.
+            ("Inspector.enable", json!({})),
             ("Runtime.enable", json!({})),
             ("Log.enable", json!({})),
             ("Network.enable", json!({})),
@@ -2267,8 +2273,38 @@ impl Page {
     /// errors are captured, everything else goes to the network
     /// recorder. Every drain path funnels through here so reading
     /// network logs cannot discard page errors (or vice versa).
+    /// Drain tab lifecycle events observed on this page.
+    pub fn take_tab_events(&mut self) -> Vec<Value> {
+        self.drain_buffered();
+        std::mem::take(&mut self.pending_tab_events)
+    }
+
+    fn push_tab_event(&mut self, event: Value) {
+        if self.pending_tab_events.len() >= 100 {
+            self.pending_tab_events.remove(0);
+        }
+        self.pending_tab_events.push(event);
+    }
+
     fn observe_event(&mut self, ev: &jx_cdp::CdpEvent) {
         match ev.method.as_str() {
+            "Page.frameNavigated" => {
+                // Main frame only (no parentId): subframe
+                // navigations are not tab navigations.
+                if let Some(frame) = ev.params.get("frame") {
+                    if frame.get("parentId").is_none() {
+                        let url = frame.get("url").and_then(Value::as_str).unwrap_or("");
+                        self.push_tab_event(json!({
+                            "type": "tab_navigated",
+                            "url": jx_network::redact::redact_url(url),
+                        }));
+                    }
+                }
+                self.recorder.handle(ev);
+            }
+            "Inspector.targetCrashed" => {
+                self.push_tab_event(json!({ "type": "tab_crashed" }));
+            }
             "Runtime.consoleAPICalled" => {
                 if self.console_pending.len() >= MAX_CONSOLE_PENDING {
                     self.console_pending.remove(0);

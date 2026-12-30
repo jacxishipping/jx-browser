@@ -98,6 +98,11 @@ pub fn tools() -> Vec<ToolDef> {
             input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
         },
         ToolDef {
+            name: "browser_focus_tab",
+            description: "Make a tab (by tab_id from browser_list_tabs/browser_list_popups) the active tab.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "tab_id": { "type": "string" } }), &["session_id", "tab_id"]),
+        },
+        ToolDef {
             name: "browser_list_frames",
             description: "List the active tab's frames (main + iframes): id, parent_id, name, redacted url, main flag, depth. Pass a frame id as frame_id to browser_click/browser_fill/browser_get_compact_page/browser_get_interactive_elements/browser_extract_text to work inside that iframe. Ids change when a frame navigates or is removed; re-list then.",
             input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
@@ -348,6 +353,41 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef {
             name: "browser_list_downloads",
             description: "Downloads in the session's download directory: filename, bytes, state (completed/in_progress). Filenames only, never paths. Requires DOWNLOAD permission.",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_list_popups",
+            description: "Popup tabs the page opened (target=_blank/window.open): seq, target_id, opener_tab_id, redacted url, state (pending/adopted/auto_closed/closed_limit/closed), tab_id once adopted. Popups are Fetch-SSRF-intercepted before their first navigation and adopted as tabs (not auto-focused; switch with browser_focus_tab) under the allow policy.",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_wait_for_popup",
+            description: "Wait for the next popup tab and adopt it. since_seq: only popups after this seq (from browser_list_popups); url_pattern substring or *-glob over the redacted URL.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "since_seq": { "type": "integer", "minimum": 0 }, "url_pattern": { "type": "string" }, "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 120000 } }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_set_popup_policy",
+            description: "Popup policy: allow (default; adopt as tab, bounded) or auto_close (close page-opened popups immediately; session-created tabs unaffected).",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "policy": { "type": "string", "enum": ["allow", "auto_close"] } }), &["session_id", "policy"]),
+        },
+        ToolDef {
+            name: "browser_set_permission",
+            description: "Grant/deny/prompt a browser permission for an origin (default active page origin): geolocation, notifications, camera, microphone, clipboard-read/write, or a CDP PermissionType name. Requires ADMIN permission.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "permission": { "type": "string" }, "setting": { "type": "string", "enum": ["granted", "denied", "prompt"] }, "origin": { "type": "string" } }), &["session_id", "permission", "setting"]),
+        },
+        ToolDef {
+            name: "browser_list_permissions",
+            description: "Browser permissions this session has set via browser_set_permission (including the emulation geolocation grant).",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_reset_permissions",
+            description: "Reset all DevTools-set browser permissions in the session (emulation geolocation grant is re-applied if emulation is active). Requires ADMIN permission.",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_tab_events",
+            description: "Bounded tab lifecycle event log: tab_opened/tab_closed/tab_navigated/tab_crashed/popup_opened/popup_auto_closed/popup_closed_limit with tab ids and redacted urls.",
             input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
         },
         ToolDef {
@@ -691,6 +731,14 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let info = s.info();
             Ok(json_text(&serde_json::to_value(info.tabs)?))
+        }
+        "browser_focus_tab" => {
+            let tab = require_str(args, "tab_id")?.to_string();
+            let handle = browser.get(&session_id, &agent, Operation::Navigate)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            s.sync_tabs();
+            s.focus_page(&tab)?;
+            Ok(json_text(&json!({ "active_tab_id": tab })))
         }
         "browser_list_frames" => {
             let handle = browser.get(&session_id, &agent, Operation::GetDom)?;
@@ -1294,6 +1342,66 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             Ok(json_text(&s.downloads()))
         }
+        "browser_list_popups" => {
+            let handle = browser.get(&session_id, &agent, Operation::GetPopups)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.popups()))
+        }
+        "browser_wait_for_popup" => {
+            let since_seq = args.get("since_seq").and_then(Value::as_u64);
+            let pattern = args
+                .get("url_pattern")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64);
+            let handle = browser.get(&session_id, &agent, Operation::Wait)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let timeout = jx_session::page::wait_timeout(timeout_ms, s.navigation_timeout)?;
+            Ok(json_text(&s.wait_for_popup(
+                timeout,
+                since_seq,
+                pattern.as_deref(),
+            )?))
+        }
+        "browser_set_popup_policy" => {
+            let policy_str = require_str(args, "policy")?;
+            let policy = jx_session::PopupPolicy::parse(policy_str).ok_or_else(|| {
+                jx_core::JxError::invalid_argument(format!("unknown popup policy {policy_str}"))
+            })?;
+            let handle = browser.get(&session_id, &agent, Operation::SetPopupPolicy)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.set_popup_policy(policy)))
+        }
+        "browser_set_permission" => {
+            let permission = require_str(args, "permission")?.to_string();
+            let setting = require_str(args, "setting")?.to_string();
+            let origin = args
+                .get("origin")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let handle = browser.get(&session_id, &agent, Operation::ManageBrowserPermissions)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.set_permission(
+                &permission,
+                &setting,
+                origin.as_deref(),
+            )?))
+        }
+        "browser_list_permissions" => {
+            let handle = browser.get(&session_id, &agent, Operation::GetPermissions)?;
+            let s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.list_permissions()))
+        }
+        "browser_reset_permissions" => {
+            let handle = browser.get(&session_id, &agent, Operation::ManageBrowserPermissions)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.reset_permissions()?))
+        }
+        "browser_tab_events" => {
+            let handle = browser.get(&session_id, &agent, Operation::GetTabEvents)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.tab_events()))
+        }
         "browser_set_emulation" => {
             let update = jx_session::emulation::EmulationOptions::from_json(
                 args.get("emulation").ok_or_else(|| {
@@ -1753,6 +1861,14 @@ mod tests {
             "browser_set_dialog_policy",
             "browser_get_dialogs",
             "browser_list_downloads",
+            "browser_focus_tab",
+            "browser_list_popups",
+            "browser_wait_for_popup",
+            "browser_set_popup_policy",
+            "browser_set_permission",
+            "browser_list_permissions",
+            "browser_reset_permissions",
+            "browser_tab_events",
             "browser_get_status",
         ] {
             assert!(names.contains(&required), "missing tool {required}");
