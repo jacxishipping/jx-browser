@@ -234,8 +234,11 @@ values are never stored). Captured bodies can contain secrets the
 page received — treat network logs/HAR from such a session as
 credential-bearing.
 
-Recording export (NETWORK, like the trace) contains replayable steps
-and generated SDK code, but sensitive values are placeholders, never
+Recording export (NETWORK, like the trace) contains replayable steps,
+generated SDK code, and generated Playwright tests (TypeScript,
+Python sync API, pytest-playwright; wait steps become `expect`
+assertions, placeholders read from environment variables), but
+sensitive values are placeholders, never
 values: typed/filled text, select values, upload file paths, dialog
 prompt text, wait-for-text/URL patterns, single-character key
 presses, and URLs whose redacted form differs from the original.

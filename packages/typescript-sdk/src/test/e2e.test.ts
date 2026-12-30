@@ -499,6 +499,10 @@ test("actions, waits, dialogs, downloads, emulation, cookies, routes, page error
     assert.ok(!JSON.stringify(recording).includes("alpha.txt"), "upload paths must not leak");
     assert.ok(recording.typescript.includes("process.env."));
     assert.ok(recording.python.includes("os.environ.get"));
+    assert.ok(recording.playwright_typescript.includes("@playwright/test"));
+    assert.ok(recording.playwright_typescript.includes("process.env."));
+    assert.ok(recording.playwright_python.includes("sync_playwright"));
+    assert.ok(recording.pytest.includes("def test_recorded_flow(page"));
     const replay = await session.replay(
       [
         { action: "goto", url: page.url },

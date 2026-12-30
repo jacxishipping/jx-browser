@@ -495,6 +495,9 @@ def test_actions_waits_dialogs_downloads_emulation_cookies_routes_errors(
     assert "alpha.txt" not in json.dumps(recording), "upload paths must not leak"
     assert "process.env." in recording["typescript"]
     assert "os.environ.get" in recording["python"]
+    assert "@playwright/test" in recording["playwright_typescript"]
+    assert "sync_playwright" in recording["playwright_python"]
+    assert "def test_recorded_flow(page" in recording["pytest"]
     replay = session.replay(
         [
             {"action": "goto", "url": page_url},
