@@ -551,6 +551,49 @@ pub struct SessionUsage {
     pub quota: UsageQuota,
 }
 
+/// Human-in-the-loop takeover state for a session. `status` is
+/// `idle` (never requested), `awaiting_human`, `done`, `cancelled`
+/// or `timeout`. Carries who/when/reason only — never input content.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TakeoverInfo {
+    pub status: String,
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<u64>,
+    #[serde(default)]
+    pub input_events: u64,
+}
+
+impl Default for TakeoverInfo {
+    fn default() -> Self {
+        Self {
+            status: "idle".into(),
+            seq: 0,
+            reason: None,
+            message: None,
+            requested_by: None,
+            requested_at_ms: None,
+            expires_at_ms: None,
+            completed_by: None,
+            completed_at_ms: None,
+            input_events: 0,
+        }
+    }
+}
+
 /// Information about an open session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionInfo {
@@ -570,6 +613,9 @@ pub struct SessionInfo {
     /// Cumulative usage counters (counts/bytes only, no content).
     #[serde(default)]
     pub usage: SessionUsage,
+    /// Human-in-the-loop takeover state (idle unless requested).
+    #[serde(default)]
+    pub takeover: TakeoverInfo,
 }
 
 fn default_isolation() -> String {

@@ -22,6 +22,8 @@ pub enum Operation {
     GetPopups,
     GetTabEvents,
     GetPermissions,
+    /// Read takeover state / wait for the human (no page access).
+    GetTakeover,
     // INTERACT
     Navigate,
     Click,
@@ -40,6 +42,10 @@ pub enum Operation {
     /// step vocabulary itself; a replay containing upload_files
     /// additionally requires UploadFile (checked by the handler).
     Replay,
+    /// Ask a human to take over (captcha/login/2FA). INTERACT: the
+    /// agent only pauses itself; driving the page as the human is
+    /// ADMIN (HumanInput/CompleteHuman) and never an agent surface.
+    RequestHuman,
     // DOWNLOAD
     Download,
     /// Setting files on a file input exposes local files to the page,
@@ -62,6 +68,13 @@ pub enum Operation {
     /// narrower geolocation grant tied to test emulation stays
     /// INTERACT via `Emulate`.)
     ManageBrowserPermissions,
+    /// Forward human mouse/keyboard input from the viewer. ADMIN:
+    /// full page control as the logged-in user.
+    HumanInput,
+    /// Mark a takeover done/cancelled. ADMIN so a scoped agent token
+    /// cannot self-approve its own request (operator token, or a
+    /// scoped token whose ceiling is ADMIN, only).
+    CompleteHuman,
     ManageSession,
     ConfigureRuntime,
     ManagePermissions,
@@ -83,9 +96,10 @@ impl Operation {
             | GetDialogs
             | GetPopups
             | GetTabEvents
-            | GetPermissions => Permission::Read,
+            | GetPermissions
+            | GetTakeover => Permission::Read,
             Navigate | Click | Type | Fill | Press | Hover | Scroll | SelectOption | Check
-            | DragAndDrop | SetDialogPolicy | SetPopupPolicy | Emulate | Replay => {
+            | DragAndDrop | SetDialogPolicy | SetPopupPolicy | Emulate | Replay | RequestHuman => {
                 Permission::Interact
             }
             Download | UploadFile => Permission::Download,
@@ -94,6 +108,8 @@ impl Operation {
             }
             Evaluate
             | ManageBrowserPermissions
+            | HumanInput
+            | CompleteHuman
             | ManageSession
             | ConfigureRuntime
             | ManagePermissions => Permission::Admin,
@@ -116,6 +132,7 @@ impl Operation {
             GetPopups => "get_popups",
             GetTabEvents => "get_tab_events",
             GetPermissions => "get_permissions",
+            GetTakeover => "get_takeover",
             Navigate => "navigate",
             Click => "click",
             Type => "type",
@@ -131,6 +148,7 @@ impl Operation {
             SetPopupPolicy => "set_popup_policy",
             Emulate => "emulate",
             Replay => "replay",
+            RequestHuman => "request_human",
             Download => "download",
             GetNetworkLogs => "get_network_logs",
             InterceptNetwork => "intercept_network",
@@ -138,6 +156,8 @@ impl Operation {
             ExportRecording => "export_recording",
             Evaluate => "evaluate",
             ManageBrowserPermissions => "manage_browser_permissions",
+            HumanInput => "human_input",
+            CompleteHuman => "complete_human",
             ManageSession => "manage_session",
             ConfigureRuntime => "configure_runtime",
             ManagePermissions => "manage_permissions",

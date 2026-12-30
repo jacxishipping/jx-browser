@@ -230,6 +230,9 @@ pub struct Session {
     /// Network totals of tabs already closed, so accounting covers
     /// the session's whole life, not just live tabs.
     pub retired_network: jx_network::recorder::NetworkTotals,
+    /// Human-in-the-loop takeover state (shared so waiting does not
+    /// hold the session lock; see `crate::takeover`).
+    pub takeover: std::sync::Arc<crate::takeover::Takeover>,
 }
 
 /// Maximum tabs per session. Each tab is a renderer; uncapped tab
@@ -335,6 +338,7 @@ impl Session {
                 ..SessionUsage::default()
             },
             retired_network: Default::default(),
+            takeover: Default::default(),
         };
         session.new_page_with(&opts)?;
         session.start_tab_watcher();
@@ -433,6 +437,7 @@ impl Session {
                 ..SessionUsage::default()
             },
             retired_network: Default::default(),
+            takeover: Default::default(),
         };
         session.attach_target(&opts, &target_id)?;
         session.start_tab_watcher();
@@ -1148,6 +1153,7 @@ impl Session {
             tabs,
             suspended: self.suspended,
             usage: self.usage_counters(),
+            takeover: self.takeover.info().0,
         }
     }
 

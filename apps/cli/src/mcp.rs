@@ -472,6 +472,21 @@ pub fn tools() -> Vec<ToolDef> {
             input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
         },
         ToolDef {
+            name: "browser_request_human",
+            description: "Pause and ask a human to take over this session (captcha, login, 2FA, other): the session enters awaiting_human, the operator drives the page in the authenticated viewer (serve process, or MCP started with --viewer-addr) and marks done. Then call browser_wait_for_human. The agent cannot complete its own request. timeout_ms 1..=1800000 (default 300000); message at most 500 chars, shown to the human.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "reason": { "type": "string", "enum": ["captcha", "login", "2fa", "other"] }, "message": { "type": "string", "maxLength": 500 }, "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 1800000 } }), &["session_id", "reason"]),
+        },
+        ToolDef {
+            name: "browser_wait_for_human",
+            description: "Block until the human marks the takeover done/cancelled or the request times out. Optional timeout_ms bounds this wait only (returns still-awaiting state so you can poll in slices); omitted waits for the request's own deadline.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 1800000 } }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_get_takeover",
+            description: "Current human-takeover state plus bounded audit trail (who/when/reason/outcome/input-event count; never input content).",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
             name: "browser_get_status",
             description: "Status of one session (or all sessions when session_id is omitted).",
             input_schema: obj(json!({ "session_id": session_id_prop() }), &[]),
@@ -1666,6 +1681,46 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             Ok(json_text(&s.tab_events()))
         }
+        "browser_request_human" => {
+            let reason = require_str(args, "reason")?.to_string();
+            let message = args
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let timeout = jx_session::takeover::validate_timeout(
+                args.get("timeout_ms").and_then(Value::as_u64),
+            )?;
+            let handle = browser.get(&session_id, &agent, Operation::RequestHuman)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(
+                &s.request_human(&reason, &message, timeout, &agent)?,
+            ))
+        }
+        "browser_wait_for_human" => {
+            let wait = match args.get("timeout_ms").and_then(Value::as_u64) {
+                Some(ms) => Some(jx_session::takeover::validate_timeout(Some(ms))?),
+                None => None,
+            };
+            let handle = browser.get(&session_id, &agent, Operation::GetTakeover)?;
+            let takeover = {
+                let s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                s.takeover_handle()
+            };
+            // No session lock held while waiting: the human's input
+            // and completion calls need it.
+            let (info, expired) = takeover.wait(wait)?;
+            {
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                s.note_takeover_wait(&info, expired);
+            }
+            Ok(json_text(&json!({ "takeover": info })))
+        }
+        "browser_get_takeover" => {
+            let handle = browser.get(&session_id, &agent, Operation::GetTakeover)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.takeover_state()))
+        }
         "browser_set_emulation" => {
             let update = jx_session::emulation::EmulationOptions::from_json(
                 args.get("emulation").ok_or_else(|| {
@@ -1939,8 +1994,43 @@ impl Semaphore {
 /// without awaiting each reply.
 ///
 /// stdout carries protocol only; diagnostics go to stderr via the logger.
-pub fn serve_stdio() -> JxResult<()> {
+/// Opt-in REST/viewer surface inside the MCP process, sharing the
+/// same sessions: without it a human has no way to reach an
+/// MCP-launched session for takeover (the viewer lives in `serve`).
+pub struct ViewerConfig {
+    pub addr: std::net::SocketAddr,
+    pub token: Option<String>,
+    pub api_tokens: Vec<jx_core::ApiTokenConfig>,
+    pub cdp_endpoint_enabled: bool,
+}
+
+pub fn serve_stdio(viewer: Option<ViewerConfig>) -> JxResult<()> {
     let browser = std::sync::Arc::new(default_browser()?);
+    let viewer_shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Some(viewer) = viewer {
+        // Bind before serving MCP so a bad address fails fast, not
+        // after the agent has launched sessions expecting a viewer.
+        let listener = std::net::TcpListener::bind(viewer.addr)
+            .map_err(|e| jx_core::JxError::io(format!("bind viewer {}: {e}", viewer.addr)))?;
+        let shared = (*browser).clone();
+        let shutdown = std::sync::Arc::clone(&viewer_shutdown);
+        jx_core::log::info(
+            "jx-mcp",
+            &format!("viewer/REST sharing MCP sessions on http://{}", viewer.addr),
+        );
+        std::thread::spawn(move || {
+            let cfg = jx_api::ServerConfig {
+                addr: viewer.addr,
+                token: viewer.token,
+                shutdown: Some(shutdown),
+                cdp_endpoint_enabled: viewer.cdp_endpoint_enabled,
+                api_tokens: viewer.api_tokens,
+            };
+            if let Err(e) = jx_api::serve_on(shared, listener, cfg) {
+                jx_core::log::error("jx-mcp", &format!("viewer server ended: {e}"));
+            }
+        });
+    }
     let stdout = std::sync::Arc::new(std::sync::Mutex::new(std::io::stdout()));
     let semaphore = std::sync::Arc::new(Semaphore {
         state: std::sync::Mutex::new(0),
@@ -2023,6 +2113,7 @@ pub fn serve_stdio() -> JxResult<()> {
     for worker in workers {
         let _ = worker.join();
     }
+    viewer_shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
     browser.shutdown();
     jx_core::log::info("jx-mcp", "shutdown complete");
     Ok(())
@@ -2138,6 +2229,9 @@ mod tests {
             "browser_list_permissions",
             "browser_reset_permissions",
             "browser_tab_events",
+            "browser_request_human",
+            "browser_wait_for_human",
+            "browser_get_takeover",
             "browser_get_status",
             "browser_checkpoint_session",
             "browser_list_checkpoints",

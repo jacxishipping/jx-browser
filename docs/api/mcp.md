@@ -111,6 +111,9 @@ works via `frame_id` as usual.
 | `browser_set_permission` | ADMIN | `session_id`, `permission` (geolocation/notifications/camera/microphone/clipboard-read/write or CDP name), `setting` (`granted`/`denied`/`prompt`), `origin?` (default active page) |
 | `browser_list_permissions` | READ | `session_id` (session's own record, incl. emulation geolocation grant) |
 | `browser_reset_permissions` | ADMIN | `session_id` (active geolocation emulation re-applies its grant) |
+| `browser_request_human` | INTERACT | `session_id`, `reason` (`captcha`/`login`/`2fa`/`other`), `message?` (≤500 chars), `timeout_ms?` (≤1800000, default 300000) |
+| `browser_wait_for_human` | READ | `session_id`, `timeout_ms?` (bounds this wait only; returns still-awaiting state) |
+| `browser_get_takeover` | READ | `session_id` (state + audit: who/when/reason/outcome/input count, never content) |
 
 Popups are paused by a browser-level watcher before their first
 navigation, armed with the same Fetch SSRF policy + route rules as
@@ -127,6 +130,16 @@ at main-viewport coordinates. Frame ids change when a frame
 navigates or is removed — re-list then. An unknown `frame_id` is an
 explicit error, never a silent main-frame fallback. Frame requests
 still pass the SSRF Fetch policy like any other request.
+
+Human takeover: `browser_request_human` pauses the agent; a human
+solves the challenge in the authenticated viewer — the `serve`
+process viewer, or the same viewer inside the MCP process when
+started with `jx-browser mcp start --viewer-addr 127.0.0.1:8080`
+(token via `JX_API_TOKEN`; SDKs: `viewerAddr`/`viewer_addr`). The
+human clicks/types on the screencast and marks done;
+`browser_wait_for_human` then returns `done`/`cancelled`/`timeout`.
+There is deliberately no MCP tool to complete a takeover or forward
+human input: an agent must not approve its own request.
 
 Wait timeouts name what was awaited and the last observed state.
 Dialogs are answered the moment they open (never left to freeze the

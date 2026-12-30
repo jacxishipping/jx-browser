@@ -133,7 +133,24 @@ pub struct Browser {
     closed: Arc<std::sync::atomic::AtomicBool>,
     /// Global per-session usage quota (config); scoped-token quotas
     /// intersect with it at session creation.
-    default_quota: Mutex<UsageQuota>,
+    default_quota: Arc<Mutex<UsageQuota>>,
+}
+
+/// Cloning shares the session registry (all state is behind Arcs):
+/// the MCP server uses this to run the REST/viewer surface in the
+/// same process, so a human can take over MCP-launched sessions.
+impl Clone for Browser {
+    fn clone(&self) -> Self {
+        Self {
+            handle: self.handle.clone(),
+            registry: Arc::clone(&self.registry),
+            warm: Arc::clone(&self.warm),
+            shared: Arc::clone(&self.shared),
+            controller: self.controller.clone(),
+            closed: Arc::clone(&self.closed),
+            default_quota: Arc::clone(&self.default_quota),
+        }
+    }
 }
 
 impl std::fmt::Debug for Browser {
@@ -176,7 +193,7 @@ impl Browser {
             shared: Arc::new(Mutex::new(Vec::new())),
             controller,
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            default_quota: Mutex::new(UsageQuota::default()),
+            default_quota: Arc::new(Mutex::new(UsageQuota::default())),
         };
         browser.ensure_warm_pool();
         browser.start_reaper();
@@ -818,6 +835,31 @@ impl Browser {
         Ok(handle)
     }
 
+    /// Fetch a session for the human operator surface (takeover
+    /// input/completion). Bypasses owner/grant checks: the caller
+    /// (API layer) must already have authenticated an operator token
+    /// or a scoped token with an ADMIN ceiling. Never expose this to
+    /// agent surfaces — an agent must not approve its own takeover.
+    pub fn get_human(&self, id: &SessionId) -> JxResult<SessionHandle> {
+        let handle = self
+            .handle_of(id)
+            .ok_or_else(|| jx_core::JxError::not_found(format!("no session {id}")))?;
+        {
+            let mut session = lock(&handle);
+            if !session.process.is_alive() {
+                drop(session);
+                lock(&self.registry).sessions.remove(id);
+                return Err(jx_core::JxError::new(
+                    jx_core::ErrorKind::BrowserUnavailable,
+                    format!("session {id} browser process has exited; launch a new session"),
+                ));
+            }
+            session.resume()?;
+            session.touch();
+        }
+        Ok(handle)
+    }
+
     /// Read-only listing of all sessions. Per-session info (a page round
     /// trip per tab) is gathered in parallel across sessions.
     pub fn list(&self) -> Vec<SessionInfo> {
@@ -1085,7 +1127,7 @@ impl Browser {
                 shared,
                 controller,
                 closed: Arc::clone(&closed),
-                default_quota: Mutex::new(UsageQuota::default()),
+                default_quota: Arc::new(Mutex::new(UsageQuota::default())),
             };
             while !closed.load(std::sync::atomic::Ordering::Relaxed) {
                 // Sleep in slices so shutdown is noticed promptly.

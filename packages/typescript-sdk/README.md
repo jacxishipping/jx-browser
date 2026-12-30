@@ -25,7 +25,7 @@ engine to drive (`jx-browser doctor` checks). Apache-2.0.
 ## Session methods
 
 Navigation/tabs: `goto`, `back`, `forward`, `newPage`, `closePage`,
-`listTabs`, `focusTab`, `listPopups`, `waitForPopup`, `setPopupPolicy`, `tabEvents`, `setPermission` (ADMIN), `listPermissions`, `resetPermissions` (ADMIN). Actions: `click`, `doubleClick`, `fill`, `type`, `hover`,
+`listTabs`, `focusTab`, `listPopups`, `waitForPopup`, `setPopupPolicy`, `tabEvents`, `setPermission` (ADMIN), `listPermissions`, `resetPermissions` (ADMIN), `requestHuman`/`waitForHuman`/`takeoverState` (human takeover; launch with `viewerAddr` so the operator can drive the page in the viewer). Actions: `click`, `doubleClick`, `fill`, `type`, `hover`,
 `press`, `scroll`, `selectOption`, `check`, `uncheck`, `dragAndDrop`,
 `uploadFiles`. Waits/dialogs/downloads: `waitForSelector`,
 `waitForText`, `waitForUrl`, `waitForLoadState`, `setDialogPolicy`,

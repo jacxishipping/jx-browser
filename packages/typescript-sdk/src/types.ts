@@ -277,6 +277,51 @@ export interface SessionInfo {
   suspended: boolean;
   /** Cumulative usage counters (counts/bytes only). */
   usage: SessionUsage;
+  takeover?: TakeoverInfo;
+}
+
+/** Why a human is being asked to take over. */
+export type TakeoverReason = "captcha" | "login" | "2fa" | "other";
+
+/** Human-in-the-loop takeover state. Carries who/when/reason only —
+ * never input content. */
+export interface TakeoverInfo {
+  status: "idle" | "awaiting_human" | "done" | "cancelled" | "timeout";
+  seq: number;
+  reason?: TakeoverReason;
+  message?: string;
+  requested_by?: string;
+  requested_at_ms?: number;
+  expires_at_ms?: number;
+  completed_by?: string;
+  completed_at_ms?: number;
+  input_events: number;
+}
+
+export interface TakeoverResult {
+  takeover: TakeoverInfo;
+}
+
+export interface TakeoverAuditEntry {
+  seq: number;
+  reason: TakeoverReason;
+  requested_by: string;
+  requested_at_ms: number;
+  status: string;
+  completed_by?: string;
+  completed_at_ms?: number;
+  input_events: number;
+}
+
+export interface TakeoverStateResult {
+  takeover: TakeoverInfo;
+  audit: TakeoverAuditEntry[];
+}
+
+export interface RequestHumanOptions {
+  message?: string;
+  /** Request lifetime, 1..=1800000 (default 300000). */
+  timeout_ms?: number;
 }
 
 export interface NetworkEvent {

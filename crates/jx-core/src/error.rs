@@ -24,6 +24,9 @@ pub enum ErrorKind {
     /// Locator matched more than one element (strict mode); refine
     /// the locator or set `nth`.
     AmbiguousLocator,
+    /// State conflict (e.g. a takeover request already awaiting a
+    /// human, or completing one twice).
+    Conflict,
     /// CDP returned an error or an unexpected payload.
     Protocol,
     /// Local I/O failure.
@@ -55,6 +58,7 @@ impl ErrorKind {
             ErrorKind::NavigationFailed => "navigation_failed",
             ErrorKind::ElementNotFound => "element_not_found",
             ErrorKind::AmbiguousLocator => "ambiguous_locator",
+            ErrorKind::Conflict => "conflict",
             ErrorKind::Protocol => "protocol",
             ErrorKind::Io => "io",
             ErrorKind::Configuration => "configuration",

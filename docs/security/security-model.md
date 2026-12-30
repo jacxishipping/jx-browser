@@ -83,6 +83,27 @@ to their own watcher, and a target with no live watcher stays
 paused (fail-closed). Raw-CDP trusted mode disarms watcher
 interception along with page interception.
 
+## Human takeover
+
+An agent may pause and ask a human to solve a captcha/login/2FA
+(`browser_request_human`, INTERACT). The human drives the page from
+the authenticated viewer; input forwarding and completion require
+the operator token or a scoped token with an ADMIN ceiling, so a
+scoped agent token cannot self-approve its own request, and there
+is no MCP/SDK surface for completing or driving — only requesting,
+waiting and reading state. Input is accepted only while the
+request is `awaiting_human`, is validated/bounded per event
+(coordinates, buttons, key/text lengths, per-request event cap),
+and is never logged or recorded: the audit trail carries
+who/when/reason/outcome and an input-event count only. Requests
+expire (default 5 min, max 30 min); a stale viewer completing an
+old `seq` conflicts instead of approving a newer request. The
+viewer screencast follows the same operator/ADMIN rule for
+watching agent-owned sessions. With no API token configured
+(loopback only), any local process is the operator — set
+`JX_API_TOKEN` wherever takeover is used. This is a human solving
+their own challenge in their own session, not anti-detection.
+
 ## Network policy
 
 Defaults: `block_private_addresses = true`.
