@@ -228,6 +228,35 @@ pub fn tools() -> Vec<ToolDef> {
             input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
         },
         ToolDef {
+            name: "browser_add_route_rule",
+            description: "Add a per-session request routing rule (NETWORK permission). Pattern is an anchored glob over the whole URL: * = any sequence, ? = one character, rest literal (case-sensitive). First matching rule wins. fulfill (status/headers/body, body max 256KiB) and abort (error_reason, a CDP Fetch.ErrorReason) are answered locally and never touch the network, so they can mock private or nonexistent URLs. continue lets the request proceed but it must still pass the SSRF policy — a rule can never allowlist a private address. Max 64 rules per session; rules apply to all tabs and die with the session.",
+            input_schema: obj(json!({
+                "session_id": session_id_prop(),
+                "pattern": { "type": "string", "description": "Anchored URL glob, e.g. https://api.example.com/* or */api/items*" },
+                "action": { "type": "string", "enum": ["fulfill", "abort", "continue"] },
+                "status": { "type": "integer", "minimum": 100, "maximum": 599, "description": "fulfill only, default 200" },
+                "headers": { "type": "object", "description": "fulfill only: response headers as name->value" },
+                "content_type": { "type": "string", "description": "fulfill only: shortcut for the Content-Type header" },
+                "body": { "type": "string", "description": "fulfill only: response body (UTF-8, max 256KiB)" },
+                "error_reason": { "type": "string", "description": "abort only: CDP Fetch.ErrorReason, e.g. Aborted (default), ConnectionRefused, NameNotResolved" }
+            }), &["session_id", "pattern", "action"]),
+        },
+        ToolDef {
+            name: "browser_list_route_rules",
+            description: "List this session's routing rules in match order (NETWORK permission). Fulfilled bodies are not echoed, only their size; sensitive header values are redacted.",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_clear_route_rules",
+            description: "Remove routing rules (NETWORK permission): one rule when rule_id is given, otherwise all of the session's rules.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "rule_id": { "type": "integer" } }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_get_page_errors",
+            description: "Page errors captured so far: uncaught exceptions and Log-domain errors (level, message, source, line, column), bounded ring, messages truncated and credential-bearing URLs redacted. Pass clear=true to empty after reading.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "clear": { "type": "boolean" } }), &["session_id"]),
+        },
+        ToolDef {
             name: "browser_get_console_logs",
             description: "Console messages and page exceptions captured so far.",
             input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
@@ -833,6 +862,51 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             let handle = browser.get(&session_id, &agent, Operation::GetNetworkLogs)?;
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             Ok(json_text(&s.active()?.trace_bundle()?))
+        }
+        "browser_add_route_rule" => {
+            // Routing can fabricate responses and abort requests, so it
+            // sits at NETWORK (InterceptNetwork). It is not ADMIN: unlike
+            // raw CDP it cannot bypass the SSRF policy — continue rules
+            // are still policy-checked per request.
+            let (pattern, action) = jx_network::parse_rule_json(args)?;
+            let handle = browser.get(&session_id, &agent, Operation::InterceptNetwork)?;
+            let s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let id = s.routes.add(&pattern, action)?;
+            let rule = s
+                .routes
+                .list()
+                .into_iter()
+                .find(|r| r.id == id)
+                .map(|r| r.to_json());
+            Ok(json_text(&json!({ "rule": rule })))
+        }
+        "browser_list_route_rules" => {
+            let handle = browser.get(&session_id, &agent, Operation::InterceptNetwork)?;
+            let s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let rules: Vec<Value> = s.routes.list().iter().map(|r| r.to_json()).collect();
+            Ok(json_text(&json!({ "rules": rules })))
+        }
+        "browser_clear_route_rules" => {
+            let handle = browser.get(&session_id, &agent, Operation::InterceptNetwork)?;
+            let s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            match args.get("rule_id").and_then(Value::as_u64) {
+                Some(id) => Ok(json_text(
+                    &json!({ "removed": s.routes.remove(id), "rule_id": id }),
+                )),
+                None => Ok(json_text(&json!({ "removed": s.routes.clear() }))),
+            }
+        }
+        "browser_get_page_errors" => {
+            let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
+            let handle = browser.get(&session_id, &agent, Operation::GetDom)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let page = s.active()?;
+            let errors = page.page_errors();
+            let dropped = page.page_errors_dropped();
+            if clear {
+                page.clear_page_errors();
+            }
+            Ok(json_text(&json!({ "errors": errors, "dropped": dropped })))
         }
         "browser_get_console_logs" => {
             let handle = browser.get(&session_id, &agent, Operation::GetDom)?;
@@ -1466,6 +1540,10 @@ mod tests {
             "browser_extract_links",
             "browser_extract_tables",
             "browser_get_network_logs",
+            "browser_add_route_rule",
+            "browser_list_route_rules",
+            "browser_clear_route_rules",
+            "browser_get_page_errors",
             "browser_get_console_logs",
             "browser_download",
             "browser_wait_for_selector",

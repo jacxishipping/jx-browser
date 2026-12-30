@@ -6,6 +6,7 @@ use jx_core::{
     BrowserMode, ErrorKind, JxError, JxResult, Permission, SessionId, SessionInfo, TabInfo,
 };
 use jx_network::policy::NavigationPolicy;
+use jx_network::routing::RouteRuleSet;
 use jx_permission::guard::{AgentGrant, Guard};
 use jx_process::{BrowserProcess, BrowserProcessOptions};
 use jx_resource::controller::{AdaptiveController, SessionUsage};
@@ -177,6 +178,10 @@ pub struct Session {
     /// permissions when the granting session disconnects (verified
     /// Chrome 159), so this must outlive the grant call.
     pub(crate) permission_conn: Option<CdpConnection>,
+    /// Request routing rules for this session, shared by all its tabs.
+    /// Rules die with the session; they are never shared across
+    /// sessions or agents.
+    pub routes: RouteRuleSet,
 }
 
 /// Maximum tabs per session. Each tab is a renderer; uncapped tab
@@ -241,6 +246,7 @@ impl Session {
             download_conn: None,
             emulation: crate::emulation::EmulationOptions::default(),
             permission_conn: None,
+            routes: RouteRuleSet::new(),
         };
         session.new_page_with(&opts)?;
         if let Some(state) = &opts.auth_profile {
@@ -327,6 +333,7 @@ impl Session {
             download_conn: None,
             emulation: crate::emulation::EmulationOptions::default(),
             permission_conn: None,
+            routes: RouteRuleSet::new(),
         };
         session.attach_target(&opts, &target_id)?;
         if let Some(state) = &opts.auth_profile {
@@ -356,6 +363,7 @@ impl Session {
             opts.policy.clone(),
             opts.navigation_timeout,
             opts.action_timeout,
+            self.routes.clone(),
         );
         page.enable_domains()?;
         page.set_dialog_policy(self.dialog_policy, self.dialog_prompt_text.clone());
@@ -392,6 +400,7 @@ impl Session {
             opts.policy.clone(),
             opts.navigation_timeout,
             opts.action_timeout,
+            self.routes.clone(),
         );
         page.enable_domains()?;
         page.set_dialog_policy(self.dialog_policy, self.dialog_prompt_text.clone());

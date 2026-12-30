@@ -938,6 +938,72 @@ impl Api {
                 Ok(Response::json(200, &s.downloads()))
             }
 
+            // Request routing rules: NETWORK permission (InterceptNetwork).
+            // Fulfill/abort answer locally without network access; continue
+            // is still SSRF-policy-checked per request, so rules cannot
+            // allowlist private addresses. Not ADMIN: raw CDP (which does
+            // bypass interception) is the ADMIN surface.
+            ["v1", "sessions", id, "routes"] => match req.method.as_str() {
+                "POST" => {
+                    let (pattern, action) = jx_network::parse_rule_json(&body)?;
+                    let handle = self.session(id, Operation::InterceptNetwork, &agent)?;
+                    let s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    let rule_id = s.routes.add(&pattern, action)?;
+                    let rule = s
+                        .routes
+                        .list()
+                        .into_iter()
+                        .find(|r| r.id == rule_id)
+                        .map(|r| r.to_json());
+                    Ok(Response::json(201, &json!({ "rule": rule })))
+                }
+                "GET" => {
+                    let handle = self.session(id, Operation::InterceptNetwork, &agent)?;
+                    let s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    let rules: Vec<Value> = s.routes.list().iter().map(|r| r.to_json()).collect();
+                    Ok(Response::json(200, &json!({ "rules": rules })))
+                }
+                "DELETE" => {
+                    let handle = self.session(id, Operation::InterceptNetwork, &agent)?;
+                    let s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    Ok(Response::json(200, &json!({ "removed": s.routes.clear() })))
+                }
+                _ => Ok(method_not_allowed("GET, POST, DELETE")),
+            },
+
+            ["v1", "sessions", id, "routes", rule_id] => match req.method.as_str() {
+                "DELETE" => {
+                    let rule_id: u64 = rule_id.parse().map_err(|_| {
+                        JxError::invalid_argument(format!("invalid rule id {rule_id}"))
+                    })?;
+                    let handle = self.session(id, Operation::InterceptNetwork, &agent)?;
+                    let s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    Ok(Response::json(
+                        200,
+                        &json!({ "removed": s.routes.remove(rule_id), "rule_id": rule_id }),
+                    ))
+                }
+                _ => Ok(method_not_allowed("DELETE")),
+            },
+
+            ["v1", "sessions", id, "page-errors"] => match req.method.as_str() {
+                "GET" => {
+                    let handle = self.session(id, Operation::GetStatus, &agent)?;
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    let page = s.active()?;
+                    let errors = page.page_errors();
+                    let dropped = page.page_errors_dropped();
+                    if req.query("clear").as_deref() == Some("true") {
+                        page.clear_page_errors();
+                    }
+                    Ok(Response::json(
+                        200,
+                        &json!({ "errors": errors, "dropped": dropped }),
+                    ))
+                }
+                _ => Ok(method_not_allowed("GET")),
+            },
+
             ["v1", "sessions", id, "console"] => {
                 let handle = self.session(id, Operation::GetStatus, &agent)?;
                 let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());

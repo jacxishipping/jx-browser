@@ -80,6 +80,16 @@ asks for the token itself and talks to the same API.
 | GET | `/v1/sessions/{id}/trace` | Action trace bundle |
 | POST | `/v1/sessions/{id}/profile` | Save named auth profile |
 | GET | `/v1/profiles?owner=` | List saved auth profiles |
+| GET | `/v1/sessions/{id}/page-errors?clear=true` | Page errors (exceptions + Log errors, bounded, redacted) |
+| POST | `/v1/sessions/{id}/routes` | Add route rule `{"pattern","action":"fulfill\|abort\|continue","status"?,"headers"?,"content_type"?,"body"?,"error_reason"?}` (NETWORK) |
+| GET | `/v1/sessions/{id}/routes` | List route rules (NETWORK; bodies not echoed) |
+| DELETE | `/v1/sessions/{id}/routes` | Clear all route rules (NETWORK) |
+| DELETE | `/v1/sessions/{id}/routes/{rule_id}` | Remove one route rule (NETWORK) |
+
+Route patterns are anchored URL globs (`*`/`?`); first match wins.
+Fulfill/abort answer locally without network access; continue is still
+SSRF-policy-checked per request and cannot allowlist private
+addresses.
 | WS | `/v1/events` | Server event stream |
 | WS | `/v1/sessions/{id}/screencast` | Live JPEG frames of the active page |
 

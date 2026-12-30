@@ -5,6 +5,41 @@ workspace and both SDKs; bump them together (workspace `Cargo.toml`,
 `packages/typescript-sdk/package.json`, `packages/shared-types/package.json`,
 `packages/python-sdk/pyproject.toml`, and the SDK `clientInfo` strings).
 
+## [Unreleased]
+
+Agent feature pass (four parallel branches, MCP tools 29 → 51):
+
+- Actions: file upload (`browser_upload_files`, ≤32 regular files,
+  512 MiB each; requires DOWNLOAD permission — uploading exposes
+  local files to the page), drag-and-drop (`browser_drag_and_drop`),
+  and action parity: double-click, hover, select-option, check,
+  uncheck.
+- Waits/dialogs/downloads: `browser_wait_for_selector` / `_text` /
+  `_url` / `_load_state` (bounded timeouts, blocker named);
+  JavaScript dialogs are now always answered immediately in the
+  event interceptor under a session policy (`browser_set_dialog_policy`,
+  `browser_get_dialogs`) — **default is dismiss**, so `confirm()`
+  returns false unless the policy is set to accept; download listing
+  (`browser_list_downloads`, filename/bytes/state, no paths).
+- Test emulation + cookies/storage: viewport/device, locale,
+  timezone, geolocation, user agent (`browser_set_emulation`; for
+  testing your own sites, not anti-detection), cookie get/set/delete
+  and origin storage clear (NETWORK permission).
+- Request routing + page errors: per-session route rules
+  (`browser_add_route_rule` / `_list_route_rules` /
+  `_clear_route_rules`, NETWORK permission) with anchored URL globs,
+  first match wins; fulfill/abort answer locally, continue is still
+  SSRF-policy-checked and rules cannot allowlist private addresses.
+  Page-error capture (`browser_get_page_errors`: uncaught exceptions
+  + Log errors, bounded ring, redacted).
+
+Known residuals: routing covers Fetch-intercepted page requests
+only — WebSocket handshakes and service-worker requests are not
+routed (the page-context WebSocket guard still applies); response
+bodies are not captured (HAR/trace carry metadata only); the
+TypeScript/Python SDKs do not yet expose the new operations
+(MCP/REST only).
+
 ## [0.3.0] - 2026-12-27
 
 Roadmap implementation pass (see `ROADMAP.md`):

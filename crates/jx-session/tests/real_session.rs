@@ -1690,3 +1690,194 @@ fn context_mode_emulation_and_cookies_stay_isolated() {
     }
     b.shutdown();
 }
+
+#[test]
+fn route_rules_fulfill_abort_and_never_bypass_policy() {
+    use jx_network::routing::RouteAction;
+    // Real origin is allowlisted; a second loopback origin is NOT. A
+    // continue rule matching the second origin must not let the page
+    // reach it, while fulfill/abort rules answer locally.
+    let private = serve(&[("/secret", "<!doctype html><title>secret</title>real-secret")]);
+    let app = format!(
+        r#"<!doctype html><title>app</title><body><script>
+        (async () => {{
+          const out = [];
+          const api = await fetch('/api/items').then(r => r.json());
+          out.push('api:' + api.items.length + ':' + api.mocked);
+          const ext = await fetch('https://nonexistent.invalid/data')
+            .then(r => r.text()).catch(e => 'ERR');
+          out.push('ext:' + ext);
+          const aborted = await fetch('/blocked-thing')
+            .then(() => 'reached').catch(() => 'aborted');
+          out.push('abort:' + aborted);
+          const priv = await fetch('{private}/secret')
+            .then(r => r.text()).catch(() => 'blocked');
+          out.push('private:' + (priv.includes('real-secret') ? 'REACHED' : priv));
+          document.title = out.join('|');
+        }})();
+        </script></body>"#
+    );
+    // Leak the page so `serve`'s &'static routes can hold it.
+    let app: &'static str = Box::leak(app.into_boxed_str());
+    let routes: &'static [(&'static str, &'static str)] =
+        Box::leak(vec![("/app", app)].into_boxed_slice());
+    let base = serve(routes);
+    let policy = NavigationPolicy::new(NetworkPolicy {
+        allow_private_urls: vec![base.clone()],
+        ..Default::default()
+    });
+    let Some(b) = browser_custom(
+        "routes",
+        policy,
+        OptimizationConfig {
+            max_concurrent_sessions: 2,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let handle = b
+        .new_session_with(
+            "agent-a",
+            jx_core::BrowserMode::Lightweight,
+            Permission::Network,
+        )
+        .unwrap();
+    // Permission gate: NETWORK may intercept (checked without holding
+    // the session lock — manager methods need it).
+    let sid = handle.lock().unwrap().id.clone();
+    assert!(
+        b.get(&sid, "agent-a", Operation::InterceptNetwork).is_ok(),
+        "NETWORK session can manage route rules"
+    );
+    let mut s = handle.lock().unwrap();
+    s.routes
+        .add(
+            "*/api/items*",
+            RouteAction::Fulfill {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: r#"{"items":[1,2,3],"mocked":true}"#.into(),
+            },
+        )
+        .unwrap();
+    s.routes
+        .add(
+            "https://nonexistent.invalid/*",
+            RouteAction::Fulfill {
+                status: 201,
+                // Cross-origin fetch still obeys CORS on the fulfilled
+                // response, exactly like a real one.
+                headers: vec![("Access-Control-Allow-Origin".into(), "*".into())],
+                body: "mocked-no-network".into(),
+            },
+        )
+        .unwrap();
+    s.routes
+        .add(
+            "*/blocked-thing",
+            RouteAction::Abort {
+                error_reason: "ConnectionRefused".into(),
+            },
+        )
+        .unwrap();
+    // The dangerous one: continue toward a private origin.
+    s.routes
+        .add(&format!("{private}/*"), RouteAction::Continue)
+        .unwrap();
+    // Fulfilled navigation to a private URL is answered locally.
+    s.routes
+        .add(
+            "http://127.0.0.1:9/mocked-page",
+            RouteAction::Fulfill {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/html".into())],
+                body: "<!doctype html><title>mocked page</title><h1>local mock</h1>".into(),
+            },
+        )
+        .unwrap();
+
+    let page = s.active().unwrap();
+    page.goto(&format!("{base}/app")).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let title = page.title().unwrap_or_default();
+        if title.contains("private:") {
+            assert_eq!(
+                title, "api:3:true|ext:mocked-no-network|abort:aborted|private:blocked",
+                "fulfill/abort local, continue still policy-blocked"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "routing test page did not finish (title={title})"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    page.goto("http://127.0.0.1:9/mocked-page").unwrap();
+    assert_eq!(page.title().unwrap(), "mocked page");
+    assert!(page.text().unwrap().contains("local mock"));
+    // Clearing rules restores policy behavior for the same URL.
+    assert_eq!(page.routes.clear(), 5);
+    assert!(page.goto("http://127.0.0.1:9/mocked-page").is_err());
+    drop(s);
+    b.shutdown();
+}
+
+#[test]
+fn page_errors_are_captured_bounded_and_redacted() {
+    let base = serve(&[(
+        "/boom",
+        r#"<!doctype html><title>boom</title><body><script>
+          console.log('hello-console');
+          setTimeout(() => { throw new Error('kaboom https://api.example.com/x?token=secret123'); }, 50);
+        </script></body>"#,
+    )]);
+    let Some(b) = browser("page-errors") else {
+        return;
+    };
+    let handle = b.new_session("agent-a").unwrap();
+    let mut s = handle.lock().unwrap();
+    let page = s.active().unwrap();
+    page.goto(&format!("{base}/boom")).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let errors = loop {
+        // Any call pumps CDP events into the page-error ring.
+        let _ = page.title();
+        let errors = page.page_errors();
+        if errors
+            .iter()
+            .any(|e| e["message"].as_str().unwrap_or("").contains("kaboom"))
+        {
+            break errors;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "page error was not captured: {errors:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let err = errors
+        .iter()
+        .find(|e| e["message"].as_str().unwrap_or("").contains("kaboom"))
+        .unwrap();
+    assert_eq!(err["level"], "error");
+    let msg = err["message"].as_str().unwrap();
+    assert!(msg.contains("token=[REDACTED]"), "{msg}");
+    assert!(!msg.contains("secret123"), "{msg}");
+    assert!(err["source"].as_str().unwrap_or("").contains("/boom"));
+    // Console capture still works alongside, and reading network logs
+    // does not discard page errors.
+    let _ = page.network_events();
+    assert!(!page.page_errors().is_empty());
+    let logs = page.console_logs();
+    assert!(
+        logs.iter().any(|l| l.to_string().contains("hello-console")),
+        "console logs: {logs:?}"
+    );
+    page.clear_page_errors();
+    assert!(page.page_errors().is_empty());
+    drop(s);
+    b.shutdown();
+}

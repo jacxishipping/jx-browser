@@ -9,6 +9,7 @@ use jx_dom::snapshot::{
     build_snapshot, filter_snapshot, resolve_locator, resolve_locator_any, resolve_locator_wait,
     ElementSnapshot, LocatorOutcome,
 };
+use jx_network::routing::{RouteDecision, RouteRuleSet};
 use jx_network::{policy::NavigationPolicy, recorder::NetworkRecorder};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -200,7 +201,20 @@ pub struct Page {
     next_snapshot_id: u64,
     /// Bounded action trace for debugging agent runs (see `trace_bundle`).
     trace: Vec<Value>,
+    /// Session routing rules, shared with every tab and with the Fetch
+    /// interceptor closure below.
+    pub routes: RouteRuleSet,
+    /// Bounded ring of page errors (exceptions + Log-domain errors).
+    page_errors: Vec<Value>,
+    page_errors_dropped: u64,
+    /// Console messages not yet drained by `console_logs` (bounded).
+    console_pending: Vec<Value>,
 }
+
+/// Page-error ring capacity; oldest drop past this.
+pub const MAX_PAGE_ERRORS: usize = 200;
+/// Undrained console-message capacity; oldest drop past this.
+const MAX_CONSOLE_PENDING: usize = 500;
 
 /// One frame from a live screencast.
 #[derive(Debug, Clone)]
@@ -222,6 +236,7 @@ impl Page {
         policy: NavigationPolicy,
         navigation_timeout: Duration,
         action_timeout: Duration,
+        routes: RouteRuleSet,
     ) -> Self {
         let mut conn = conn;
         // SSRF enforcement on *every* request, not just the initial goto:
@@ -239,6 +254,7 @@ impl Page {
             started: Instant::now(),
         }));
         let intercept_dialog = Arc::clone(&dialog);
+        let intercept_routes = routes.clone();
         conn.set_interceptor(Box::new(move |ev| {
             if ev.method == "Page.javascriptDialogOpening" {
                 // Answer immediately, whatever call is in flight: an
@@ -292,21 +308,63 @@ impl Page {
                 .and_then(|r| r.get("url"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            match intercept_policy.check(url) {
-                jx_network::CheckOutcome::Allow => Some((
+            // Routing composes with the SSRF policy inside `decide`:
+            // fulfill/abort are answered locally (no network), while
+            // continue/no-match must still pass the policy check. A
+            // route rule can therefore never allowlist a private URL.
+            match intercept_routes.decide(url, &intercept_policy) {
+                RouteDecision::Continue => Some((
                     "Fetch.continueRequest".to_string(),
                     json!({ "requestId": request_id }),
                 )),
-                jx_network::CheckOutcome::Block(reason) => {
+                RouteDecision::Blocked(reason) => {
                     jx_core::log::warn(
                         "jx-session",
-                        &format!("blocked request to {url}: {reason}"),
+                        &format!(
+                            "blocked request to {}: {reason}",
+                            jx_network::redact::redact_url(url)
+                        ),
                     );
                     Some((
                         "Fetch.failRequest".to_string(),
                         json!({
                             "requestId": request_id,
                             "errorReason": "BlockedByClient",
+                        }),
+                    ))
+                }
+                RouteDecision::Abort { error_reason } => Some((
+                    "Fetch.failRequest".to_string(),
+                    json!({
+                        "requestId": request_id,
+                        "errorReason": error_reason,
+                    }),
+                )),
+                RouteDecision::Fulfill {
+                    status,
+                    headers,
+                    body,
+                } => {
+                    let mut hdrs: Vec<Value> = headers
+                        .iter()
+                        .map(|(name, value)| json!({ "name": name, "value": value }))
+                        .collect();
+                    if !headers
+                        .iter()
+                        .any(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+                    {
+                        hdrs.push(json!({
+                            "name": "Content-Type",
+                            "value": "text/plain; charset=utf-8"
+                        }));
+                    }
+                    Some((
+                        "Fetch.fulfillRequest".to_string(),
+                        json!({
+                            "requestId": request_id,
+                            "responseCode": status,
+                            "responseHeaders": hdrs,
+                            "body": jx_core::hash::base64(body.as_bytes()),
                         }),
                     ))
                 }
@@ -325,6 +383,10 @@ impl Page {
             last_compact: None,
             next_snapshot_id: 1,
             trace: Vec::new(),
+            routes,
+            page_errors: Vec::new(),
+            page_errors_dropped: 0,
+            console_pending: Vec::new(),
         }
     }
 
@@ -334,6 +396,7 @@ impl Page {
         self.conn.call_many(&[
             ("Page.enable", json!({})),
             ("Runtime.enable", json!({})),
+            ("Log.enable", json!({})),
             ("Network.enable", json!({})),
             (
                 "Fetch.enable",
@@ -390,7 +453,7 @@ impl Page {
 
     /// HAR 1.2 export of recorded network activity (redacted).
     pub fn har(&mut self) -> Value {
-        self.recorder.drain_connection(&mut self.conn);
+        self.drain_buffered();
         self.recorder.to_har()
     }
 
@@ -414,6 +477,7 @@ impl Page {
             "compact": serde_json::to_value(&compact).unwrap_or(Value::Null),
             "har": har,
             "console": self.console_logs(),
+            "page_errors": self.page_errors(),
             "screenshot": { "mime": mime, "base64": shot },
         }))
     }
@@ -422,14 +486,21 @@ impl Page {
 
     /// Navigate and wait for the load event. Rejects URLs the policy blocks.
     pub fn goto(&mut self, url: &str) -> JxResult<()> {
-        match self.policy.check(url) {
-            jx_network::CheckOutcome::Allow => {}
-            jx_network::CheckOutcome::Block(reason) => {
-                return Err(JxError::new(
-                    ErrorKind::PermissionDenied,
-                    format!("navigation blocked: {reason}"),
-                )
-                .with_details(json!({ "url": url })));
+        // A fulfill/abort route answers this navigation locally in the
+        // Fetch domain; it never reaches the network, so the policy
+        // pre-check does not apply (mocking a private/nonexistent URL
+        // grants no access to anything real). Continue rules and
+        // unmatched URLs keep the full check, here and per-request.
+        if !self.routes.answers_locally(url) {
+            match self.policy.check(url) {
+                jx_network::CheckOutcome::Allow => {}
+                jx_network::CheckOutcome::Block(reason) => {
+                    return Err(JxError::new(
+                        ErrorKind::PermissionDenied,
+                        format!("navigation blocked: {reason}"),
+                    )
+                    .with_details(json!({ "url": jx_network::redact::redact_url(url) })));
+                }
             }
         }
         let result = self.conn.call("Page.navigate", json!({ "url": url }))?;
@@ -455,7 +526,7 @@ impl Page {
                 .min(Duration::from_millis(500));
             match self.conn.next_event(remaining) {
                 Ok(Some(ev)) => {
-                    self.recorder.handle(&ev);
+                    self.observe_event(&ev);
                     // Dialogs are answered by the event interceptor
                     // the moment they open; nothing to do here.
                     if ev.method == "Page.loadEventFired" {
@@ -532,7 +603,7 @@ impl Page {
         loop {
             match self.conn.next_event(Duration::from_millis(100)) {
                 Ok(Some(ev)) => {
-                    self.recorder.handle(&ev);
+                    self.observe_event(&ev);
                     if ev.method == "Page.loadEventFired" {
                         return Ok(());
                     }
@@ -841,7 +912,7 @@ impl Page {
                     // Events buffered during the evaluate above carry
                     // request starts/finishes; fold them in first.
                     for ev in page.conn.take_buffered_events() {
-                        page.recorder.handle(&ev);
+                        page.observe_event(&ev);
                     }
                     let inflight = page.recorder.inflight_count();
                     let now = Instant::now();
@@ -891,12 +962,12 @@ impl Page {
     /// that opened while no call was in flight is answered/recorded.
     pub fn dialogs(&mut self) -> Value {
         for ev in self.conn.take_buffered_events() {
-            self.recorder.handle(&ev);
+            self.observe_event(&ev);
         }
         for _ in 0..20 {
             match self.conn.next_event(Duration::from_millis(10)) {
                 Ok(Some(ev)) => {
-                    self.recorder.handle(&ev);
+                    self.observe_event(&ev);
                 }
                 _ => break,
             }
@@ -1429,9 +1500,46 @@ impl Page {
 
     // ----- Network -----
 
+    /// Route one CDP event to its store: console messages and page
+    /// errors are captured, everything else goes to the network
+    /// recorder. Every drain path funnels through here so reading
+    /// network logs cannot discard page errors (or vice versa).
+    fn observe_event(&mut self, ev: &jx_cdp::CdpEvent) {
+        match ev.method.as_str() {
+            "Runtime.consoleAPICalled" => {
+                if self.console_pending.len() >= MAX_CONSOLE_PENDING {
+                    self.console_pending.remove(0);
+                }
+                self.console_pending.push(json!({
+                    "type": ev.params.get("type"),
+                    "text": ev.params.get("args").and_then(Value::as_array).map(|args| args.iter().map(|a| a.get("value").cloned().unwrap_or(Value::Null)).collect::<Vec<_>>()),
+                    "timestamp": ev.params.get("timestamp"),
+                }));
+            }
+            "Runtime.exceptionThrown" | "Log.entryAdded" => {
+                if let Some(err) = page_error_from_event(&ev.method, &ev.params) {
+                    if self.page_errors.len() >= MAX_PAGE_ERRORS {
+                        self.page_errors.remove(0);
+                        self.page_errors_dropped += 1;
+                    }
+                    self.page_errors.push(err);
+                }
+            }
+            _ => {
+                self.recorder.handle(ev);
+            }
+        }
+    }
+
+    fn drain_buffered(&mut self) {
+        for ev in self.conn.take_buffered_events() {
+            self.observe_event(&ev);
+        }
+    }
+
     /// Drain recorded CDP events into the recorder and return all events so far.
     pub fn network_events(&mut self) -> Vec<NetworkEvent> {
-        self.recorder.drain_connection(&mut self.conn);
+        self.drain_buffered();
         self.recorder.events().to_vec()
     }
 
@@ -1442,24 +1550,104 @@ impl Page {
 
     /// Console messages captured since the last call.
     pub fn console_logs(&mut self) -> Vec<Value> {
-        let mut out = Vec::new();
-        for ev in self.conn.take_buffered_events() {
-            if ev.method == "Runtime.consoleAPICalled" {
-                out.push(json!({
-                    "type": ev.params.get("type"),
-                    "text": ev.params.get("args").and_then(Value::as_array).map(|args| args.iter().map(|a| a.get("value").cloned().unwrap_or(Value::Null)).collect::<Vec<_>>()),
-                    "timestamp": ev.params.get("timestamp"),
-                }));
-            } else if ev.method == "Runtime.exceptionThrown" {
-                out.push(json!({
-                    "type": "error",
-                    "text": ev.params.pointer("/exceptionDetails/text"),
-                }));
+        self.drain_buffered();
+        std::mem::take(&mut self.console_pending)
+    }
+
+    /// Page errors captured so far (bounded ring, oldest first):
+    /// uncaught exceptions (`Runtime.exceptionThrown`) and Log-domain
+    /// errors. Messages are truncated and credential-bearing URLs in
+    /// them redacted, like other logs. Does not clear; see
+    /// [`Page::clear_page_errors`].
+    pub fn page_errors(&mut self) -> Vec<Value> {
+        self.drain_buffered();
+        self.page_errors.clone()
+    }
+
+    /// Page errors dropped because the ring was full.
+    pub fn page_errors_dropped(&self) -> u64 {
+        self.page_errors_dropped
+    }
+
+    pub fn clear_page_errors(&mut self) {
+        self.drain_buffered();
+        self.page_errors.clear();
+        self.page_errors_dropped = 0;
+    }
+}
+
+/// Truncate to at most `max` bytes on a char boundary.
+fn truncate_str(v: &str, max: usize) -> String {
+    if v.len() <= max {
+        return v.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !v.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &v[..end])
+}
+
+/// Redact credential-bearing URLs embedded in free text (exception
+/// messages routinely contain the failing URL with its query string).
+fn scrub_urls(text: &str) -> String {
+    text.split_whitespace()
+        .map(|tok| {
+            if tok.contains("://") {
+                jx_network::redact::redact_url(tok)
             } else {
-                self.recorder.handle(&ev);
+                tok.to_string()
             }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Extract one page-error record from a CDP event, or `None` when the
+/// event is not an error (Log warnings/info are not page errors).
+/// Shape: `{level, message, source, line, column, timestamp}` with
+/// message truncated to 2048 bytes and URLs redacted.
+fn page_error_from_event(method: &str, params: &Value) -> Option<Value> {
+    match method {
+        "Runtime.exceptionThrown" => {
+            let d = params.get("exceptionDetails")?;
+            let message = d
+                .pointer("/exception/description")
+                .and_then(Value::as_str)
+                .or_else(|| d.get("text").and_then(Value::as_str))
+                .unwrap_or("uncaught exception");
+            // description is "Error: msg\n    at fn (url:line:col)…";
+            // the first line is the message, the stack stays out.
+            let first = message.lines().next().unwrap_or(message);
+            Some(json!({
+                "level": "error",
+                "message": truncate_str(&scrub_urls(first), 2048),
+                "source": d.get("url").and_then(Value::as_str)
+                    .map(|u| truncate_str(&jx_network::redact::redact_url(u), 512)),
+                "line": d.get("lineNumber"),
+                "column": d.get("columnNumber"),
+                "timestamp": params.get("timestamp"),
+            }))
         }
-        out
+        "Log.entryAdded" => {
+            let e = params.get("entry")?;
+            if e.get("level").and_then(Value::as_str) != Some("error") {
+                return None;
+            }
+            Some(json!({
+                "level": "error",
+                "message": truncate_str(
+                    &scrub_urls(e.get("text").and_then(Value::as_str).unwrap_or("")),
+                    2048,
+                ),
+                "source": e.get("url").and_then(Value::as_str)
+                    .map(|u| truncate_str(&jx_network::redact::redact_url(u), 512)),
+                "line": e.get("lineNumber"),
+                "column": Value::Null,
+                "timestamp": e.get("timestamp"),
+            }))
+        }
+        _ => None,
     }
 }
 
@@ -1497,7 +1685,53 @@ pub fn base64_decode(s: &str) -> JxResult<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::base64_decode;
+    use super::{base64_decode, page_error_from_event};
+    use serde_json::json;
+
+    #[test]
+    fn exception_becomes_redacted_page_error() {
+        let err = page_error_from_event(
+            "Runtime.exceptionThrown",
+            &json!({
+                "timestamp": 123.0,
+                "exceptionDetails": {
+                    "text": "Uncaught",
+                    "url": "https://app.example.com/main.js?token=secret",
+                    "lineNumber": 41,
+                    "columnNumber": 7,
+                    "exception": { "description": "Error: fetch failed for https://api.example.com/x?api_key=zzz\n    at run (main.js:41:7)" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(err["level"], "error");
+        assert_eq!(err["line"], 41);
+        assert_eq!(err["column"], 7);
+        let msg = err["message"].as_str().unwrap();
+        assert!(msg.contains("api_key=[REDACTED]"), "{msg}");
+        assert!(!msg.contains("zzz"));
+        assert!(!msg.contains("at run"), "stack stays out: {msg}");
+        assert_eq!(
+            err["source"],
+            "https://app.example.com/main.js?token=[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn log_errors_only() {
+        let warn = page_error_from_event(
+            "Log.entryAdded",
+            &json!({ "entry": { "level": "warning", "text": "slow" } }),
+        );
+        assert!(warn.is_none());
+        let err = page_error_from_event(
+            "Log.entryAdded",
+            &json!({ "entry": { "level": "error", "text": "Failed to load resource", "url": "https://x.test/a?sig=1", "lineNumber": 0, "timestamp": 5.0 } }),
+        )
+        .unwrap();
+        assert_eq!(err["message"], "Failed to load resource");
+        assert_eq!(err["source"], "https://x.test/a?sig=[REDACTED]");
+    }
 
     #[test]
     fn glob_patterns() {
