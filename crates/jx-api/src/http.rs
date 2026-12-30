@@ -246,6 +246,7 @@ impl Response {
         let status = match err.kind {
             jx_core::ErrorKind::InvalidArgument => 400,
             jx_core::ErrorKind::NotFound | jx_core::ErrorKind::ElementNotFound => 404,
+            jx_core::ErrorKind::AmbiguousLocator => 409,
             jx_core::ErrorKind::PermissionDenied => 403,
             jx_core::ErrorKind::Timeout => 504,
             jx_core::ErrorKind::Unsupported => 501,

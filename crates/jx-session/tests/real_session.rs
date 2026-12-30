@@ -2106,5 +2106,182 @@ fn frames_list_snapshot_click_fill_and_wait() {
     // Unknown frame id is an explicit error, never main-frame fallback.
     assert!(page.text_frame("no-such-frame", None).is_err());
     drop(s);
+static LOCATOR_ROUTES: &[(&str, &str)] = &[(
+    "/locators",
+    r#"<!doctype html><html><head><title>Locators</title></head><body>
+    <h1>Checkout</h1>
+    <button class="dup" onclick="document.getElementById('out').innerText='first'">Save</button>
+    <button class="dup" onclick="document.getElementById('out').innerText='second'">Save</button>
+    <button aria-label="Close dialog" onclick="document.getElementById('out').innerText='closed'">×</button>
+    <a href="/locators">Save and continue</a>
+    <label for="email">Email address</label>
+    <input id="email" type="email" placeholder="you@example.com">
+    <label>Wrapped name <input id="wrapped" type="text"></label>
+    <input id="search" type="search" aria-label="Site search" placeholder="Search the site">
+    <div data-testid="total-price">$42</div>
+    <input id="agree" type="checkbox" checked>
+    <button disabled>Unavailable</button>
+    <div id="out"></div>
+    </body></html>"#,
+)];
+
+#[test]
+fn semantic_locators_strict_mode_and_aria_snapshot() {
+    let Some(b) = browser("locators") else {
+        return;
+    };
+    let base = serve(LOCATOR_ROUTES);
+    {
+        let handle = b.new_session("agent-loc").expect("session");
+        let mut s = handle.lock().unwrap();
+        let page = s.active().expect("page");
+        page.goto(&format!("{base}/locators")).unwrap();
+
+        // Strict mode: two visible "Save" buttons -> ambiguous error
+        // naming the count, not a silent first-match click.
+        let err = page
+            .click(&Locator {
+                role: Some("button".into()),
+                accessible_name: Some("Save".into()),
+                exact: Some(true),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.kind, jx_core::ErrorKind::AmbiguousLocator, "{err}");
+        assert!(err.message.contains("matched 2"), "{err}");
+
+        // nth picks in document order.
+        page.click(&Locator {
+            role: Some("button".into()),
+            accessible_name: Some("Save".into()),
+            exact: Some(true),
+            nth: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            page.evaluate("document.getElementById('out').innerText")
+                .unwrap()
+                .as_str(),
+            Some("second")
+        );
+
+        // role+name via aria-label (name differs from visible text).
+        let out = page
+            .click(&Locator {
+                role: Some("button".into()),
+                accessible_name: Some("close".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(out.strategy, "role+name");
+        assert_eq!(
+            page.evaluate("document.getElementById('out').innerText")
+                .unwrap()
+                .as_str(),
+            Some("closed")
+        );
+
+        // Label (for= and wrapping), placeholder substring, test-id,
+        // accessible name alone.
+        page.fill(
+            &Locator {
+                label: Some("email".into()),
+                ..Default::default()
+            },
+            "a@b.c",
+        )
+        .unwrap();
+        page.fill(
+            &Locator {
+                label: Some("Wrapped name".into()),
+                exact: Some(true),
+                ..Default::default()
+            },
+            "Ada",
+        )
+        .unwrap();
+        page.fill(
+            &Locator {
+                placeholder: Some("search the".into()),
+                ..Default::default()
+            },
+            "query",
+        )
+        .unwrap();
+        let total = page
+            .resolve(&Locator {
+                test_id: Some("total-price".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total.element.text.as_deref(), Some("$42"));
+        let search = page
+            .resolve(&Locator {
+                accessible_name: Some("Site search".into()),
+                exact: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(search.element.role.as_deref(), Some("searchbox"));
+
+        // Text: substring matches the link only with exact=false
+        // scoping; exact "Save" is ambiguous across buttons, while
+        // exact full link text resolves uniquely.
+        let link = page
+            .resolve(&Locator {
+                text: Some("Save and continue".into()),
+                exact: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(link.element.tag, "a");
+        let err = page
+            .resolve(&Locator {
+                css: Some("button.dup".into()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.kind, jx_core::ErrorKind::AmbiguousLocator, "{err}");
+
+        // Compact page carries role/name/label/placeholder signals.
+        let compact = page
+            .get_compact_page(&jx_compress::CompressOptions::default())
+            .unwrap();
+        let email = compact
+            .elements
+            .iter()
+            .find(|e| e.label.contains("Email"))
+            .expect("email in compact page");
+        assert_eq!(email.role.as_deref(), Some("textbox"));
+        assert!(
+            email.placeholder.as_deref() == Some("you@example.com")
+                || email.value.as_deref() == Some("you@example.com"),
+            "placeholder signal kept: {email:?}"
+        );
+        eprintln!(
+            "compact fixture: {} elements, json {} bytes, markdown {} bytes",
+            compact.elements.len(),
+            jx_compress::to_json(&compact).len(),
+            jx_compress::to_markdown(&compact).len()
+        );
+
+        // ARIA snapshot: role/name/state text, bounded.
+        let snap = page.aria_snapshot(None).unwrap();
+        let text = snap["snapshot"].as_str().unwrap();
+        eprintln!("aria snapshot:\n{text}");
+        assert!(text.contains("- heading \"Checkout\""), "{text}");
+        assert!(text.contains("- button \"Save\""), "{text}");
+        assert!(text.contains("- button \"Close dialog\""), "{text}");
+        assert!(text.contains("- textbox \"Email address\""), "{text}");
+        assert!(text.contains("[checked]"), "{text}");
+        assert!(
+            text.contains("- button \"Unavailable\" [disabled]"),
+            "{text}"
+        );
+        let bounded = page.aria_snapshot(Some(3)).unwrap();
+        assert_eq!(bounded["nodes"], 3);
+        assert!(bounded["truncated"].as_u64().unwrap() > 0);
+    }
     b.shutdown();
 }

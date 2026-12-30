@@ -20,6 +20,7 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type {
+  AriaSnapshot,
   BrowserMode,
   ClearRouteRulesResult,
   ClearStorageResult,
@@ -596,6 +597,13 @@ export class Session {
   /** Simplified accessibility tree. */
   async accessibilityTree(): Promise<unknown> {
     return jsonOf(await this.call("browser_get_accessibility_tree"));
+  }
+
+  /** Compact ARIA snapshot text (role/name/state), bounded nodes. */
+  async ariaSnapshot(maxNodes?: number): Promise<AriaSnapshot> {
+    return jsonOf(
+      await this.call("browser_aria_snapshot", maxNodes ? { max_nodes: maxNodes } : {}),
+    );
   }
 
   async interactiveElements(query: InteractiveQuery = {}): Promise<ElementInfo[]> {

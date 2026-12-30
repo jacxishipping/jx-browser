@@ -50,6 +50,7 @@ asks for the token itself and talks to the same API.
 | GET | `/v1/sessions/{id}/compact` | Compact page (`max_elements`, `include_hidden`, `include_hrefs`, `format=json\|markdown`, `frame_id?`; `since` diffs main-frame only) |
 | GET | `/v1/sessions/{id}/a11y` | Accessibility tree |
 | GET | `/v1/sessions/{id}/elements` | Interactive elements (`element_type`, `text`, `visible_only`, `limit`, `frame_id?`) |
+| GET | `/v1/sessions/{id}/aria-snapshot?max_nodes=` | Compact ARIA snapshot text (role/name/state, bounded) |
 | GET | `/v1/sessions/{id}/links` | Links |
 | GET | `/v1/sessions/{id}/forms` | Forms |
 | GET | `/v1/sessions/{id}/tabs` | Tabs |

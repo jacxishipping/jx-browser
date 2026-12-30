@@ -43,6 +43,22 @@ for screenshots. Tool failures set `isError: true` and the text starts with
 | `browser_drag_and_drop` | INTERACT | `session_id`, `source`, `target` (locators; both visible together) |
 | `browser_upload_files` | DOWNLOAD | `session_id`, `locator`, `files` (local paths, max 32 regular files, 512 MiB each; input may be hidden) |
 
+### Locators
+
+Every `locator` argument accepts strategy fields `css`, `xpath`,
+`text`, `role`, `accessible_name`, `label`, `placeholder`,
+`test_id`, `ref`, `coordinates`, plus modifiers `exact` and `nth`.
+Semantics mirror Playwright's semantic locators: `role` +
+`accessible_name` (or `role` + `text`) match together
+(getByRole), `label` resolves `<label>`/aria labelling to its
+control, `text` matches the smallest element containing the text.
+Text-like strategies are case-insensitive substring by default;
+`exact: true` is whole-string case-sensitive. Matching is
+**strict**: more than one visible match fails with
+`ambiguous_locator` naming the match count — refine the locator
+or set `nth` (0-based, document order). Multiple strategy fields
+are otherwise tried in a fixed fallback order.
+
 ### Inspection
 
 | Tool | Permission | Arguments |
@@ -52,6 +68,7 @@ for screenshots. Tool failures set `isError: true` and the text starts with
 | `browser_get_accessibility_tree` | READ | `session_id` |
 | `browser_get_interactive_elements` | READ | `session_id`, `element_type?`, `text?`, `visible_only?`, `limit?`, `frame_id?` |
 | `browser_extract_text` | READ | `session_id`, `selector?`, `frame_id?` |
+| `browser_aria_snapshot` | READ | `session_id`, `max_nodes?` (1–2000; compact indented role/name/state text) |
 | `browser_extract_links` | READ | `session_id` |
 | `browser_extract_tables` | READ | `session_id` |
 | `browser_get_console_logs` | READ | `session_id` |

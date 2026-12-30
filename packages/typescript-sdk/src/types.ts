@@ -56,8 +56,11 @@ export interface ElementInfo {
 }
 
 /**
- * A way to find an element. Set at least one field. When several are set the
- * engine tries them in a fixed fallback order and reports which one matched.
+ * A way to find an element. Set at least one strategy field. When several
+ * are set the engine tries them in a fixed fallback order, except
+ * role+accessible_name (or role+text), which match together. Matching is
+ * strict: more than one visible match is an ambiguous_locator error
+ * unless `nth` picks one.
  */
 export interface Locator {
   css?: string;
@@ -72,6 +75,18 @@ export interface Locator {
   ref?: string;
   /** Viewport coordinates [x, y]. */
   coordinates?: [number, number];
+  /** Whole-string case-sensitive match for text/accessible_name/label/
+   * placeholder (default: case-insensitive substring). */
+  exact?: boolean;
+  /** Pick the nth match (0-based) instead of erroring on ambiguity. */
+  nth?: number;
+}
+
+/** Compact ARIA snapshot (indented role/name/state text). */
+export interface AriaSnapshot {
+  snapshot: string;
+  nodes: number;
+  truncated: number;
 }
 
 /** Filters for getInteractiveElements. */

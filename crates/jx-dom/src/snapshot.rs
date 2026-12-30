@@ -112,6 +112,29 @@ const SNAPSHOT_JS: &str = r#"
     }
     return text.slice(0, 200);
   };
+  const implicitRoleOf = (el, tag) => {
+    const type = (el.getAttribute('type') || 'text').toLowerCase();
+    if (tag === 'a') return el.hasAttribute('href') ? 'link' : '';
+    if (tag === 'button') return 'button';
+    if (tag === 'input') {
+      if (['submit','button','reset','image'].includes(type)) return 'button';
+      if (type === 'checkbox') return 'checkbox';
+      if (type === 'radio') return 'radio';
+      if (type === 'range') return 'slider';
+      if (type === 'number') return 'spinbutton';
+      if (type === 'search') return 'searchbox';
+      return type === 'hidden' ? '' : 'textbox';
+    }
+    if (tag === 'textarea') return 'textbox';
+    if (tag === 'select') return (el.multiple || el.size > 1) ? 'listbox' : 'combobox';
+    if (/^h[1-6]$/.test(tag)) return 'heading';
+    if (tag === 'img') return 'img';
+    if (tag === 'nav') return 'navigation';
+    if (tag === 'main') return 'main';
+    if (tag === 'dialog') return 'dialog';
+    if (el.isContentEditable) return 'textbox';
+    return '';
+  };
   const classify = (el, tag, role) => {
     const type = (el.getAttribute('type') || '').toLowerCase();
     if (role === 'dialog' || role === 'alertdialog' || tag === 'dialog') return 'dialog';
@@ -158,7 +181,11 @@ const SNAPSHOT_JS: &str = r#"
     }
     seenRefs.add(ref);
     const disabled = el.disabled === true || el.getAttribute('aria-disabled') === 'true';
-    const labelText = el.id ? labelsByFor.get(el.id) : undefined;
+    let labelText = el.id ? labelsByFor.get(el.id) : undefined;
+    if (labelText === undefined) {
+      const wrap = el.closest ? el.closest('label') : null;
+      if (wrap) labelText = (wrap.innerText || wrap.textContent || '').replace(/\s+/g, ' ').trim();
+    }
     // innerText forces layout; read it once and share between fields.
     const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
     if (results.length >= 2000) { truncated += 1; continue; }
@@ -167,7 +194,7 @@ const SNAPSHOT_JS: &str = r#"
       element_type: classify(el, tag, role),
       tag,
       text: text.slice(0, 500) || null,
-      role: role || null,
+      role: role || implicitRoleOf(el, tag) || null,
       accessible_name: accessibleName(el, text, labelText) || null,
       label: labelText === undefined ? null : labelText,
       placeholder: el.getAttribute('placeholder'),
@@ -296,39 +323,171 @@ fn js_str(s: &str) -> JxResult<String> {
     Ok(serde_json::to_string(s)?)
 }
 
-fn strategy_js(strategy: &str, value: &str) -> JxResult<Option<String>> {
+/// Shared in-page helpers for semantic matching: accessible name,
+/// implicit role, label text, visibility. One copy, embedded in every
+/// strategy expression. All page content is read-only data here.
+const LOCATOR_HELPERS_JS: &str = r#"
+  const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const matchText = (hay, want, exact) => {
+    const h = norm(hay), w = norm(want);
+    if (!h || !w) return false;
+    return exact ? h === w : h.toLowerCase().includes(w.toLowerCase());
+  };
+  const labelTextOf = (el) => {
+    if (el.id) {
+      const lab = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+      if (lab) return norm(lab.innerText || lab.textContent);
+    }
+    const wrap = el.closest ? el.closest('label') : null;
+    return wrap ? norm(wrap.innerText || wrap.textContent) : '';
+  };
+  const accName = (el) => {
+    const aria = el.getAttribute('aria-label');
+    if (aria && norm(aria)) return norm(aria);
+    const labelledby = el.getAttribute('aria-labelledby');
+    if (labelledby) {
+      const parts = labelledby.split(/\s+/).map(id => {
+        const t = document.getElementById(id);
+        return t ? norm(t.innerText || t.textContent) : '';
+      }).filter(Boolean);
+      if (parts.length) return parts.join(' ');
+    }
+    const lab = labelTextOf(el);
+    if (lab) return lab;
+    const alt = el.getAttribute('alt');
+    if (alt && norm(alt)) return norm(alt);
+    const tag = el.tagName.toLowerCase();
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    if (tag === 'input' && ['submit','button','reset','image'].includes(type)) {
+      return norm(el.value || el.getAttribute('alt') || '');
+    }
+    if (tag === 'img') return norm(el.getAttribute('title') || '');
+    const text = norm(el.innerText || el.textContent);
+    if (text) return text.slice(0, 500);
+    if (el.placeholder) return norm(el.placeholder);
+    return norm(el.getAttribute('title') || '');
+  };
+  const implicitRole = (el) => {
+    const explicit = (el.getAttribute('role') || '').trim().toLowerCase().split(/\s+/)[0];
+    if (explicit) return explicit;
+    const tag = el.tagName.toLowerCase();
+    const type = (el.getAttribute('type') || 'text').toLowerCase();
+    if (tag === 'a' || tag === 'area') return el.hasAttribute('href') ? 'link' : '';
+    if (tag === 'button') return 'button';
+    if (tag === 'input') {
+      if (['submit','button','reset','image'].includes(type)) return 'button';
+      if (type === 'checkbox') return 'checkbox';
+      if (type === 'radio') return 'radio';
+      if (type === 'range') return 'slider';
+      if (type === 'number') return 'spinbutton';
+      if (type === 'search') return 'searchbox';
+      if (type === 'hidden') return '';
+      return 'textbox';
+    }
+    if (tag === 'textarea') return 'textbox';
+    if (tag === 'select') return (el.multiple || el.size > 1) ? 'listbox' : 'combobox';
+    if (tag === 'option') return 'option';
+    if (/^h[1-6]$/.test(tag)) return 'heading';
+    if (tag === 'img') return (el.getAttribute('alt') === '') ? 'presentation' : 'img';
+    if (tag === 'nav') return 'navigation';
+    if (tag === 'main') return 'main';
+    if (tag === 'header') return 'banner';
+    if (tag === 'footer') return 'contentinfo';
+    if (tag === 'aside') return 'complementary';
+    if (tag === 'form') return 'form';
+    if (tag === 'section') return (el.getAttribute('aria-label') || el.getAttribute('aria-labelledby')) ? 'region' : '';
+    if (tag === 'article') return 'article';
+    if (tag === 'ul' || tag === 'ol') return 'list';
+    if (tag === 'li') return 'listitem';
+    if (tag === 'table') return 'table';
+    if (tag === 'tr') return 'row';
+    if (tag === 'td') return 'cell';
+    if (tag === 'th') return 'columnheader';
+    if (tag === 'dialog') return 'dialog';
+    if (tag === 'progress') return 'progressbar';
+    if (tag === 'hr') return 'separator';
+    if (el.isContentEditable) return 'textbox';
+    return '';
+  };
+  const isVisible = (el) => {
+    if (typeof el.checkVisibility === 'function') {
+      if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+    } else {
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
+      if (parseFloat(cs.opacity || '1') === 0) return false;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  // Bounded scan: a pathological page must not make matching unbounded.
+  const scanAll = () => Array.from(document.querySelectorAll('body *')).slice(0, 20000);
+  const dedupe = (els) => Array.from(new Set(els.filter(el => el && el.nodeType === 1)));
+"#;
+
+/// Build a JS expression evaluating to an array of matching elements
+/// for one strategy. `name` is only used by the combined role+name
+/// strategy. Text-like strategies honour `exact`.
+fn strategy_js(strategy: &str, value: &str, name: Option<&str>, exact: bool) -> JxResult<String> {
     let v = js_str(value)?;
-    let js = match strategy {
-        "css" => format!("document.querySelector({v})"),
+    let exact_js = if exact { "true" } else { "false" };
+    let body = match strategy {
+        "css" => format!("Array.from(document.querySelectorAll({v}))"),
         "xpath" => format!(
-            "document.evaluate({v}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue"
+            "(() => {{ const snap = document.evaluate({v}, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); const out = []; for (let i = 0; i < Math.min(snap.snapshotLength, 1000); i++) out.push(snap.snapshotItem(i)); return out; }})()"
         ),
-        // Exact, whitespace-normalized match; when several ancestors match
-        // (a wrapper's innerText equals its child's), keep the deepest one.
+        // Smallest elements containing the text: a match whose
+        // descendant also matches is dropped (getByText semantics).
         "text" => format!(
-            "(() => {{ const want = {v}.replace(/\\s+/g,' ').trim(); const els = Array.from(document.querySelectorAll('body *')).filter(el => !['SCRIPT','STYLE','TEMPLATE','NOSCRIPT'].includes(el.tagName) && ((el.innerText||'').replace(/\\s+/g,' ').trim()) === want); const deepest = els.filter(el => !els.some(other => other !== el && el.contains(other))); return deepest[0] || null; }})()"
+            "(() => {{ const els = scanAll().filter(el => !['SCRIPT','STYLE','TEMPLATE','NOSCRIPT','HEAD','TITLE','META','LINK'].includes(el.tagName) && matchText(el.innerText || el.textContent, {v}, {exact_js})); return els.filter(el => !els.some(other => other !== el && el.contains(other))); }})()"
         ),
-        "role" => format!(
-            "(() => {{ const want = {v}.toLowerCase(); return Array.from(document.querySelectorAll('[role], body *')).find(el => {{ const r = (el.getAttribute('role') || '').toLowerCase(); if (r === want) return true; const tag = el.tagName.toLowerCase(); return (want === 'button' && tag === 'button') || (want === 'link' && tag === 'a') || (want === 'textbox' && (tag === 'input' || tag === 'textarea')); }}) || null; }})()"
-        ),
+        "role" => {
+            let name_filter = match name {
+                Some(n) => {
+                    let n = js_str(n)?;
+                    format!(" && matchText(accName(el), {n}, {exact_js})")
+                }
+                None => String::new(),
+            };
+            format!(
+                "scanAll().filter(el => implicitRole(el) === {v}.toLowerCase(){name_filter})"
+            )
+        }
         "accessible_name" => format!(
-            "(() => {{ const want = {v}.trim(); const el = document.querySelector('[aria-label]'); const all = Array.from(document.querySelectorAll('body *')); return all.find(e => ((e.getAttribute('aria-label')||'').trim() === want)) || null; }})()"
+            "scanAll().filter(el => implicitRole(el) && matchText(accName(el), {v}, {exact_js}))"
         ),
+        // getByLabel: <label> text (for/wrapping) resolving to its
+        // control, plus aria-label/aria-labelledby on the control.
         "label" => format!(
-            "(() => {{ const want = {v}.trim(); const labels = Array.from(document.querySelectorAll('label')); for (const l of labels) {{ if ((l.innerText||'').trim() === want) {{ if (l.control) return l.control; const forId = l.getAttribute('for'); if (forId) {{ const c = document.getElementById(forId); if (c) return c; }} return l; }} }} return null; }})()"
+            "(() => {{ const out = []; for (const lab of document.querySelectorAll('label')) {{ if (matchText(lab.innerText || lab.textContent, {v}, {exact_js})) {{ const c = lab.control || (lab.htmlFor ? document.getElementById(lab.htmlFor) : null) || lab.querySelector('input,textarea,select,button'); if (c) out.push(c); }} }} for (const el of scanAll()) {{ if (['INPUT','TEXTAREA','SELECT'].includes(el.tagName) || el.isContentEditable) {{ const aria = el.getAttribute('aria-label'); const lb = el.getAttribute('aria-labelledby'); const lbText = lb ? lb.split(/\\s+/).map(id => {{ const t = document.getElementById(id); return t ? norm(t.innerText || t.textContent) : ''; }}).join(' ') : ''; if (matchText(aria, {v}, {exact_js}) || matchText(lbText, {v}, {exact_js})) out.push(el); }} }} return dedupe(out); }})()"
         ),
-        "placeholder" => format!("document.querySelector('[placeholder=' + JSON.stringify({v}) + ']') || Array.from(document.querySelectorAll('[placeholder]')).find(e => e.getAttribute('placeholder') === {v})"),
-        "test_id" => format!("document.querySelector('[data-testid=' + JSON.stringify({v}) + ']') || Array.from(document.querySelectorAll('[data-testid]')).find(e => e.getAttribute('data-testid') === {v})"),
-        "ref" => format!("document.querySelector('[data-jx-ref=' + JSON.stringify({v}) + ']') || Array.from(document.querySelectorAll('[data-jx-ref]')).find(e => e.getAttribute('data-jx-ref') === {v})"),
-        _ => return Ok(None),
+        "placeholder" => format!(
+            "Array.from(document.querySelectorAll('[placeholder]')).filter(el => matchText(el.getAttribute('placeholder'), {v}, {exact_js}))"
+        ),
+        "test_id" => format!(
+            "Array.from(document.querySelectorAll('[data-testid]')).filter(el => el.getAttribute('data-testid') === {v})"
+        ),
+        "ref" => format!(
+            "Array.from(document.querySelectorAll('[data-jx-ref]')).filter(el => el.getAttribute('data-jx-ref') === {v})"
+        ),
+        _ => return Ok("[]".to_string()),
     };
-    Ok(Some(js))
+    Ok(format!(
+        "(() => {{ {LOCATOR_HELPERS_JS} try {{ return dedupe({body}); }} catch (e) {{ return {{ __jx_error: String(e && e.message || e) }}; }} }})()"
+    ))
 }
 
+/// Cap on candidate infos returned per strategy (strict counting uses
+/// the true total; infos are for error messages / picking `nth`).
+const MAX_LOCATOR_CANDIDATES: usize = 100;
+
 /// Try each locator field that is set, in a fixed fallback order:
-/// ref, css, test_id, label, placeholder, role, accessible_name, xpath, text.
-/// Returns the first visible match, or an `ElementNotFound` error that lists
-/// every strategy attempted.
+/// ref, css, test_id, label, placeholder, role(+name), accessible_name,
+/// xpath, text. Matching is strict: a strategy matching more than one
+/// visible element is an `ambiguous_locator` error naming the count,
+/// unless `locator.nth` picks one (0-based, document order). A strategy
+/// with zero visible matches falls through to the next; if none match,
+/// an `ElementNotFound` error lists every strategy attempted.
 pub fn resolve_locator(conn: &mut CdpConnection, locator: &Locator) -> JxResult<LocatorOutcome> {
     resolve_locator_impl(conn, locator, true, None)
 }
@@ -362,85 +521,216 @@ fn resolve_locator_impl(
     if locator.field_count() == 0 {
         return Err(JxError::invalid_argument("empty locator: provide at least one of css, xpath, text, role, accessible_name, label, placeholder, test_id, reference or coordinates"));
     }
-    let mut attempts: Vec<(&str, String)> = Vec::new();
-    for (strategy, field) in [
-        ("ref", locator.reference.as_deref()),
-        ("css", locator.css.as_deref()),
-        ("test_id", locator.test_id.as_deref()),
-        ("label", locator.label.as_deref()),
-        ("placeholder", locator.placeholder.as_deref()),
-        ("role", locator.role.as_deref()),
-        ("accessible_name", locator.accessible_name.as_deref()),
-        ("xpath", locator.xpath.as_deref()),
-        ("text", locator.text.as_deref()),
-    ] {
-        if let Some(value) = field {
-            attempts.push((strategy, value.to_string()));
+    if let Some(nth) = locator.nth {
+        if nth > 10_000 {
+            return Err(JxError::invalid_argument("locator nth must be <= 10000"));
         }
     }
-    for (strategy, value) in &attempts {
-        let Some(js) = strategy_js(strategy, value)? else {
-            continue;
-        };
-        // The matched element is tagged with a unique hit attribute so the
-        // returned selector is unambiguous regardless of the strategy used.
-        // It is also scrolled into view in the same round trip, so the
-        // returned bounding box is click-ready viewport coordinates and the
-        // caller needs no separate scroll evaluate before acting.
+    // (strategy, value, name-for-role)
+    let mut attempts: Vec<(&str, String, Option<String>)> = Vec::new();
+    if let Some(v) = &locator.reference {
+        attempts.push(("ref", v.clone(), None));
+    }
+    if let Some(v) = &locator.css {
+        attempts.push(("css", v.clone(), None));
+    }
+    if let Some(v) = &locator.test_id {
+        attempts.push(("test_id", v.clone(), None));
+    }
+    if let Some(v) = &locator.label {
+        attempts.push(("label", v.clone(), None));
+    }
+    if let Some(v) = &locator.placeholder {
+        attempts.push(("placeholder", v.clone(), None));
+    }
+    if let Some(v) = &locator.role {
+        // role + accessible_name (or text) = getByRole(role, {name}).
+        let name = locator
+            .accessible_name
+            .clone()
+            .or_else(|| locator.text.clone());
+        attempts.push(("role", v.clone(), name));
+    } else if let Some(v) = &locator.accessible_name {
+        attempts.push(("accessible_name", v.clone(), None));
+    }
+    if let Some(v) = &locator.xpath {
+        attempts.push(("xpath", v.clone(), None));
+    }
+    if locator.role.is_none() {
+        if let Some(v) = &locator.text {
+            attempts.push(("text", v.clone(), None));
+        }
+    }
+    let exact = locator.exact.unwrap_or(false);
+    for (strategy, value, name) in &attempts {
+        let js = strategy_js(strategy, value, name.as_deref(), exact)?;
+        // Tag every candidate so the chosen one is addressable, and
+        // report visibility/enabled/name for strict counting.
         let expr = format!(
-            "(() => {{ const el = {js}; if (!el || el.nodeType !== 1) return null; let r = el.getBoundingClientRect(); const cs = getComputedStyle(el); const visible = r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden'; if (visible) {{ el.scrollIntoView({{ block: 'center', inline: 'center' }}); r = el.getBoundingClientRect(); }} const hit = 'h' + Math.random().toString(36).slice(2); el.setAttribute('data-jx-hit', hit); return {{ visible, ref: el.getAttribute('data-jx-ref'), tag: el.tagName.toLowerCase(), text: ((el.innerText||'').replace(/\\s+/g,' ').trim()).slice(0,200), role: el.getAttribute('role'), enabled: !el.disabled, input_type: el.getAttribute('type'), selector: '[data-jx-hit=\"' + hit + '\"]', bbox: {{ x: r.x, y: r.y, width: r.width, height: r.height }} }}; }})()"
+            "(() => {{ const els = {js}; if (!Array.isArray(els)) return els; const total = els.length; const infos = els.slice(0, {MAX_LOCATOR_CANDIDATES}).map((el, i) => {{ const hit = 'h' + Math.random().toString(36).slice(2) + '-' + i; el.setAttribute('data-jx-hit', hit); const r = el.getBoundingClientRect(); return {{ visible: isVisible(el), ref: el.getAttribute('data-jx-ref'), tag: el.tagName.toLowerCase(), text: norm(el.innerText || el.textContent).slice(0, 200), role: implicitRole(el) || null, accessible_name: accName(el) || null, label: labelTextOf(el) || null, placeholder: el.getAttribute('placeholder'), enabled: !el.disabled && el.getAttribute('aria-disabled') !== 'true', input_type: el.getAttribute('type'), selector: '[data-jx-hit=\"' + hit + '\"]', bbox: {{ x: r.x, y: r.y, width: r.width, height: r.height }} }}; }}); return {{ total, infos }}; }})"
         );
+        // isVisible/accName/etc. are defined inside strategy_js's IIFE;
+        // re-define them here by evaluating helpers + body together.
+        let expr = format!("(() => {{ {LOCATOR_HELPERS_JS} try {{ return ({expr})(); }} catch (e) {{ return {{ __jx_error: String(e && e.stack || e) }}; }} }})()");
         let v = evaluate_in(conn, &expr, context_id)?;
-        if v.is_null() {
+        if let Some(err) = v.get("__jx_error").and_then(Value::as_str) {
+            return Err(JxError::invalid_argument(format!(
+                "invalid {strategy} locator {value:?}: {err}"
+            )));
+        }
+        let infos = v
+            .get("infos")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let total = v.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let mut candidates: Vec<&Value> = infos
+            .iter()
+            .filter(|i| {
+                !require_visible || i.get("visible").and_then(Value::as_bool).unwrap_or(false)
+            })
+            .collect();
+        // When infos were capped, visible count beyond the cap is
+        // unknown; treat total as the count for strictness.
+        let match_count = if total > infos.len() {
+            total
+        } else {
+            candidates.len()
+        };
+        if match_count == 0 {
             continue;
         }
-        let visible = v.get("visible").and_then(Value::as_bool).unwrap_or(false);
-        if require_visible && !visible {
-            continue;
-        }
+        let chosen = match locator.nth {
+            Some(nth) => {
+                if nth >= candidates.len() {
+                    return Err(JxError::new(
+                        ErrorKind::ElementNotFound,
+                        format!(
+                            "locator [{}] matched {match_count} element(s) via {strategy}; nth={nth} is out of range",
+                            locator.describe()
+                        ),
+                    ));
+                }
+                candidates.remove(nth)
+            }
+            None => {
+                if match_count > 1 {
+                    let examples: Vec<String> = candidates
+                        .iter()
+                        .take(5)
+                        .map(|c| {
+                            format!(
+                                "<{}> {:?}",
+                                c.get("tag").and_then(Value::as_str).unwrap_or("?"),
+                                c.get("accessible_name")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| c.get("text").and_then(Value::as_str))
+                                    .unwrap_or("")
+                            )
+                        })
+                        .collect();
+                    return Err(JxError::new(
+                        ErrorKind::AmbiguousLocator,
+                        format!(
+                            "strict mode: locator [{}] matched {match_count} elements via {strategy} ({}); refine it or set nth",
+                            locator.describe(),
+                            examples.join(", ")
+                        ),
+                    )
+                    .with_details(serde_json::json!({
+                        "strategy": strategy,
+                        "matches": match_count,
+                    })));
+                }
+                candidates.remove(0)
+            }
+        };
+        let selector = chosen
+            .get("selector")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        // Scroll the chosen element into view and refresh its box so
+        // the returned coordinates are click-ready.
+        let sel = js_str(&selector)?;
+        let refreshed = evaluate_in(
+            conn,
+            &format!(
+                "(() => {{ const el = document.querySelector({sel}); if (!el) return null; el.scrollIntoView({{ block: 'center', inline: 'center' }}); const r = el.getBoundingClientRect(); return {{ x: r.x, y: r.y, width: r.width, height: r.height }}; }})()"
+            ),
+            context_id,
+        )?;
+        let bbox = if refreshed.is_null() {
+            chosen.get("bbox").cloned().unwrap_or(Value::Null)
+        } else {
+            refreshed
+        };
         let element = ElementInfo {
-            reference: v
+            reference: chosen
                 .get("ref")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
             element_type: ElementType::parse(
-                v.get("role").and_then(Value::as_str).unwrap_or("other"),
+                chosen
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("other"),
             ),
-            tag: v
+            tag: chosen
                 .get("tag")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
-            text: v.get("text").and_then(Value::as_str).map(str::to_string),
-            role: v.get("role").and_then(Value::as_str).map(str::to_string),
-            accessible_name: None,
-            label: None,
-            placeholder: None,
+            text: chosen
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            role: chosen
+                .get("role")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            accessible_name: chosen
+                .get("accessible_name")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            label: chosen
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            placeholder: chosen
+                .get("placeholder")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             name_attr: None,
-            input_type: v
+            input_type: chosen
                 .get("input_type")
                 .and_then(Value::as_str)
                 .map(str::to_string),
             href: None,
-            selector: v
-                .get("selector")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            visible,
-            enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-            bounding_box: v.get("bbox").and_then(|b| {
-                Some(BoundingBox {
-                    x: b.get("x")?.as_f64()?,
-                    y: b.get("y")?.as_f64()?,
-                    width: b.get("width")?.as_f64()?,
-                    height: b.get("height")?.as_f64()?,
-                })
+            selector: Some(selector),
+            visible: chosen
+                .get("visible")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            enabled: chosen
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            bounding_box: Some(BoundingBox {
+                x: bbox.get("x").and_then(Value::as_f64).unwrap_or(0.0),
+                y: bbox.get("y").and_then(Value::as_f64).unwrap_or(0.0),
+                width: bbox.get("width").and_then(Value::as_f64).unwrap_or(0.0),
+                height: bbox.get("height").and_then(Value::as_f64).unwrap_or(0.0),
             }),
         };
         return Ok(LocatorOutcome {
             element,
-            strategy: strategy.to_string(),
+            strategy: if name.is_some() {
+                "role+name".to_string()
+            } else {
+                strategy.to_string()
+            },
         });
     }
     Err(JxError::new(
@@ -451,7 +741,7 @@ fn resolve_locator_impl(
             locator.describe(),
             attempts
                 .iter()
-                .map(|(s, _)| *s)
+                .map(|(s, _, _)| *s)
                 .collect::<Vec<_>>()
                 .join(", ")
         ),

@@ -154,9 +154,14 @@ pub struct InteractiveQuery {
     pub limit: Option<usize>,
 }
 
-/// A way to find an element. Exactly one field should be set; the locator
-/// engine reports an error when zero or several are provided, and can try a
-/// fallback chain when asked.
+/// A way to find an element. Set at least one strategy field; when
+/// several are set they are tried in a fixed fallback order, except
+/// `role` combined with `accessible_name` (or `text`), which matches
+/// role AND name together (getByRole semantics). Matching is strict:
+/// more than one visible match is an `ambiguous_locator` error unless
+/// `nth` picks one. `exact` switches text-like strategies (text,
+/// accessible_name, label, placeholder) from case-insensitive
+/// substring to whole-string case-sensitive matching.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Locator {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -181,6 +186,14 @@ pub struct Locator {
     /// Viewport coordinates (only for coordinate clicks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinates: Option<(f64, f64)>,
+    /// Whole-string case-sensitive match for text-like strategies
+    /// (default: case-insensitive substring). Ignored by css/xpath/
+    /// test_id/ref, which are always exact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<bool>,
+    /// Pick the nth match (0-based) instead of erroring on ambiguity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nth: Option<usize>,
 }
 
 impl Locator {
@@ -249,6 +262,12 @@ impl Locator {
         }
         if let Some((x, y)) = &self.coordinates {
             parts.push(format!("coordinates=({x},{y})"));
+        }
+        if self.exact == Some(true) {
+            parts.push("exact=true".to_string());
+        }
+        if let Some(n) = self.nth {
+            parts.push(format!("nth={n}"));
         }
         if parts.is_empty() {
             "empty locator".to_string()

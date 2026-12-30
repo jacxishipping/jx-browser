@@ -35,7 +35,7 @@ finally:
   `upload_files`, `wait_for_selector`, `wait_for_text`, `wait_for_url`,
   `wait_for_load_state`, `list_frames`, `wait_for_frame` (plus `frame_id=` on `click`/`fill`/`text`/`compact_page`), `set_dialog_policy`, `dialogs`, `download`,
   `downloads`, `set_emulation`, `get_emulation`, `cookies`, `set_cookie`, `delete_cookies`,
-  `clear_storage`, `content`, `text`, `accessibility_tree`,
+  `clear_storage`, `content`, `text`, `accessibility_tree`, `aria_snapshot`,
   `interactive_elements`, `links`, `tables`,
   `screenshot`/`element_screenshot`, `pdf` (returns `Pdf(data, mime_type)`), `evaluate` (ADMIN), `network_logs`,
   `console_logs`, `add_route_rule`, `list_route_rules`, `clear_route_rules`,

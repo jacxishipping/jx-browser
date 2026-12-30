@@ -185,7 +185,7 @@ test("permissions: INTERACT can navigate and click, but not inspect network", { 
   try {
     const session = await browser.newSession({ owner: "sdk-interact", permission: "INTERACT" });
     await session.goto(page.url);
-    const clicked = await session.click({ css: "a" });
+    const clicked = await session.click({ css: "a", nth: 0 }); // strict mode: css=a matches 2 links
     assert.ok(clicked.element.selector);
     // Network logs require the NETWORK permission.
     await assert.rejects(
@@ -325,6 +325,13 @@ test("actions, waits, dialogs, downloads, emulation, cookies, routes, page error
     assert.equal(clearedRules.removed, 1);
     await session.click({ css: "#fetch" });
     await session.waitForText("fetch:200:real-api", { selector: "#fetchout" });
+
+    // ARIA snapshot + strict semantic locators.
+    const aria = await session.ariaSnapshot();
+    assert.ok(aria.snapshot.includes('- button "Boom"'), aria.snapshot);
+    assert.ok(aria.nodes > 0);
+    const boom = await session.click({ role: "button", accessible_name: "Boom", exact: true });
+    assert.equal(boom.strategy, "role+name");
 
     // Page errors.
     await session.click({ css: "#boom" });
