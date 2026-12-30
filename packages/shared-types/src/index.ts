@@ -861,3 +861,92 @@ export interface ReloadReport {
   sessions_closed: number;
   requires_restart: string[];
 }
+
+/** What a page-change watch observes. */
+export type WatchKind = "locator" | "text" | "url";
+
+/** Page-change watch specification (browser_start_watch).
+ * Baseline is captured at start; later changes become events.
+ * webhook_url delivery requires the host to be in operator config
+ * watch.webhook_allowed_hosts and is HMAC-SHA256 signed. */
+export interface WatchSpec {
+  kind: WatchKind;
+  locator?: Locator;
+  /** CSS scope (text) or CSS shorthand (locator). */
+  selector?: string;
+  /** kind=text: needle whose presence is watched. */
+  text?: string;
+  /** kind=url: substring or *-glob pattern. */
+  url_pattern?: string;
+  /** Poll interval, 250..=60000 (default 1000). */
+  interval_ms?: number;
+  /** Watch lifetime seconds, 10..=86400 (default 3600). */
+  ttl_seconds?: number;
+  webhook_url?: string;
+  /** Include bounded (500 chars) observed text in events. */
+  include_text?: boolean;
+  tab_id?: string;
+}
+
+export interface WatchWebhookStatus {
+  host: string;
+  deliveries: number;
+  failures: number;
+  last_status: number | null;
+  last_error: string | null;
+}
+
+export interface WatchEvent {
+  type: "page.changed" | "watch.expired" | "watch.error";
+  seq: number;
+  watch_id: string;
+  session_id: string;
+  tab_id: string;
+  kind: WatchKind;
+  at_unix_ms: number;
+  previous_hash?: string;
+  hash: string;
+  previous_state?: Record<string, unknown>;
+  state: Record<string, unknown>;
+  text?: string | null;
+  error?: string | null;
+}
+
+export interface WatchInfo {
+  watch_id: string;
+  session_id: string;
+  tab_id: string;
+  kind: WatchKind;
+  state: "active" | "stopped" | "expired" | "error";
+  interval_ms: number;
+  ttl_seconds: number;
+  include_text: boolean;
+  created_at_unix_ms: number;
+  baseline_hash: string;
+  last_hash: string;
+  last_state: Record<string, unknown>;
+  polls: number;
+  events_dropped: number;
+  next_seq: number;
+  last_error: string | null;
+  webhook: WatchWebhookStatus | null;
+  events?: WatchEvent[];
+}
+
+export interface WatchResult {
+  watch: WatchInfo;
+}
+
+export interface WatchListResult {
+  watches: WatchInfo[];
+  max_active: number;
+}
+
+export interface WaitForChangeResult {
+  watch_id: string;
+  state: WatchInfo["state"];
+  timed_out: boolean;
+  events: WatchEvent[];
+  next_seq: number;
+  events_dropped: number;
+}

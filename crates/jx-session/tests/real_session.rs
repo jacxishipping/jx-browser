@@ -4011,3 +4011,198 @@ fn structured_extraction_schema_errors_shadow_frame_and_caps() {
     drop(s);
     b.shutdown();
 }
+
+#[test]
+fn page_change_watching_events_and_signed_webhook() {
+    let Some(b) = browser("watch") else {
+        return;
+    };
+    let base = serve(&[
+        (
+            "/watch",
+            r#"<!doctype html><html><head><title>Watch</title></head><body>
+        <div id="price">$10</div><div id="status">Out of stock</div>
+        <button id="buy" type="button" onclick="document.getElementById('price').innerText='$12';document.getElementById('status').innerText='In stock'">Buy</button>
+        </body></html>"#,
+        ),
+        ("/done", "<!doctype html><title>Done</title><h1>done</h1>"),
+    ]);
+
+    // Webhook receiver: capture one request, answer 200.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind receiver");
+    let receiver_addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&buf).to_string();
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            let _ = tx.send(String::from_utf8_lossy(&buf).to_string());
+        }
+    });
+
+    std::env::set_var("JX_WATCH_E2E_SECRET", "e2e-webhook-secret-0123456789");
+    let cfg = jx_core::WatchConfig {
+        webhook_allowed_hosts: vec![format!("127.0.0.1:{}", receiver_addr.port())],
+        webhook_secret_env: "JX_WATCH_E2E_SECRET".into(),
+        webhook_timeout_ms: 3000,
+    };
+    let handle = b.new_session("agent-a").expect("session");
+    let mut s = handle.lock().unwrap();
+    s.active().unwrap().goto(&format!("{base}/watch")).unwrap();
+
+    // SSRF-ish webhook destinations are refused before any watch
+    // starts: private without exact allowlist entry, and metadata
+    // even though a receiver is allowlisted.
+    let blocked = s.start_watch(
+        jx_session::watch::WatchSpec::from_json(&serde_json::json!({
+            "kind": "locator", "selector": "#price",
+            "webhook_url": "http://127.0.0.1:9/hook"
+        }))
+        .unwrap(),
+        cfg.clone(),
+    );
+    assert!(blocked.is_err(), "non-allowlisted loopback webhook refused");
+    let metadata = s.start_watch(
+        jx_session::watch::WatchSpec::from_json(&serde_json::json!({
+            "kind": "locator", "selector": "#price",
+            "webhook_url": "http://169.254.169.254/latest/meta-data"
+        }))
+        .unwrap(),
+        jx_core::WatchConfig {
+            webhook_allowed_hosts: vec!["169.254.169.254".into()],
+            ..cfg.clone()
+        },
+    );
+    assert!(metadata.is_err(), "metadata webhook always refused");
+
+    // Locator + text + url watches, one with a signed webhook.
+    let price = s
+        .start_watch(
+            jx_session::watch::WatchSpec::from_json(&serde_json::json!({
+                "kind": "locator", "selector": "#price", "interval_ms": 250,
+                "webhook_url": format!("http://{receiver_addr}/hook?token=receiver-token")
+            }))
+            .unwrap(),
+            cfg.clone(),
+        )
+        .unwrap();
+    let price_id = price["watch"]["watch_id"].as_str().unwrap().to_string();
+    assert_eq!(price["watch"]["state"], "active");
+    // The webhook URL (with its query token) and secret never surface.
+    let price_text = price.to_string();
+    assert!(!price_text.contains("receiver-token"), "{price_text}");
+    assert!(!price_text.contains("e2e-webhook-secret"), "{price_text}");
+
+    let stock = s
+        .start_watch(
+            jx_session::watch::WatchSpec::from_json(&serde_json::json!({
+                "kind": "text", "selector": "#status", "text": "In stock",
+                "interval_ms": 250, "include_text": true
+            }))
+            .unwrap(),
+            cfg.clone(),
+        )
+        .unwrap();
+    let stock_id = stock["watch"]["watch_id"].as_str().unwrap().to_string();
+    let url_watch = s
+        .start_watch(
+            jx_session::watch::WatchSpec::from_json(&serde_json::json!({
+                "kind": "url", "url_pattern": "/done", "interval_ms": 250
+            }))
+            .unwrap(),
+            cfg.clone(),
+        )
+        .unwrap();
+    let url_id = url_watch["watch"]["watch_id"].as_str().unwrap().to_string();
+
+    // DOM mutation via a real click.
+    s.active().unwrap().click(&Locator::css("#buy")).unwrap();
+
+    let price_handle = s.watch_handle(&price_id).unwrap();
+    let changed = price_handle.wait_for_change(0, Duration::from_secs(10));
+    assert_eq!(changed["timed_out"], false, "{changed}");
+    let event = &changed["events"][0];
+    assert_eq!(event["type"], "page.changed");
+    assert_ne!(event["previous_hash"], event["hash"]);
+    assert_eq!(event["state"]["present"], true);
+    // include_text defaults off: no page content in the event.
+    assert!(event.get("text").is_none(), "{event}");
+
+    let stock_handle = s.watch_handle(&stock_id).unwrap();
+    let stock_changed = stock_handle.wait_for_change(0, Duration::from_secs(10));
+    let stock_event = &stock_changed["events"][0];
+    assert_eq!(stock_event["state"]["present"], true, "{stock_changed}");
+    assert_eq!(stock_event["text"], "In stock");
+
+    // Webhook delivery: signed, content-free, verifiable.
+    let request = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("webhook delivered");
+    let (head, body) = request.split_once("\r\n\r\n").expect("http request");
+    assert!(
+        head.starts_with("POST /hook?token=receiver-token"),
+        "{head}"
+    );
+    let signature = head
+        .lines()
+        .find_map(|l| l.strip_prefix("X-JX-Signature: "))
+        .expect("signature header")
+        .trim()
+        .to_string();
+    let expected = format!(
+        "sha256={}",
+        jx_core::hash::hmac_sha256_hex(b"e2e-webhook-secret-0123456789", body.as_bytes())
+    );
+    assert_eq!(signature, expected);
+    assert!(body.contains("\"page.changed\""), "{body}");
+    assert!(!body.contains("$12"), "no page content in webhook: {body}");
+    assert!(!body.contains("e2e-webhook-secret"), "{body}");
+
+    // URL watch fires on navigation.
+    s.active().unwrap().goto(&format!("{base}/done")).unwrap();
+    let url_handle = s.watch_handle(&url_id).unwrap();
+    let url_changed = url_handle.wait_for_change(0, Duration::from_secs(10));
+    let url_event = &url_changed["events"][0];
+    assert_eq!(url_event["state"]["matched"], true, "{url_changed}");
+    assert!(
+        url_event["state"]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/done"),
+        "{url_event}"
+    );
+
+    // List + stop.
+    let listed = s.list_watches();
+    assert_eq!(listed["watches"].as_array().unwrap().len(), 3);
+    let stopped = s.stop_watch(&price_id).unwrap();
+    assert_eq!(stopped["watch"]["state"], "stopped");
+    assert_eq!(stopped["watch"]["webhook"]["deliveries"], 1);
+    std::env::remove_var("JX_WATCH_E2E_SECRET");
+}

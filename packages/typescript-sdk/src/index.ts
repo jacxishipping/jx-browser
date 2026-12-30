@@ -85,6 +85,10 @@ import type {
   WaitForTextOptions,
   WaitOptions,
   WaitResult,
+  WaitForChangeResult,
+  WatchListResult,
+  WatchResult,
+  WatchSpec,
 } from "./types.js";
 
 export type * from "./types.js";
@@ -546,6 +550,35 @@ export class Session {
   /** Takeover state + audit trail (never input content). */
   async takeoverState(): Promise<TakeoverStateResult> {
     return jsonOf(await this.call("browser_get_takeover"));
+  }
+
+
+  /** Start a page-change watch (locator/text/url) on a tab.
+   * Changes become hash events; optional webhook_url POSTs them
+   * HMAC-signed to an operator-allowlisted host. NETWORK. */
+  async startWatch(spec: WatchSpec): Promise<WatchResult> {
+    return jsonOf(await this.call("browser_start_watch", spec));
+  }
+
+  /** Watches on this session with retained change events. */
+  async listWatches(): Promise<WatchListResult> {
+    return jsonOf(await this.call("browser_list_watches"));
+  }
+
+  /** Block until a watch records a change after sinceSeq, ends,
+   * or timeoutMs (default 30000) expires. */
+  async waitForChange(
+    watchId: string,
+    options: { since_seq?: number; timeout_ms?: number } = {},
+  ): Promise<WaitForChangeResult> {
+    return jsonOf(
+      await this.call("browser_wait_for_change", { watch_id: watchId, ...options }),
+    );
+  }
+
+  /** Stop a watch; its events stay readable. NETWORK. */
+  async stopWatch(watchId: string): Promise<WatchResult> {
+    return jsonOf(await this.call("browser_stop_watch", { watch_id: watchId }));
   }
 
   /** Grant/deny/prompt a browser permission (geolocation,

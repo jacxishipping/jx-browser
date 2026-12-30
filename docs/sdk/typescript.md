@@ -41,7 +41,7 @@ await browser.close();
 ## API
 
 - `JXBrowser.launch(options)` / `newSession()` / `listSessions()` / `attach(id)` / `listCheckpoints()` / `restoreCheckpoint(id)` / `deleteCheckpoint(id)` / `close()`
-- `Session`: `goto`, `back`, `forward`, `newPage`, `closePage`, `listTabs`, `focusTab`, `listPopups`, `waitForPopup`, `setPopupPolicy`, `tabEvents`, `setPermission` (ADMIN), `listPermissions`, `resetPermissions` (ADMIN),
+- `Session`: `goto`, `back`, `forward`, `newPage`, `closePage`, `listTabs`, `focusTab`, `listPopups`, `waitForPopup`, `setPopupPolicy`, `tabEvents`, `startWatch`/`listWatches`/`waitForChange`/`stopWatch` (page-change watching; start/stop NETWORK, webhook hosts operator-allowlisted), `setPermission` (ADMIN), `listPermissions`, `resetPermissions` (ADMIN),
   `click`, `doubleClick`, `fill`, `type`, `hover`, `press`, `scroll`,
   `selectOption`, `check`, `uncheck`, `dragAndDrop`, `uploadFiles`,
   `waitForSelector`, `waitForText`, `waitForUrl`, `waitForLoadState`,

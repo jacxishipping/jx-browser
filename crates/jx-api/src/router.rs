@@ -1242,6 +1242,55 @@ impl Api {
                 Ok(Response::json(200, &s.human_input(&event)?))
             }
 
+            // Page-change watches. Start/stop are NETWORK (a watch
+            // polls in the background and may POST signed events to
+            // an operator-allowlisted webhook host); list/wait READ.
+            ["v1", "sessions", id, "watches"] => match req.method.as_str() {
+                "GET" => {
+                    let handle = self.session(id, Operation::GetWatches, &agent)?;
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    Ok(Response::json(200, &s.list_watches()))
+                }
+                "POST" => {
+                    let spec = jx_session::watch::WatchSpec::from_json(&body)?;
+                    let handle = self.session(id, Operation::ManageWatches, &agent)?;
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    let out = s.start_watch(spec, self.browser.watch_config())?;
+                    Ok(Response::json(201, &out))
+                }
+                _ => Ok(method_not_allowed("GET, POST")),
+            },
+
+            ["v1", "sessions", id, "watches", watch_id, "wait"] => {
+                if req.method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let since_seq = body.get("since_seq").and_then(Value::as_u64).unwrap_or(0);
+                let timeout = jx_session::page::wait_timeout(
+                    body.get("timeout_ms").and_then(Value::as_u64),
+                    std::time::Duration::from_secs(30),
+                )?;
+                let handle = self.session(id, Operation::GetWatches, &agent)?;
+                let watch = {
+                    let s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    s.watch_handle(watch_id)?
+                };
+                // No session lock held while waiting.
+                Ok(Response::json(
+                    200,
+                    &watch.wait_for_change(since_seq, timeout),
+                ))
+            }
+
+            ["v1", "sessions", id, "watches", watch_id] => match req.method.as_str() {
+                "DELETE" => {
+                    let handle = self.session(id, Operation::ManageWatches, &agent)?;
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    Ok(Response::json(200, &s.stop_watch(watch_id)?))
+                }
+                _ => Ok(method_not_allowed("DELETE")),
+            },
+
             ["v1", "sessions", id, "click"] => {
                 let loc = parse_locator(&body)?;
                 let frame_id = body

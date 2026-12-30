@@ -34,7 +34,7 @@ real Chromium on Linux (see `CHANGELOG.md`):
 | SSRF / private-network / metadata policy on every request (Fetch interception) | Implemented, unit + integration-tested |
 | Permissions (READ/INTERACT/DOWNLOAD/NETWORK/ADMIN) and ownership | Implemented, integration-tested |
 | Resource controller + background reaper (idle suspension, memory pressure, TTL, concurrency cap, warm pool) | Implemented, unit + integration-tested |
-| MCP server with 81 tools | Implemented, e2e-tested through the shipped binary |
+| MCP server with 85 tools | Implemented, e2e-tested through the shipped binary |
 | REST/WebSocket API service (`jx-browser serve`) | Implemented, e2e-tested against real Chromium |
 | Browserless-compatible raw CDP endpoint (`/cdp`, `/json/version`; opt-in) | Implemented, Puppeteer + Playwright verified |
 | TypeScript SDK `@jx-browser/sdk` | Implemented, e2e-tested against real Chromium |
@@ -53,6 +53,7 @@ real Chromium on Linux (see `CHANGELOG.md`):
 | Request routing rules (fulfill/abort/continue, NETWORK permission) + page-error capture | Implemented, integration-tested; rules compose with the SSRF policy and cannot allowlist private addresses; service-worker/worker requests are intercepted on their own sessions (auto-attach) and get the same policy + rules |
 | Opt-in response-body capture (off by default, NETWORK permission) | Implemented, integration-tested; text/JSON/XML only, per-body cap 64 KiB default / 256 KiB hard, 4 MiB total per page, in network logs + HAR |
 | CDP pipe transport (`"cdp_transport": "pipe"`, `--remote-debugging-pipe`, no DevTools TCP listener) | Implemented, integration-tested; Unix only, opt-in, incompatible with the raw CDP endpoint |
+| Page change watching (locator/text/url, background polling, hash events + wait) with optional HMAC-signed webhooks to operator-allowlisted hosts only (private destinations need an exact allowlist entry, metadata always refused, no redirects, DNS pinned to validated IPs) | Implemented, integration-tested; https delivery via curl pinned with --resolve (no TLS stack in runtime) |
 | Human-in-the-loop takeover: agent requests help (captcha/login/2FA), operator drives the page in the authenticated viewer (mouse/keyboard), marks done, agent resumes; audit without input content; agent cannot self-approve | Implemented, integration-tested |
 | Popups (`target=_blank`/`window.open`) captured with opener, SSRF-intercepted before first navigation, adopted as tabs or auto-closed by policy; tab focus + lifecycle events; browser permissions API (grant/deny/reset per origin, ADMIN) | Implemented, integration-tested |
 | Server hardening: per-principal/per-IP token-bucket rate limits + failed-auth brake (explicit 429 + Retry-After), live token rotation/revocation via config reload (revoked sessions closed), content-free audit log (ring + optional JSONL file), trusted-proxy forwarded-header handling | Implemented, integration-tested; native TLS deliberately not implemented — terminate at a reverse proxy (see docs/deployment) |

@@ -159,6 +159,10 @@ Declarative schema in, typed JSON out — no arbitrary JS (that stays
 | `browser_request_human` | INTERACT | `session_id`, `reason` (`captcha`/`login`/`2fa`/`other`), `message?` (≤500 chars), `timeout_ms?` (≤1800000, default 300000) |
 | `browser_wait_for_human` | READ | `session_id`, `timeout_ms?` (bounds this wait only; returns still-awaiting state) |
 | `browser_get_takeover` | READ | `session_id` (state + audit: who/when/reason/outcome/input count, never content) |
+| `browser_start_watch` | NETWORK | `session_id`, `kind` (`locator`/`text`/`url`), `locator?`/`selector?`, `text?`, `url_pattern?`, `interval_ms?` (250–60000), `ttl_seconds?` (10–86400), `webhook_url?`, `include_text?`, `tab_id?` |
+| `browser_list_watches` | READ | `session_id` (watches + retained events + webhook counters) |
+| `browser_wait_for_change` | READ | `session_id`, `watch_id`, `since_seq?`, `timeout_ms?` (≤120000) |
+| `browser_stop_watch` | NETWORK | `session_id`, `watch_id` |
 | `browser_get_audit_log` | operator | `limit?`, `since_seq?` (content-free audit: who/what/when/outcome) |
 | `browser_reload_config` | operator | live-reload config file: token rotation/revocation, rate limits, trusted proxies, audit, quotas |
 
@@ -187,6 +191,32 @@ human clicks/types on the screencast and marks done;
 `browser_wait_for_human` then returns `done`/`cancelled`/`timeout`.
 There is deliberately no MCP tool to complete a takeover or forward
 human input: an agent must not approve its own request.
+
+Page change watching: `browser_start_watch` captures a baseline
+fingerprint (SHA-256) of a locator's element state/text, a text
+scope/needle presence, or the tab URL, then polls it in the
+background on its own CDP connection (the session lock is never
+held; max 16 active watches per session, 100 retained events per
+watch). Changes become `page.changed` events carrying previous/new
+hashes and state summaries — page content is included only with
+`include_text: true`, bounded to 500 chars; the needle/pattern is
+never returned. `browser_wait_for_change` blocks for the next
+event after `since_seq`; watches end `expired` at their TTL or
+`error` after repeated probe failures (tab closed/browser gone),
+both recorded as events. Polling is interval-based (no
+MutationObserver), so detection latency is up to `interval_ms`.
+With `webhook_url`, each event is POSTed HMAC-SHA256 signed
+(`X-JX-Signature: sha256=...`, plus `X-JX-Event`/`X-JX-Delivery`)
+with bounded retries. Webhooks are operator-gated: the host must
+match config `watch.webhook_allowed_hosts` (`host`, `host:port`,
+or `*.suffix[:port]`), a private/loopback destination additionally
+needs an exact non-wildcard entry, cloud-metadata destinations
+are always refused, redirects are never followed, delivery
+connects to a validated IP (https via curl `--resolve` pinning),
+and the signing secret comes from the env var named by
+`watch.webhook_secret_env` (default `JX_WATCH_WEBHOOK_SECRET`,
+≥16 chars) — never from config, logs, or API responses. The full
+webhook URL is likewise never returned (host only).
 
 Wait timeouts name what was awaited and the last observed state.
 Dialogs are answered the moment they open (never left to freeze the

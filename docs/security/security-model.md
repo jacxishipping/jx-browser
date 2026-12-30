@@ -60,7 +60,8 @@ session permission level is never stored or inherited.
 Never persisted: typed/filled text, dialog prompt text, browser
 permission grants, response-body capture (off after restore),
 human-takeover state (a restored session starts `idle`; a pending
-request does not survive), usage counters (restore starts at zero;
+request does not survive), page-change watches (poll threads and
+webhook destinations die with the session), usage counters (restore starts at zero;
 the quota comes from the restoring caller/global config, never the
 checkpoint), and
 fulfill route bodies/headers (a planted mock can carry test
@@ -108,6 +109,37 @@ watching agent-owned sessions. With no API token configured
 (loopback only), any local process is the operator — set
 `JX_API_TOKEN` wherever takeover is used. This is a human solving
 their own challenge in their own session, not anti-detection.
+
+## Page-change watch webhooks
+
+A watch polls a locator/text/URL condition in the background and
+may POST change events to a webhook. That is an egress surface a
+prompt-injected agent would love to aim at internal services, so
+it is operator-gated: start/stop requires NETWORK permission, the
+destination host must match `watch.webhook_allowed_hosts` in
+config (empty by default = webhooks disabled), a destination
+resolving to a private/loopback address additionally requires an
+exact non-wildcard allowlist entry, and cloud-metadata hosts/IPs
+are refused even when allowlisted. Every resolved address is
+validated and delivery connects to a validated IP directly
+(https shells out to curl with `--resolve` pinning and hostname
+certificate verification; there is no TLS stack in the runtime),
+so DNS rebinding between check and connect cannot move the
+destination. Redirects are never followed, userinfo/fragments
+are refused, and delivery is bounded (attempts, timeout, payload
+is the event JSON). Payloads are HMAC-SHA256 signed
+(`X-JX-Signature`) with a secret read at delivery time from the
+env var named by `watch.webhook_secret_env`; the secret, the full
+webhook URL (query tokens), the watch needle/pattern, and page
+content (unless `include_text` was explicitly set, then ≤500
+chars) never appear in logs, events, or API responses. Receivers
+should verify the signature and the payload timestamp before
+acting. Residuals: an allowlisted exact private entry is a
+deliberate operator decision to reach that service; http
+receivers get integrity/authenticity from the signature but no
+confidentiality — use https or a trusted network, and do not put
+credentials in webhook URL queries (https delivery passes the URL
+to curl as an argument, visible in the process list).
 
 ## Network policy
 

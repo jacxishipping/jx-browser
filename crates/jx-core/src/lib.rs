@@ -10,11 +10,11 @@ pub mod types;
 
 pub use config::{
     ApiTokenConfig, AuditConfig, BrowserConfig, CdpTransport, NetworkPolicy, OptimizationConfig,
-    RateLimitConfig,
+    RateLimitConfig, WatchConfig,
 };
 pub use error::{ErrorKind, JxError, JxResult};
 pub use hardening::{AuditEntry, AuditLog, IpNet, LiveAuth, RateLimiter, ReloadReport};
-pub use ids::{CheckpointId, IdGen, SessionId, TabId};
+pub use ids::{CheckpointId, IdGen, SessionId, TabId, WatchId};
 pub use types::{
     BoundingBox, BrowserMode, DownloadPolicy, ElementInfo, ElementType, InteractiveQuery,
     LaunchOptions, Locator, NetworkEvent, PdfOptions, Permission, ScreenshotFormat,

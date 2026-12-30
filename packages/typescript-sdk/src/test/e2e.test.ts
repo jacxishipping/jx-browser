@@ -509,6 +509,24 @@ test("actions, waits, dialogs, downloads, emulation, cookies, routes, page error
     assert.equal((await session.waitForHuman(50)).takeover.status, "awaiting_human");
     assert.equal((await session.waitForHuman()).takeover.status, "timeout");
     assert.equal((await session.takeoverState()).audit.length, 1);
+    // Page-change watch: baseline, mutation event, list, stop.
+    const watch = (await session.startWatch({
+      kind: "locator",
+      selector: "#dblout",
+      interval_ms: 250,
+    })).watch;
+    assert.equal(watch.state, "active");
+    await session.doubleClick({ css: "#dbl" });
+    const changed = await session.waitForChange(watch.watch_id, { timeout_ms: 10000 });
+    assert.equal(changed.timed_out, false);
+    const changeEvent = changed.events[0];
+    assert.ok(changeEvent);
+    assert.equal(changeEvent.type, "page.changed");
+    assert.notEqual(changeEvent.previous_hash, changeEvent.hash);
+    assert.equal(changeEvent.text, undefined);
+    const watchListed = await session.listWatches();
+    assert.ok(watchListed.watches.some((w) => w.watch_id === watch.watch_id));
+    assert.equal((await session.stopWatch(watch.watch_id)).watch.state, "stopped");
     // Audit log + live config reload (operator surface).
     const audit = await browser.auditLog(1000);
     assert.ok(audit.entries.some((e) => e.action === "browser_navigate" && e.surface === "mcp"));

@@ -72,6 +72,7 @@ macro_rules! id_type {
 id_type!(SessionId, "ses");
 id_type!(TabId, "tab");
 id_type!(CheckpointId, "chk");
+id_type!(WatchId, "watch");
 
 /// Generates ids; kept as a type so tests can swap it later.
 #[derive(Debug, Default, Clone)]

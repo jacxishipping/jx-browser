@@ -233,6 +233,10 @@ pub struct Session {
     /// Human-in-the-loop takeover state (shared so waiting does not
     /// hold the session lock; see `crate::takeover`).
     pub takeover: std::sync::Arc<crate::takeover::Takeover>,
+    /// Page-change watches on this session (bounded; see
+    /// `crate::watch`). Poll threads own their own CDP
+    /// connections and never hold this session's lock.
+    pub watches: Vec<std::sync::Arc<crate::watch::Watch>>,
 }
 
 /// Maximum tabs per session. Each tab is a renderer; uncapped tab
@@ -339,6 +343,7 @@ impl Session {
             },
             retired_network: Default::default(),
             takeover: Default::default(),
+            watches: Vec::new(),
         };
         session.new_page_with(&opts)?;
         session.start_tab_watcher();
@@ -438,6 +443,7 @@ impl Session {
             },
             retired_network: Default::default(),
             takeover: Default::default(),
+            watches: Vec::new(),
         };
         session.attach_target(&opts, &target_id)?;
         session.start_tab_watcher();
@@ -931,6 +937,12 @@ impl Session {
     /// On platforms without process suspension this is a no-op that does
     /// not claim the session is suspended.
     pub fn suspend(&mut self) -> JxResult<()> {
+        // An active page-change watch is polling this browser;
+        // SIGSTOP would freeze the probe (and the page) until the
+        // watch errored out. Watching counts as activity.
+        if self.watches.iter().any(|w| w.is_active()) {
+            return Ok(());
+        }
         if self.suspended || self.process.is_shared() {
             // SIGSTOP would freeze every context in the shared process.
             return Ok(());
@@ -968,7 +980,13 @@ impl Session {
         let rss = self.process.metrics().map(|m| m.rss_mb()).unwrap_or(0.0);
         ResourceUsage {
             rss_mb: rss,
-            idle: self.last_activity.elapsed(),
+            // Active watches are background activity: the session
+            // is not idle while one is polling.
+            idle: if self.watches.iter().any(|w| w.is_active()) {
+                Duration::ZERO
+            } else {
+                self.last_activity.elapsed()
+            },
             suspended: self.suspended,
         }
     }
@@ -1009,7 +1027,7 @@ impl Session {
         // never counted or quota-blocked: an agent that exhausted
         // its quota must still be able to wait for its human.
         // (RequestHuman itself is a counted INTERACT action.)
-        if matches!(op, GetStatus | ManageSession | GetTakeover) {
+        if matches!(op, GetStatus | ManageSession | GetTakeover | GetWatches) {
             return Ok(());
         }
         let quota = self.counters.quota;
@@ -1268,6 +1286,9 @@ impl Session {
         // A stopped (suspended) process cannot act on SIGTERM; resume the
         // group first so shutdown is graceful instead of grace+SIGKILL.
         let _ = self.resume();
+        for watch in &self.watches {
+            watch.stop();
+        }
         self.stop_tab_watcher();
         for p in &mut self.pages {
             p.conn.close();

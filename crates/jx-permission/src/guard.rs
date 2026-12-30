@@ -27,6 +27,8 @@ pub enum Operation {
     GetPermissions,
     /// Read takeover state / wait for the human (no page access).
     GetTakeover,
+    /// List page-change watches / wait for a change event.
+    GetWatches,
     // INTERACT
     Navigate,
     Click,
@@ -60,6 +62,11 @@ pub enum Operation {
     ManageCookies,
     /// Recording export carries URLs/locators like the trace bundle.
     ExportRecording,
+    /// Start/stop a page-change watch. NETWORK: a watch polls in
+    /// the background and may POST signed change events to an
+    /// operator-allowlisted webhook host (egress), so it sits with
+    /// the other network-surface operations, not READ.
+    ManageWatches,
     // ADMIN
     /// Arbitrary JavaScript in the page: full page control (read
     /// non-HttpOnly cookies/storage, act as the logged-in user), so
@@ -101,13 +108,14 @@ impl Operation {
             | GetPopups
             | GetTabEvents
             | GetPermissions
-            | GetTakeover => Permission::Read,
+            | GetTakeover
+            | GetWatches => Permission::Read,
             Navigate | Click | Type | Fill | Press | Hover | Scroll | SelectOption | Check
             | DragAndDrop | SetDialogPolicy | SetPopupPolicy | Emulate | Replay | RequestHuman => {
                 Permission::Interact
             }
             Download | UploadFile => Permission::Download,
-            GetNetworkLogs | InterceptNetwork | ManageCookies | ExportRecording => {
+            GetNetworkLogs | InterceptNetwork | ManageCookies | ExportRecording | ManageWatches => {
                 Permission::Network
             }
             Evaluate
@@ -138,6 +146,7 @@ impl Operation {
             GetTabEvents => "get_tab_events",
             GetPermissions => "get_permissions",
             GetTakeover => "get_takeover",
+            GetWatches => "get_watches",
             Navigate => "navigate",
             Click => "click",
             Type => "type",
@@ -159,6 +168,7 @@ impl Operation {
             InterceptNetwork => "intercept_network",
             ManageCookies => "manage_cookies",
             ExportRecording => "export_recording",
+            ManageWatches => "manage_watches",
             Evaluate => "evaluate",
             ManageBrowserPermissions => "manage_browser_permissions",
             HumanInput => "human_input",

@@ -286,6 +286,57 @@ impl Default for AuditConfig {
     }
 }
 
+/// Page change watching + webhook delivery.
+///
+/// Watches poll a locator/text/URL condition in the background and
+/// record change events (hashes, never page content unless the
+/// caller explicitly opted into bounded text). Webhook delivery is
+/// an egress surface, so it is operator-gated twice over: the
+/// destination host must match `webhook_allowed_hosts`, and payloads
+/// are HMAC-SHA256 signed with a secret read from the environment
+/// variable named by `webhook_secret_env` (the secret itself never
+/// lives in config, logs, or API responses). With no allowlist
+/// entries, webhook watches are refused outright.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchConfig {
+    /// Hosts a watch webhook may POST to. Entries are `host`,
+    /// `host:port`, `*.example.com`, or `*.example.com:port`
+    /// (wildcard matches subdomains, not the apex). An exact entry
+    /// is also the explicit opt-in that lets a destination resolve
+    /// to a private/loopback address (e.g. `"127.0.0.1:8123"` for a
+    /// local receiver); wildcard entries never waive the
+    /// private-address block, and cloud metadata destinations are
+    /// always refused. Empty (default) = webhooks disabled.
+    #[serde(default)]
+    pub webhook_allowed_hosts: Vec<String>,
+    /// Environment variable holding the webhook HMAC secret
+    /// (at least 16 chars when a webhook watch starts). Read at
+    /// delivery time, so rotating the variable rotates signing.
+    #[serde(default = "default_webhook_secret_env")]
+    pub webhook_secret_env: String,
+    /// Per-attempt webhook delivery timeout. Default 5000 ms.
+    #[serde(default = "default_webhook_timeout_ms")]
+    pub webhook_timeout_ms: u64,
+}
+
+fn default_webhook_secret_env() -> String {
+    "JX_WATCH_WEBHOOK_SECRET".into()
+}
+fn default_webhook_timeout_ms() -> u64 {
+    5000
+}
+
+impl Default for WatchConfig {
+    fn default() -> Self {
+        Self {
+            webhook_allowed_hosts: Vec::new(),
+            webhook_secret_env: default_webhook_secret_env(),
+            webhook_timeout_ms: default_webhook_timeout_ms(),
+        }
+    }
+}
+
 /// How JX Browser talks CDP to Chromium.
 ///
 /// `tcp` (default): Chromium listens on an unauthenticated loopback
@@ -391,6 +442,9 @@ pub struct BrowserConfig {
     /// (non-proxy) requests are unaffected. Default false.
     #[serde(default)]
     pub require_forwarded_https: bool,
+    /// Page change watching + webhook allowlist/signing.
+    #[serde(default)]
+    pub watch: WatchConfig,
 }
 
 impl Default for BrowserConfig {
@@ -413,8 +467,55 @@ impl Default for BrowserConfig {
             audit: AuditConfig::default(),
             trusted_proxies: Vec::new(),
             require_forwarded_https: false,
+            watch: WatchConfig::default(),
         }
     }
+}
+
+/// One `watch.webhook_allowed_hosts` entry: `host`, `host:port`,
+/// `*.suffix`, or `*.suffix:port`. Hosts are bare names or IP
+/// literals (IPv6 in brackets, e.g. `[::1]:8123`).
+fn valid_webhook_host_entry(entry: &str) -> bool {
+    let entry = entry.trim();
+    if entry.is_empty() || entry.len() > 320 || entry.contains(char::is_whitespace) {
+        return false;
+    }
+    let (host, port) = if let Some(rest) = entry.strip_prefix('[') {
+        let Some((ip, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        match tail.strip_prefix(':') {
+            Some(p) => (ip, Some(p)),
+            None if tail.is_empty() => (ip, None),
+            None => return false,
+        }
+    } else {
+        match entry.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') => (h, Some(p)),
+            _ => (entry, None),
+        }
+    };
+    if let Some(p) = port {
+        if p.parse::<u16>().map(|n| n == 0).unwrap_or(true) {
+            return false;
+        }
+    }
+    let host = host.strip_prefix("*.").unwrap_or(host);
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || host.contains('/')
+        || host.contains('@')
+        || host.contains('*')
+    {
+        return false;
+    }
+    host.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
 }
 
 impl ApiTokenConfig {
@@ -670,6 +771,33 @@ impl BrowserConfig {
                 ));
             }
         }
+
+        if self.watch.webhook_allowed_hosts.len() > 64 {
+            return Err("watch.webhook_allowed_hosts must list at most 64 entries".into());
+        }
+        for entry in &self.watch.webhook_allowed_hosts {
+            if !valid_webhook_host_entry(entry) {
+                return Err(format!(
+                    "invalid watch.webhook_allowed_hosts entry {entry:?}: use \"host\", \"host:port\", \"*.example.com\" or \"*.example.com:port\""
+                ));
+            }
+        }
+        if self.watch.webhook_secret_env.is_empty()
+            || self.watch.webhook_secret_env.len() > 128
+            || !self
+                .watch
+                .webhook_secret_env
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(
+                "watch.webhook_secret_env must be an environment variable name (letters, digits, underscore)"
+                    .into(),
+            );
+        }
+        if self.watch.webhook_timeout_ms == 0 || self.watch.webhook_timeout_ms > 30_000 {
+            return Err("watch.webhook_timeout_ms must be between 1 and 30000".into());
+        }
         // extra_args is operator-supplied, but these switches would silently
         // undo the runtime's isolation guarantees (unauthenticated CDP on
         // the LAN, another user's real profile, web security off). The
@@ -788,6 +916,28 @@ mod tests {
         );
         let parsed = BrowserConfig::from_json(&ok).unwrap();
         assert_eq!(parsed.api_tokens[0].rate_limit_burst, Some(5));
+    }
+
+    #[test]
+    fn watch_config_validates() {
+        let c = BrowserConfig::default();
+        assert!(c.watch.webhook_allowed_hosts.is_empty());
+        assert_eq!(c.watch.webhook_secret_env, "JX_WATCH_WEBHOOK_SECRET");
+        assert!(BrowserConfig::from_json(
+            r#"{"watch":{"webhook_allowed_hosts":["hooks.example.com","*.example.com:8443","127.0.0.1:8123","[::1]:8123"]}}"#
+        )
+        .is_ok());
+        for bad in [
+            r#"{"watch":{"webhook_allowed_hosts":["https://hooks.example.com"]}}"#,
+            r#"{"watch":{"webhook_allowed_hosts":["hooks.example.com:0"]}}"#,
+            r#"{"watch":{"webhook_allowed_hosts":["*."]}}"#,
+            r#"{"watch":{"webhook_allowed_hosts":["user@hooks.example.com"]}}"#,
+            r#"{"watch":{"webhook_secret_env":"not a name"}}"#,
+            r#"{"watch":{"webhook_timeout_ms":0}}"#,
+            r#"{"watch":{"webhook_timeout_ms":99999}}"#,
+        ] {
+            assert!(BrowserConfig::from_json(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
