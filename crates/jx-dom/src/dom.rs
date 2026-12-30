@@ -16,10 +16,23 @@ pub struct QueryResult {
 /// Evaluate `expression` in the page and return its value by value.
 /// Throws when the page threw or the expression returned a promise-less error.
 pub fn evaluate(conn: &mut CdpConnection, expression: &str) -> JxResult<Value> {
-    let result = conn.call(
-        "Runtime.evaluate",
-        json!({ "expression": expression, "returnByValue": true, "awaitPromise": true }),
-    )?;
+    evaluate_in(conn, expression, None)
+}
+
+/// Evaluate in a specific execution context (an iframe's isolated
+/// world, see `Page::frame_context` in jx-session). `None` is the
+/// main frame's default context.
+pub fn evaluate_in(
+    conn: &mut CdpConnection,
+    expression: &str,
+    context_id: Option<i64>,
+) -> JxResult<Value> {
+    let mut params =
+        json!({ "expression": expression, "returnByValue": true, "awaitPromise": true });
+    if let Some(id) = context_id {
+        params["contextId"] = json!(id);
+    }
+    let result = conn.call("Runtime.evaluate", params)?;
     if let Some(exc) = result.get("exceptionDetails") {
         return Err(JxError::new(
             ErrorKind::Protocol,
@@ -62,6 +75,15 @@ pub fn get_html(conn: &mut CdpConnection, selector: Option<&str>) -> JxResult<St
 /// Visible text of the document body (or of `selector`), using
 /// `innerText` so hidden elements are excluded.
 pub fn get_text(conn: &mut CdpConnection, selector: Option<&str>) -> JxResult<String> {
+    get_text_in(conn, selector, None)
+}
+
+/// Visible text inside a frame execution context.
+pub fn get_text_in(
+    conn: &mut CdpConnection,
+    selector: Option<&str>,
+    context_id: Option<i64>,
+) -> JxResult<String> {
     let expr = match selector {
         Some(sel) => format!(
             "(() => {{ const el = document.querySelector({sel}); return el ? (el.innerText || '') : null; }})()",
@@ -69,7 +91,7 @@ pub fn get_text(conn: &mut CdpConnection, selector: Option<&str>) -> JxResult<St
         ),
         None => "(document.body ? document.body.innerText : '')".to_string(),
     };
-    let v = evaluate(conn, &expr)?;
+    let v = evaluate_in(conn, &expr, context_id)?;
     match v {
         Value::String(s) => Ok(s),
         Value::Null => Err(JxError::new(

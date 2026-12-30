@@ -23,6 +23,7 @@ for screenshots. Tool failures set `isError: true` and the text starts with
 | `browser_new_tab` | INTERACT | `session_id` |
 | `browser_close_tab` | INTERACT | `session_id`, `tab_id` |
 | `browser_list_tabs` | READ | `session_id` |
+| `browser_list_frames` | READ | `session_id` (main + iframes: id, parent_id, name, redacted url, main, depth) |
 
 ### Navigation and interaction
 
@@ -30,9 +31,9 @@ for screenshots. Tool failures set `isError: true` and the text starts with
 |---|---|---|
 | `browser_navigate` | INTERACT | `session_id`, `url` |
 | `browser_back` / `browser_forward` | INTERACT | `session_id` |
-| `browser_click` | INTERACT | `session_id`, `locator` |
+| `browser_click` | INTERACT | `session_id`, `locator`, `frame_id?` (click inside that iframe) |
 | `browser_type` | INTERACT | `session_id`, `locator`, `text` |
-| `browser_fill` | INTERACT | `session_id`, `locator`, `text` |
+| `browser_fill` | INTERACT | `session_id`, `locator`, `text`, `frame_id?` |
 | `browser_scroll` | INTERACT | `session_id`, `selector?`, `dx?`, `dy?` |
 | `browser_press_key` | INTERACT | `session_id`, `key` |
 | `browser_hover` | INTERACT | `session_id`, `locator` |
@@ -47,10 +48,10 @@ for screenshots. Tool failures set `isError: true` and the text starts with
 | Tool | Permission | Arguments |
 |---|---|---|
 | `browser_get_dom` | READ | `session_id`, `selector?` |
-| `browser_get_compact_page` | READ | `session_id` (compact agent representation with actionable refs) |
+| `browser_get_compact_page` | READ | `session_id`, `frame_id?` (compact representation with actionable refs; `since` diffs are main-frame only) |
 | `browser_get_accessibility_tree` | READ | `session_id` |
-| `browser_get_interactive_elements` | READ | `session_id`, `element_type?`, `text?`, `visible_only?`, `limit?` |
-| `browser_extract_text` | READ | `session_id`, `selector?` |
+| `browser_get_interactive_elements` | READ | `session_id`, `element_type?`, `text?`, `visible_only?`, `limit?`, `frame_id?` |
+| `browser_extract_text` | READ | `session_id`, `selector?`, `frame_id?` |
 | `browser_extract_links` | READ | `session_id` |
 | `browser_extract_tables` | READ | `session_id` |
 | `browser_get_console_logs` | READ | `session_id` |
@@ -64,9 +65,19 @@ for screenshots. Tool failures set `isError: true` and the text starts with
 | `browser_wait_for_text` | READ | `session_id`, `text`, `selector?`, `case_sensitive?`, `timeout_ms?` |
 | `browser_wait_for_url` | READ | `session_id`, `pattern` (substring, or `*`-glob over the whole URL), `timeout_ms?` |
 | `browser_wait_for_load_state` | READ | `session_id`, `state?` (`domcontentloaded`/`load`/`networkidle`), `timeout_ms?` |
+| `browser_wait_for_frame` | READ | `session_id`, `frame_id?`, `url_pattern?` (substring or `*`-glob over the redacted URL), `timeout_ms?` |
 | `browser_set_dialog_policy` | INTERACT | `session_id`, `policy` (`accept`/`dismiss`, default dismiss), `prompt_text?` |
 | `browser_get_dialogs` | READ | `session_id` |
 | `browser_list_downloads` | DOWNLOAD | `session_id` |
+
+Frames: list them with `browser_list_frames`, then pass `frame_id`
+to click/fill/compact/interactive-elements/extract-text to work
+inside an iframe (same- or cross-origin). Frame work runs in an
+isolated world sharing the frame's DOM; clicks use real mouse events
+at main-viewport coordinates. Frame ids change when a frame
+navigates or is removed — re-list then. An unknown `frame_id` is an
+explicit error, never a silent main-frame fallback. Frame requests
+still pass the SSRF Fetch policy like any other request.
 
 Wait timeouts name what was awaited and the last observed state.
 Dialogs are answered the moment they open (never left to freeze the

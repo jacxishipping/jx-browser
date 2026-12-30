@@ -79,6 +79,8 @@ export interface InteractiveQuery {
   text?: string;
   visible_only?: boolean;
   limit?: number;
+  /** List elements inside this frame instead of the main frame. */
+  frame_id?: string;
 }
 
 /** A resolved element plus the strategy that matched it. */
@@ -170,6 +172,33 @@ export interface WaitResult {
   ready_state?: string;
   inflight?: number;
   idle_ms?: number;
+  frame?: FrameInfo;
+}
+
+/** One frame (main frame or iframe) of the active tab. */
+export interface FrameInfo {
+  /** CDP frame id; pass as frame_id to act/read inside this frame.
+   * Changes when the frame navigates or is removed — re-list then. */
+  id: string;
+  parent_id: string | null;
+  name: string;
+  /** Redacted URL. */
+  url: string;
+  main: boolean;
+  depth: number;
+}
+
+export interface FramesResult {
+  frames: FrameInfo[];
+  /** Frames past the listing cap that were not returned. */
+  truncated: number;
+}
+
+export interface WaitForFrameOptions {
+  frame_id?: string;
+  /** Substring, or `*`-glob; matched against the redacted URL. */
+  url_pattern?: string;
+  timeout_ms?: number;
 }
 
 export interface WaitForSelectorOptions {

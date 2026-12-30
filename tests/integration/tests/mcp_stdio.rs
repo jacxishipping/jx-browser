@@ -176,7 +176,7 @@ fn mcp_stdio_end_to_end() {
     // first is allowlisted (via the config file the MCP server now honors);
     // the second stays blocked by the default private-address policy.
     let allowed_url = serve(
-        "<!doctype html><html><head><title>MCP E2E</title></head><body><h1>MCP E2E</h1><button id='b' onclick=\"document.title='Pressed'\">Press</button><a href='/more'>More</a><input id='up' type='file' style='display:none'><input id='cb' type='checkbox'><select id='sel'><option value='a'>Alpha</option><option value='b'>Beta</option></select><div id='src' draggable='true' style='width:100px;height:50px;position:absolute;left:20px;top:220px;background:#cde'>drag</div><div id='dst' style='width:140px;height:70px;position:absolute;left:300px;top:220px;background:#dec'>drop</div><script>document.getElementById('up').addEventListener('change',e=>{document.title='up:'+e.target.files[0].name});document.getElementById('b').addEventListener('dblclick',()=>{document.title='Doubled'});const d=document.getElementById('dst');d.addEventListener('dragover',e=>e.preventDefault());d.addEventListener('drop',e=>{e.preventDefault();document.title='Dropped'});</script></body></html>",
+        "<!doctype html><html><head><title>MCP E2E</title></head><body><h1>MCP E2E</h1><button id='b' onclick=\"document.title='Pressed'\">Press</button><a href='/more'>More</a><iframe name='kid' width='300' height='120' srcdoc='&lt;p&gt;kid-content&lt;/p&gt;&lt;input id=&quot;kn&quot;&gt;&lt;button id=&quot;kb&quot; onclick=&quot;document.getElementById(&apos;ko&apos;).innerText=&apos;kid:&apos;+document.getElementById(&apos;kn&apos;).value&quot;&gt;Kid Go&lt;/button&gt;&lt;div id=&quot;ko&quot;&gt;&lt;/div&gt;'></iframe><input id='up' type='file' style='display:none'><input id='cb' type='checkbox'><select id='sel'><option value='a'>Alpha</option><option value='b'>Beta</option></select><div id='src' draggable='true' style='width:100px;height:50px;position:absolute;left:20px;top:220px;background:#cde'>drag</div><div id='dst' style='width:140px;height:70px;position:absolute;left:300px;top:220px;background:#dec'>drop</div><script>document.getElementById('up').addEventListener('change',e=>{document.title='up:'+e.target.files[0].name});document.getElementById('b').addEventListener('dblclick',()=>{document.title='Doubled'});const d=document.getElementById('dst');d.addEventListener('dragover',e=>e.preventDefault());d.addEventListener('drop',e=>{e.preventDefault();document.title='Dropped'});</script></body></html>",
     );
     let blocked_url = serve("<!doctype html><title>Blocked</title><h1>Blocked</h1>");
     let config =
@@ -216,6 +216,8 @@ fn mcp_stdio_end_to_end() {
         "browser_uncheck",
         "browser_upload_files",
         "browser_drag_and_drop",
+        "browser_list_frames",
+        "browser_wait_for_frame",
     ] {
         assert!(names.contains(&required), "missing {required}");
     }
@@ -305,6 +307,43 @@ fn mcp_stdio_end_to_end() {
         assert!(!is_error, "{tool} failed: {content:?}");
     }
     let _ = std::fs::remove_file(&upload);
+
+    // Frames: list, wait, fill + click inside the srcdoc iframe.
+    let (content, is_error) = mcp.call_tool(
+        "browser_wait_for_frame",
+        json!({ "session_id": session_id, "url_pattern": "srcdoc" }),
+    );
+    assert!(!is_error, "wait_for_frame failed: {content:?}");
+    let (content, is_error) =
+        mcp.call_tool("browser_list_frames", json!({ "session_id": session_id }));
+    assert!(!is_error, "list_frames failed: {content:?}");
+    let listing: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    let kid = listing["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "kid")
+        .expect("kid frame listed")
+        .clone();
+    let kid_id = kid["id"].as_str().unwrap().to_string();
+    let (content, is_error) = mcp.call_tool(
+        "browser_fill",
+        json!({ "session_id": session_id, "frame_id": kid_id,
+                "locator": { "css": "#kn" }, "text": "mcp" }),
+    );
+    assert!(!is_error, "frame fill failed: {content:?}");
+    let (content, is_error) = mcp.call_tool(
+        "browser_click",
+        json!({ "session_id": session_id, "frame_id": kid_id,
+                "locator": { "css": "#kb" } }),
+    );
+    assert!(!is_error, "frame click failed: {content:?}");
+    let (content, is_error) = mcp.call_tool(
+        "browser_extract_text",
+        json!({ "session_id": session_id, "frame_id": kid_id, "selector": "#ko" }),
+    );
+    assert!(!is_error, "frame text failed: {content:?}");
+    assert_eq!(content[0]["text"], "kid:mcp");
 
     // Close.
     let (_, is_error) = mcp.call_tool("browser_close", json!({ "session_id": session_id }));

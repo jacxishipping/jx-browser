@@ -35,6 +35,7 @@ import type {
   ElementInfo,
   EmulationOptions,
   EmulationState,
+  FramesResult,
   InteractiveQuery,
   LoadState,
   Locator,
@@ -49,6 +50,7 @@ import type {
   TabInfo,
   UploadOutcome,
   WaitForSelectorOptions,
+  WaitForFrameOptions,
   WaitForTextOptions,
   WaitOptions,
   WaitResult,
@@ -393,15 +395,26 @@ export class Session {
 
   // ----- Interaction -----
 
-  async click(locator: Locator): Promise<LocatorOutcome> {
+  /** Frames of the active tab (main + iframes). Pass a frame id as
+   * frame_id to click/fill/text/compactPage/interactiveElements. */
+  async listFrames(): Promise<FramesResult> {
+    return jsonOf(await this.call("browser_list_frames"));
+  }
+
+  /** Wait for a frame to exist and finish loading. */
+  async waitForFrame(options: WaitForFrameOptions = {}): Promise<WaitResult> {
+    return jsonOf(await this.call("browser_wait_for_frame", options));
+  }
+
+  async click(locator: Locator, options: { frame_id?: string } = {}): Promise<LocatorOutcome> {
     const r = jsonOf<{ clicked: ElementInfo; strategy: string }>(
-      await this.call("browser_click", { locator }),
+      await this.call("browser_click", { locator, ...options }),
     );
     return { element: r.clicked, strategy: r.strategy };
   }
 
-  async fill(locator: Locator, text: string): Promise<LocatorOutcome> {
-    const r = jsonOf<{ element: ElementInfo }>(await this.call("browser_fill", { locator, text }));
+  async fill(locator: Locator, text: string, options: { frame_id?: string } = {}): Promise<LocatorOutcome> {
+    const r = jsonOf<{ element: ElementInfo }>(await this.call("browser_fill", { locator, text, ...options }));
     return { element: r.element, strategy: "fill" };
   }
 
@@ -559,8 +572,10 @@ export class Session {
   }
 
   /** Visible text of the page or a selector. */
-  async text(selector?: string): Promise<string> {
-    return textOf(await this.call("browser_extract_text", selector ? { selector } : {}));
+  async text(selector?: string, options: { frame_id?: string } = {}): Promise<string> {
+    return textOf(
+      await this.call("browser_extract_text", { ...(selector ? { selector } : {}), ...options }),
+    );
   }
 
   /** Simplified accessibility tree. */
@@ -630,7 +645,7 @@ export class Session {
   }
 
   /** Compact page; pass `since` (a previous snapshot_id) for a diff. */
-  async compactPage(options: { since?: number; max_elements?: number; format?: "json" | "markdown" } = {}): Promise<unknown> {
+  async compactPage(options: { since?: number; max_elements?: number; format?: "json" | "markdown"; frame_id?: string } = {}): Promise<unknown> {
     const blocks = await this.call("browser_get_compact_page", options);
     return options.format === "markdown" ? textOf(blocks) : jsonOf(blocks);
   }

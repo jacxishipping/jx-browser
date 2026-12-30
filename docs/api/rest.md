@@ -45,16 +45,17 @@ asks for the token itself and talks to the same API.
 | POST | `/v1/sessions/{id}/reload` | Reload |
 | GET | `/v1/sessions/{id}/url` | Current URL |
 | GET | `/v1/sessions/{id}/title` | Page title |
-| GET | `/v1/sessions/{id}/text` | Visible text |
+| GET | `/v1/sessions/{id}/text` | Visible text (`selector?`, `frame_id?` query params) |
 | GET | `/v1/sessions/{id}/dom?selector=` | Serialized HTML and its size |
-| GET | `/v1/sessions/{id}/compact` | Compact page (`max_elements`, `include_hidden`, `include_hrefs`, `format=json\|markdown`) |
+| GET | `/v1/sessions/{id}/compact` | Compact page (`max_elements`, `include_hidden`, `include_hrefs`, `format=json\|markdown`, `frame_id?`; `since` diffs main-frame only) |
 | GET | `/v1/sessions/{id}/a11y` | Accessibility tree |
-| GET | `/v1/sessions/{id}/elements` | Interactive elements (`element_type`, `text`, `visible_only`, `limit`) |
+| GET | `/v1/sessions/{id}/elements` | Interactive elements (`element_type`, `text`, `visible_only`, `limit`, `frame_id?`) |
 | GET | `/v1/sessions/{id}/links` | Links |
 | GET | `/v1/sessions/{id}/forms` | Forms |
 | GET | `/v1/sessions/{id}/tabs` | Tabs |
-| POST | `/v1/sessions/{id}/click` | `{"locator": {...}}` |
-| POST | `/v1/sessions/{id}/fill` | `{"locator": {...}, "text"}` |
+| GET | `/v1/sessions/{id}/frames` | Frames of the active tab (id, parent_id, name, redacted url, main, depth) |
+| POST | `/v1/sessions/{id}/click` | `{"locator": {...}, "frame_id"?}` |
+| POST | `/v1/sessions/{id}/fill` | `{"locator": {...}, "text", "frame_id"?}` |
 | POST | `/v1/sessions/{id}/type` | `{"locator": {...}, "text"}` |
 | POST | `/v1/sessions/{id}/press` | `{"key"}` |
 | POST | `/v1/sessions/{id}/scroll` | `{"selector"?, "dx"?, "dy"?}` |
@@ -66,7 +67,7 @@ asks for the token itself and talks to the same API.
 | POST | `/v1/sessions/{id}/screenshot` | `{"full_page"?, "element"?}`; returns base64 |
 | GET | `/v1/sessions/{id}/network` | Recorded network events |
 | GET | `/v1/sessions/{id}/console` | Console logs |
-| POST | `/v1/sessions/{id}/wait` | `{"kind": "selector\|text\|url\|load_state", ...}` (same fields as the MCP wait tools; bounded `timeout_ms`) |
+| POST | `/v1/sessions/{id}/wait` | `{"kind": "selector\|text\|url\|load_state\|frame", ...} (`frame`: `frame_id?`, `url_pattern?`)` (same fields as the MCP wait tools; bounded `timeout_ms`) |
 | POST | `/v1/sessions/{id}/dialog-policy` | `{"policy": "accept\|dismiss", "prompt_text"?}` |
 | GET | `/v1/sessions/{id}/dialogs` | Recent dialogs + current policy |
 | GET | `/v1/sessions/{id}/downloads` | Download filename/bytes/state (no paths) |

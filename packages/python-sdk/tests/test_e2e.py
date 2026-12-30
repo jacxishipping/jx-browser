@@ -46,6 +46,7 @@ PAGE = """<!doctype html><html><head><meta name="viewport" content="width=device
 <a id="dl" href="/file" download>download</a>
 <button id="fetch" type="button">Fetch</button><div id="fetchout"></div>
 <button id="boom" type="button">Boom</button>
+<iframe name="kid" width="300" height="120" srcdoc="&lt;p&gt;kid-content&lt;/p&gt;&lt;input id=&quot;kn&quot;&gt;&lt;button id=&quot;kb&quot; onclick=&quot;document.getElementById('ko').innerText='kid:'+document.getElementById('kn').value&quot;&gt;Kid Go&lt;/button&gt;&lt;div id=&quot;ko&quot;&gt;&lt;/div&gt;"></iframe>
 <div id="env"></div>
 <script>
   document.getElementById('up').addEventListener('change', e => {
@@ -323,3 +324,14 @@ def test_actions_waits_dialogs_downloads_emulation_cookies_routes_errors(
     assert any("sdk e2e boom" in e["message"] for e in errors["errors"])
     assert len(session.page_errors(clear=True)["errors"]) >= 1
     assert session.page_errors()["errors"] == []
+
+    # Frames: list, wait, fill + click + text inside the iframe.
+    assert session.wait_for_frame(url_pattern="srcdoc")["matched"] is True
+    frames = session.list_frames()
+    kid = next(f for f in frames["frames"] if f["name"] == "kid")
+    assert kid["main"] is False
+    session.fill({"css": "#kn"}, "sdk", frame_id=kid["id"])
+    session.click({"css": "#kb"}, frame_id=kid["id"])
+    assert session.text("#ko", frame_id=kid["id"]) == "kid:sdk"
+    kid_compact = session.compact_page(frame_id=kid["id"])
+    assert any("Kid Go" in e["label"] for e in kid_compact["elements"])

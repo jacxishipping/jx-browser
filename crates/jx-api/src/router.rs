@@ -460,10 +460,24 @@ impl Api {
                 Ok(Response::json(200, &json!({"title": title})))
             }
 
+            ["v1", "sessions", id, "frames"] => {
+                if req.method != "GET" {
+                    return Ok(method_not_allowed("GET"));
+                }
+                let handle = self.session(id, Operation::GetDom, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(Response::json(200, &s.active()?.frames()?))
+            }
+
             ["v1", "sessions", id, "text"] => {
+                let frame_id = req.query("frame_id");
+                let selector = req.query("selector");
                 let handle = self.session(id, Operation::GetText, &agent)?;
                 let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
-                let text = s.active()?.text()?;
+                let text = match &frame_id {
+                    Some(fid) => s.active()?.text_frame(fid, selector.as_deref())?,
+                    None => s.active()?.text()?,
+                };
                 Ok(Response::json(200, &json!({"text": text})))
             }
 
@@ -491,6 +505,11 @@ impl Api {
                 let since: Option<u64> = req.query("since").and_then(|v| v.parse().ok());
                 let handle = self.session(id, Operation::GetCompactPage, &agent)?;
                 let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                if since.is_some() && req.query("frame_id").is_some() {
+                    return Err(JxError::invalid_argument(
+                        "since diffs are main-frame only; omit frame_id or since",
+                    ));
+                }
                 if let Some(since) = since {
                     // Delta view: only added/changed/removed since that
                     // snapshot_id (see CompactPage.snapshot_id).
@@ -516,7 +535,17 @@ impl Api {
                         }),
                     ));
                 }
-                let page = s.active()?.get_compact_page(&opts)?;
+                let page = match req.query("frame_id") {
+                    Some(fid) => {
+                        if since.is_some() {
+                            return Err(JxError::invalid_argument(
+                                "since diffs are main-frame only; omit frame_id or since",
+                            ));
+                        }
+                        s.active()?.get_compact_page_frame(&fid, &opts)?
+                    }
+                    None => s.active()?.get_compact_page(&opts)?,
+                };
                 let rendered = if markdown {
                     jx_compress::to_markdown(&page)
                 } else {
@@ -551,7 +580,10 @@ impl Api {
                 };
                 let handle = self.session(id, Operation::GetInteractiveElements, &agent)?;
                 let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
-                let elements = s.active()?.get_interactive_elements(&query)?;
+                let elements = match req.query("frame_id") {
+                    Some(fid) => s.active()?.get_interactive_elements_frame(&fid, &query)?,
+                    None => s.active()?.get_interactive_elements(&query)?,
+                };
                 Ok(Response::json(200, &json!(elements)))
             }
 
@@ -580,9 +612,16 @@ impl Api {
 
             ["v1", "sessions", id, "click"] => {
                 let loc = parse_locator(&body)?;
+                let frame_id = body
+                    .get("frame_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 let handle = self.session(id, Operation::Click, &agent)?;
                 let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
-                let outcome = s.active()?.click(&loc)?;
+                let outcome = match &frame_id {
+                    Some(fid) => s.active()?.click_frame(fid, &loc)?,
+                    None => s.active()?.click(&loc)?,
+                };
                 Ok(Response::json(
                     200,
                     &json!({ "element": outcome.element, "strategy": outcome.strategy }),
@@ -592,9 +631,16 @@ impl Api {
             ["v1", "sessions", id, "fill"] => {
                 let loc = parse_locator(&body)?;
                 let text = required_str(&body, "text")?;
+                let frame_id = body
+                    .get("frame_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 let handle = self.session(id, Operation::Fill, &agent)?;
                 let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
-                let outcome = s.active()?.fill(&loc, &text)?;
+                let outcome = match &frame_id {
+                    Some(fid) => s.active()?.fill_frame(fid, &loc, &text)?,
+                    None => s.active()?.fill(&loc, &text)?,
+                };
                 Ok(Response::json(
                     200,
                     &json!({ "element": outcome.element, "strategy": outcome.strategy }),
@@ -839,7 +885,7 @@ impl Api {
                 if req.method != "POST" {
                     return Ok(method_not_allowed("POST"));
                 }
-                // {"kind": "selector"|"text"|"url"|"load_state", ...}
+                // {"kind": "selector"|"text"|"url"|"load_state"|"frame", ...}
                 // with the same fields as the MCP wait tools.
                 let kind = required_str(&body, "kind")?;
                 let handle = self.session(id, Operation::Wait, &agent)?;
@@ -876,6 +922,13 @@ impl Api {
                             jx_session::page::wait_timeout(timeout_ms, page.action_timeout)?;
                         page.wait_for_url_timeout(&pattern, timeout)?
                     }
+                    "frame" => {
+                        let frame_id = body.get("frame_id").and_then(Value::as_str);
+                        let pattern = body.get("url_pattern").and_then(Value::as_str);
+                        let timeout =
+                            jx_session::page::wait_timeout(timeout_ms, page.navigation_timeout)?;
+                        page.wait_for_frame(frame_id, pattern, timeout)?
+                    }
                     "load_state" => {
                         let state = match body.get("state").and_then(Value::as_str) {
                             None => jx_session::LoadState::Load,
@@ -889,8 +942,8 @@ impl Api {
                     }
                     other => {
                         return Err(JxError::invalid_argument(format!(
-                            "unknown wait kind {other}: use selector, text, url or load_state"
-                        )))
+                        "unknown wait kind {other}: use selector, text, url, load_state or frame"
+                    )))
                     }
                 };
                 Ok(Response::json(200, &result))

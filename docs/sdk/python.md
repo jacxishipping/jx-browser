@@ -33,7 +33,7 @@ finally:
   `list_tabs`, `click`, `double_click`, `fill`, `type`, `hover`, `press`,
   `scroll`, `select_option`, `check`, `uncheck`, `drag_and_drop`,
   `upload_files`, `wait_for_selector`, `wait_for_text`, `wait_for_url`,
-  `wait_for_load_state`, `set_dialog_policy`, `dialogs`, `download`,
+  `wait_for_load_state`, `list_frames`, `wait_for_frame` (plus `frame_id=` on `click`/`fill`/`text`/`compact_page`), `set_dialog_policy`, `dialogs`, `download`,
   `downloads`, `set_emulation`, `cookies`, `set_cookie`, `delete_cookies`,
   `clear_storage`, `content`, `text`, `accessibility_tree`,
   `interactive_elements`, `links`, `tables`,

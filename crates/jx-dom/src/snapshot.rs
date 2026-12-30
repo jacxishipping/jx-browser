@@ -17,7 +17,7 @@ use jx_core::{
 };
 use serde_json::Value;
 
-use crate::dom::evaluate;
+use crate::dom::{evaluate, evaluate_in};
 
 /// Result of one snapshot.
 #[derive(Debug, Clone, PartialEq)]
@@ -186,7 +186,17 @@ const SNAPSHOT_JS: &str = r#"
 
 /// Run the snapshot on the current page.
 pub fn build_snapshot(conn: &mut CdpConnection) -> JxResult<ElementSnapshot> {
-    let v = evaluate(conn, SNAPSHOT_JS)?;
+    build_snapshot_in(conn, None)
+}
+
+/// Snapshot inside a frame execution context. Bounding boxes are in
+/// the frame's viewport coordinates; callers acting on them must add
+/// the frame element's offset in the main viewport.
+pub fn build_snapshot_in(
+    conn: &mut CdpConnection,
+    context_id: Option<i64>,
+) -> JxResult<ElementSnapshot> {
+    let v = evaluate_in(conn, SNAPSHOT_JS, context_id)?;
     let url = v
         .get("url")
         .and_then(Value::as_str)
@@ -320,7 +330,16 @@ fn strategy_js(strategy: &str, value: &str) -> JxResult<Option<String>> {
 /// Returns the first visible match, or an `ElementNotFound` error that lists
 /// every strategy attempted.
 pub fn resolve_locator(conn: &mut CdpConnection, locator: &Locator) -> JxResult<LocatorOutcome> {
-    resolve_locator_impl(conn, locator, true)
+    resolve_locator_impl(conn, locator, true, None)
+}
+
+/// Resolve a locator inside a frame execution context.
+pub fn resolve_locator_in(
+    conn: &mut CdpConnection,
+    locator: &Locator,
+    context_id: Option<i64>,
+) -> JxResult<LocatorOutcome> {
+    resolve_locator_impl(conn, locator, true, context_id)
 }
 
 /// Like [`resolve_locator`] but also matches hidden elements. File inputs
@@ -331,13 +350,14 @@ pub fn resolve_locator_any(
     conn: &mut CdpConnection,
     locator: &Locator,
 ) -> JxResult<LocatorOutcome> {
-    resolve_locator_impl(conn, locator, false)
+    resolve_locator_impl(conn, locator, false, None)
 }
 
 fn resolve_locator_impl(
     conn: &mut CdpConnection,
     locator: &Locator,
     require_visible: bool,
+    context_id: Option<i64>,
 ) -> JxResult<LocatorOutcome> {
     if locator.field_count() == 0 {
         return Err(JxError::invalid_argument("empty locator: provide at least one of css, xpath, text, role, accessible_name, label, placeholder, test_id, reference or coordinates"));
@@ -370,7 +390,7 @@ fn resolve_locator_impl(
         let expr = format!(
             "(() => {{ const el = {js}; if (!el || el.nodeType !== 1) return null; let r = el.getBoundingClientRect(); const cs = getComputedStyle(el); const visible = r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden'; if (visible) {{ el.scrollIntoView({{ block: 'center', inline: 'center' }}); r = el.getBoundingClientRect(); }} const hit = 'h' + Math.random().toString(36).slice(2); el.setAttribute('data-jx-hit', hit); return {{ visible, ref: el.getAttribute('data-jx-ref'), tag: el.tagName.toLowerCase(), text: ((el.innerText||'').replace(/\\s+/g,' ').trim()).slice(0,200), role: el.getAttribute('role'), enabled: !el.disabled, input_type: el.getAttribute('type'), selector: '[data-jx-hit=\"' + hit + '\"]', bbox: {{ x: r.x, y: r.y, width: r.width, height: r.height }} }}; }})()"
         );
-        let v = evaluate(conn, &expr)?;
+        let v = evaluate_in(conn, &expr, context_id)?;
         if v.is_null() {
             continue;
         }
@@ -450,11 +470,22 @@ pub fn resolve_locator_wait(
     timeout: std::time::Duration,
     require_enabled: bool,
 ) -> JxResult<LocatorOutcome> {
+    resolve_locator_wait_in(conn, locator, timeout, require_enabled, None)
+}
+
+/// Auto-waiting resolution inside a frame execution context.
+pub fn resolve_locator_wait_in(
+    conn: &mut CdpConnection,
+    locator: &Locator,
+    timeout: std::time::Duration,
+    require_enabled: bool,
+    context_id: Option<i64>,
+) -> JxResult<LocatorOutcome> {
     let deadline = std::time::Instant::now() + timeout;
     let mut blocker: String;
     let mut last_box: Option<(i64, i64, i64, i64)> = None;
     loop {
-        match resolve_locator(conn, locator) {
+        match resolve_locator_in(conn, locator, context_id) {
             Ok(out) => {
                 if require_enabled && !out.element.enabled {
                     blocker = "element is disabled".to_string();
@@ -519,9 +550,19 @@ pub fn scroll_into_view_center(conn: &mut CdpConnection, selector: &str) -> JxRe
 
 /// Focus an element (used before typing).
 pub fn focus_element(conn: &mut CdpConnection, selector: &str) -> JxResult<()> {
+    focus_element_in(conn, selector, None)
+}
+
+/// Focus an element inside a frame execution context. Keyboard input
+/// dispatched afterwards goes to the focused frame.
+pub fn focus_element_in(
+    conn: &mut CdpConnection,
+    selector: &str,
+    context_id: Option<i64>,
+) -> JxResult<()> {
     let sel = js_str(selector)?;
     let expr = format!("(() => {{ const el = document.querySelector({sel}); if (!el) return false; el.focus(); return true; }})()");
-    let v = evaluate(conn, &expr)?;
+    let v = evaluate_in(conn, &expr, context_id)?;
     if v.as_bool() == Some(true) {
         Ok(())
     } else {

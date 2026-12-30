@@ -32,7 +32,7 @@ Navigation/tabs: `goto`, `back`, `forward`, `newPage`, `closePage`,
 `dialogs`, `download`, `downloads`. Emulation/cookies: `setEmulation`
 (also a launch option), `cookies`, `setCookie`, `deleteCookies`,
 `clearStorage`. Inspection: `content`, `text`, `accessibilityTree`,
-`interactiveElements`, `links`, `tables`, `compactPage`, `screenshot`,
+`listFrames`, `waitForFrame`, `interactiveElements`, `links`, `tables`, `compactPage`, `screenshot`,
 `fullPageScreenshot`. Network: `networkLogs`, `consoleLogs`,
 `addRouteRule`, `listRouteRules`, `clearRouteRules`, `pageErrors`,
 `har`, `trace`. Plus `saveProfile`, `status`, `close`.
