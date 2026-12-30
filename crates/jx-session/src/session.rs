@@ -113,6 +113,9 @@ pub struct SessionOptions {
     /// Per-session TTL cap in seconds (per-token scoping); 0 = manager
     /// default only.
     pub ttl_seconds: u64,
+    /// Test emulation to apply to the initial page (viewport, locale,
+    /// timezone, geolocation, user agent). See `crate::emulation`.
+    pub emulation: Option<crate::emulation::EmulationOptions>,
 }
 
 impl SessionOptions {
@@ -133,6 +136,7 @@ impl SessionOptions {
             download_dir: None,
             auth_profile: None,
             ttl_seconds: 0,
+            emulation: None,
         }
     }
 }
@@ -166,6 +170,13 @@ pub struct Session {
     /// that set it; closing it silently reverts to the default, so
     /// the connection must stay alive while downloads are enabled.
     download_conn: Option<CdpConnection>,
+    /// Stored test-emulation state; new tabs inherit it.
+    pub emulation: crate::emulation::EmulationOptions,
+    /// Persistent browser-level connection holding the geolocation
+    /// permission grant. Chromium resets DevTools-granted
+    /// permissions when the granting session disconnects (verified
+    /// Chrome 159), so this must outlive the grant call.
+    pub(crate) permission_conn: Option<CdpConnection>,
 }
 
 /// Maximum tabs per session. Each tab is a renderer; uncapped tab
@@ -228,12 +239,17 @@ impl Session {
             dialog_policy: DialogPolicy::default(),
             dialog_prompt_text: None,
             download_conn: None,
+            emulation: crate::emulation::EmulationOptions::default(),
+            permission_conn: None,
         };
         session.new_page_with(&opts)?;
         if let Some(state) = &opts.auth_profile {
             if state.is_file() {
                 session.restore_storage_state(state)?;
             }
+        }
+        if let Some(emulation) = &opts.emulation {
+            session.set_emulation(emulation)?;
         }
         // Downloads denied by default at the browser level: a page (or a
         // prompt-injected click) must not write files unless a caller with
@@ -309,12 +325,17 @@ impl Session {
             dialog_policy: DialogPolicy::default(),
             dialog_prompt_text: None,
             download_conn: None,
+            emulation: crate::emulation::EmulationOptions::default(),
+            permission_conn: None,
         };
         session.attach_target(&opts, &target_id)?;
         if let Some(state) = &opts.auth_profile {
             if state.is_file() {
                 session.restore_storage_state(state)?;
             }
+        }
+        if let Some(emulation) = &opts.emulation {
+            session.set_emulation(emulation)?;
         }
         let _ = session.set_download_behavior(false);
         Ok(session)
@@ -423,7 +444,7 @@ impl Session {
     /// Connect to the browser-level CDP endpoint (Target/Browser domains).
     /// Internal use only; external raw-CDP access goes through
     /// `cdp_browser_endpoint`, which refuses context-mode sessions.
-    fn browser_conn(&self) -> JxResult<CdpConnection> {
+    pub(crate) fn browser_conn(&self) -> JxResult<CdpConnection> {
         let addr = self.process.addr();
         let ws = jx_cdp::http::version(addr, Duration::from_secs(5))?
             .web_socket_debugger_url
@@ -511,6 +532,8 @@ impl Session {
         } else {
             self.new_page_with(opts)?;
         }
+        // Tabs opened later inherit the session's emulation state.
+        self.apply_stored_emulation()?;
         Ok(())
     }
 

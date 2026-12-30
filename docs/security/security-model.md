@@ -32,9 +32,9 @@ session unless the caller asks for less/more):
 | Level | Allows |
 |---|---|
 | `READ` | DOM, text, accessibility tree, interactive elements, screenshots, status |
-| `INTERACT` | + navigation, click, type, fill, press, hover, scroll, select, check, tabs |
+| `INTERACT` | + navigation, click, type, fill, press, hover, scroll, select, check, tabs, test emulation (viewport/locale/timezone/geolocation/UA overrides for testing your own sites; not anti-detection) |
 | `DOWNLOAD` | + downloads (still subject to the download policy) |
-| `NETWORK` | + network logs, interception |
+| `NETWORK` | + network logs, interception, cookie/storage read-write (values are credentials; returned to the caller, never logged or traced) |
 | `ADMIN` | + close/manage sessions, runtime configuration, permission management |
 
 Downloads are denied at the browser level by default. A caller with

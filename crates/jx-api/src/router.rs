@@ -292,6 +292,12 @@ impl Api {
                         })?,
                         None => Permission::Interact,
                     };
+                    // Validate emulation before spawning so a bad
+                    // override does not leak a session.
+                    let emulation = match body.get("emulation") {
+                        Some(v) => Some(jx_session::emulation::EmulationOptions::from_json(v)?),
+                        None => None,
+                    };
                     let profile = body.get("profile").and_then(Value::as_str);
                     let context_mode = match body.get("isolation").and_then(Value::as_str) {
                         None | Some("process") => false,
@@ -354,6 +360,19 @@ impl Api {
                                 }
                             }
                         };
+                    if let Some(emulation) = &emulation {
+                        let applied = {
+                            let mut session = handle.lock().unwrap_or_else(|e| e.into_inner());
+                            session.set_emulation(emulation)
+                        };
+                        if let Err(e) = applied {
+                            let id = handle.lock().unwrap_or_else(|e| e.into_inner()).id.clone();
+                            let _ = self
+                                .browser
+                                .close_session(&id, std::time::Duration::from_secs(5));
+                            return Err(e);
+                        }
+                    }
                     self.metrics
                         .sessions_created
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -714,6 +733,67 @@ impl Api {
                 let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let events = s.active()?.network_events();
                 Ok(Response::json(200, &json!(events)))
+            }
+
+            // Test emulation: viewport/locale/timezone/geolocation/UA
+            // overrides for testing your own sites (not stealth).
+            ["v1", "sessions", id, "emulation"] => match req.method.as_str() {
+                "GET" => {
+                    let handle = self.session(id, Operation::GetStatus, &agent)?;
+                    let s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    Ok(Response::json(
+                        200,
+                        &json!({ "emulation": s.emulation_state() }),
+                    ))
+                }
+                "POST" => {
+                    let update = jx_session::emulation::EmulationOptions::from_json(&body)?;
+                    let handle = self.session(id, Operation::Emulate, &agent)?;
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    let state = s.set_emulation(&update)?;
+                    Ok(Response::json(200, &json!({ "emulation": state })))
+                }
+                _ => Ok(method_not_allowed("GET, POST")),
+            },
+
+            // Cookies: values are credentials; NETWORK permission,
+            // never logged (route logging is path+status only).
+            ["v1", "sessions", id, "cookies"] => match req.method.as_str() {
+                "GET" => {
+                    let urls = req.query("url").map(|u| vec![u]);
+                    let handle = self.session(id, Operation::ManageCookies, &agent)?;
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    let out = s.active()?.get_cookies(urls.as_deref())?;
+                    Ok(Response::json(200, &out))
+                }
+                "POST" => {
+                    let spec = jx_session::emulation::CookieSpec::from_json(&body)?;
+                    let handle = self.session(id, Operation::ManageCookies, &agent)?;
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    s.active()?.set_cookie(&spec)?;
+                    Ok(Response::json(200, &json!({ "set": spec.name })))
+                }
+                "DELETE" => {
+                    let name = required_str(&body, "name")?;
+                    let url = body.get("url").and_then(Value::as_str);
+                    let domain = body.get("domain").and_then(Value::as_str);
+                    let path = body.get("path").and_then(Value::as_str);
+                    let handle = self.session(id, Operation::ManageCookies, &agent)?;
+                    let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    s.active()?.delete_cookies(&name, url, domain, path)?;
+                    Ok(Response::json(200, &json!({ "deleted": name })))
+                }
+                _ => Ok(method_not_allowed("GET, POST, DELETE")),
+            },
+
+            ["v1", "sessions", id, "clear-storage"] => {
+                if req.method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let handle = self.session(id, Operation::ManageCookies, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let out = s.active()?.clear_storage()?;
+                Ok(Response::json(200, &out))
             }
 
             ["v1", "profiles"] => match req.method.as_str() {

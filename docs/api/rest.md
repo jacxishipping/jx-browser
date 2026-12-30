@@ -36,7 +36,7 @@ asks for the token itself and talks to the same API.
 | GET | `/health` | Liveness (no auth) |
 | GET | `/v1/status` | Version, uptime, sessions |
 | GET | `/v1/sessions` | List sessions |
-| POST | `/v1/sessions` | Launch a session (`{"owner"}` optional) |
+| POST | `/v1/sessions` | Launch a session (`{"owner", "mode"?, "permission"?, "profile"?, "isolation"?, "emulation"?}`) |
 | GET | `/v1/sessions/{id}` | One session's info and tabs |
 | DELETE | `/v1/sessions/{id}` | Close a session |
 | POST | `/v1/sessions/{id}/navigate` | `{"url"}` |
@@ -70,12 +70,31 @@ asks for the token itself and talks to the same API.
 | POST | `/v1/sessions/{id}/dialog-policy` | `{"policy": "accept\|dismiss", "prompt_text"?}` |
 | GET | `/v1/sessions/{id}/dialogs` | Recent dialogs + current policy |
 | GET | `/v1/sessions/{id}/downloads` | Download filename/bytes/state (no paths) |
+| GET | `/v1/sessions/{id}/emulation` | Current test-emulation state |
+| POST | `/v1/sessions/{id}/emulation` | Set emulation overrides (partial merge; `{"clear": true}` resets) |
+| GET | `/v1/sessions/{id}/cookies?url=` | Session cookies (all, or for `url`); NETWORK permission |
+| POST | `/v1/sessions/{id}/cookies` | Set one cookie (`{"name", "value", ...}`); NETWORK permission |
+| DELETE | `/v1/sessions/{id}/cookies` | Delete cookies by `{"name", "url"?, "domain"?, "path"?}`; NETWORK permission |
+| POST | `/v1/sessions/{id}/clear-storage` | Clear cookies + web storage for the active origin; NETWORK permission |
+| GET | `/v1/sessions/{id}/har` | Network HAR 1.2 export (redacted) |
+| GET | `/v1/sessions/{id}/trace` | Action trace bundle |
+| POST | `/v1/sessions/{id}/profile` | Save named auth profile |
+| GET | `/v1/profiles?owner=` | List saved auth profiles |
 | WS | `/v1/events` | Server event stream |
 | WS | `/v1/sessions/{id}/screencast` | Live JPEG frames of the active page |
 
 A locator is any combination of `css`, `xpath`, `text`, `role`,
 `accessible_name`, `label`, `placeholder`, `test_id`, `ref` (from a previous
 snapshot) or `coordinates` `[x, y]`.
+
+Test emulation (`emulation` at launch or via the emulation route)
+sets viewport/device metrics, locale, timezone, geolocation and
+user-agent overrides for testing your own sites at other sizes and
+locales — the DevTools device-mode mechanism, not anti-detection.
+Fields merge partially, new tabs inherit them, `{"clear": true}`
+resets all, and geolocation grants the `geolocation` permission
+scoped to the session. Cookie values are credentials: returned to
+the caller, never logged.
 
 ## Errors
 

@@ -49,7 +49,8 @@ pub fn tools() -> Vec<ToolDef> {
                 "owner": { "type": "string", "description": "Agent id that owns the session" },
                 "permission": { "type": "string", "enum": ["READ","INTERACT","DOWNLOAD","NETWORK","ADMIN"], "description": "Permission level granted to the owner" },
                 "profile": { "type": "string", "description": "Saved auth profile to restore (cookies + localStorage); created by browser_save_profile. Missing profile starts logged out." },
-                "isolation": { "type": "string", "enum": ["process", "context"], "description": "process (default): dedicated Chromium. context: isolated browser context in a shared process — much denser, weaker isolation, trusted same-tenant only." }
+                "isolation": { "type": "string", "enum": ["process", "context"], "description": "process (default): dedicated Chromium. context: isolated browser context in a shared process — much denser, weaker isolation, trusted same-tenant only." },
+                "emulation": emulation_schema()
             }), &[]),
         },
         ToolDef {
@@ -272,6 +273,31 @@ pub fn tools() -> Vec<ToolDef> {
             input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
         },
         ToolDef {
+            name: "browser_set_emulation",
+            description: "Set test-emulation overrides on the session (viewport/device, locale, timezone, geolocation, user agent) for testing your own sites at other sizes/locales. Partial updates merge and new tabs inherit; {clear:true} resets. Not anti-detection tooling.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "emulation": emulation_schema() }), &["session_id", "emulation"]),
+        },
+        ToolDef {
+            name: "browser_get_cookies",
+            description: "List the session's cookies (all, or only for the given urls). Cookie values are credentials — handle accordingly. Requires NETWORK permission.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "urls": { "type": "array", "items": { "type": "string" }, "maxItems": 20 } }), &["session_id"]),
+        },
+        ToolDef {
+            name: "browser_set_cookie",
+            description: "Set one cookie in the session. Without url/domain the active page's URL is used. Requires NETWORK permission.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "cookie": cookie_schema() }), &["session_id", "cookie"]),
+        },
+        ToolDef {
+            name: "browser_delete_cookies",
+            description: "Delete cookies matching name (optionally scoped by url/domain/path). Requires NETWORK permission.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "name": { "type": "string" }, "url": { "type": "string" }, "domain": { "type": "string" }, "path": { "type": "string" } }), &["session_id", "name"]),
+        },
+        ToolDef {
+            name: "browser_clear_storage",
+            description: "Clear cookies and local/session storage for the active page's origin only. Requires NETWORK permission.",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
             name: "browser_get_status",
             description: "Status of one session (or all sessions when session_id is omitted).",
             input_schema: obj(json!({ "session_id": session_id_prop() }), &[]),
@@ -295,6 +321,66 @@ fn locator_schema() -> Value {
             "ref": { "type": "string" },
             "coordinates": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
         },
+        "additionalProperties": false
+    })
+}
+
+/// Test-emulation object schema (viewport/locale/timezone/
+/// geolocation/user agent), shared by browser_launch and
+/// browser_set_emulation. For testing your own sites at other
+/// viewports/locales — not anti-detection.
+fn emulation_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Test emulation overrides: viewport, locale, timezone, geolocation, user_agent. Partial updates merge; {clear:true} resets all.",
+        "properties": {
+            "viewport": {
+                "type": "object",
+                "properties": {
+                    "width": { "type": "integer", "minimum": 100, "maximum": 8192 },
+                    "height": { "type": "integer", "minimum": 100, "maximum": 8192 },
+                    "device_scale_factor": { "type": "number", "minimum": 0.1, "maximum": 5 },
+                    "mobile": { "type": "boolean" },
+                    "touch": { "type": "boolean" }
+                },
+                "required": ["width", "height"],
+                "additionalProperties": false
+            },
+            "locale": { "type": "string", "description": "BCP 47 tag, e.g. de-DE" },
+            "timezone": { "type": "string", "description": "IANA name, e.g. Europe/Berlin or UTC" },
+            "geolocation": {
+                "type": "object",
+                "properties": {
+                    "latitude": { "type": "number", "minimum": -90, "maximum": 90 },
+                    "longitude": { "type": "number", "minimum": -180, "maximum": 180 },
+                    "accuracy": { "type": "number", "minimum": 0, "maximum": 100000 }
+                },
+                "required": ["latitude", "longitude"],
+                "additionalProperties": false
+            },
+            "user_agent": { "type": "string", "maxLength": 512 },
+            "clear": { "type": "boolean", "description": "Reset all overrides (cannot combine with other fields)" }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn cookie_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Cookie to set. Without url/domain the active page's URL is used.",
+        "properties": {
+            "name": { "type": "string" },
+            "value": { "type": "string", "maxLength": 4096 },
+            "url": { "type": "string" },
+            "domain": { "type": "string" },
+            "path": { "type": "string" },
+            "secure": { "type": "boolean" },
+            "http_only": { "type": "boolean" },
+            "same_site": { "type": "string", "enum": ["Strict", "Lax", "None"] },
+            "expires": { "type": "number", "description": "Epoch seconds" }
+        },
+        "required": ["name", "value"],
         "additionalProperties": false
     })
 }
@@ -390,12 +476,29 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             .and_then(Permission::parse)
             .unwrap_or(Permission::Interact);
         jx_api::router::validate_owner(owner)?;
+        // Validate emulation before spawning so a bad override does
+        // not leak a session.
+        let emulation = match args.get("emulation") {
+            Some(v) => Some(jx_session::emulation::EmulationOptions::from_json(v)?),
+            None => None,
+        };
         let profile = args.get("profile").and_then(Value::as_str);
         let handle = if args.get("isolation").and_then(Value::as_str) == Some("context") {
             browser.new_session_context(owner, mode, permission, profile, &[], 0)?
         } else {
             browser.new_session_profile(owner, mode, permission, profile)?
         };
+        if let Some(emulation) = &emulation {
+            let applied = {
+                let mut session = handle.lock().unwrap_or_else(|e| e.into_inner());
+                session.set_emulation(emulation)
+            };
+            if let Err(e) = applied {
+                let id = handle.lock().unwrap_or_else(|e| e.into_inner()).id.clone();
+                let _ = browser.close_session(&id, Duration::from_secs(5));
+                return Err(e);
+            }
+        }
         let session = handle.lock().unwrap_or_else(|e| e.into_inner());
         return Ok(json_text(
             &json!({ "session_id": session.id.to_string(), "mode": session.mode }),
@@ -922,6 +1025,70 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             let handle = browser.get(&session_id, &agent, Operation::Download)?;
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             Ok(json_text(&s.downloads()))
+        }
+        "browser_set_emulation" => {
+            let update = jx_session::emulation::EmulationOptions::from_json(
+                args.get("emulation").ok_or_else(|| {
+                    jx_core::JxError::invalid_argument("missing emulation object")
+                })?,
+            )?;
+            let handle = browser.get(&session_id, &agent, Operation::Emulate)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let state = s.set_emulation(&update)?;
+            Ok(json_text(&json!({ "emulation": state })))
+        }
+        "browser_get_cookies" => {
+            let urls: Option<Vec<String>> = match args.get("urls") {
+                Some(v) => Some(
+                    v.as_array()
+                        .ok_or_else(|| jx_core::JxError::invalid_argument("urls must be an array"))?
+                        .iter()
+                        .map(|u| {
+                            u.as_str().map(str::to_string).ok_or_else(|| {
+                                jx_core::JxError::invalid_argument("urls must be strings")
+                            })
+                        })
+                        .collect::<JxResult<Vec<_>>>()?,
+                ),
+                None => None,
+            };
+            let handle = browser.get(&session_id, &agent, Operation::ManageCookies)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.active()?.get_cookies(urls.as_deref())?))
+        }
+        "browser_set_cookie" => {
+            let spec = jx_session::emulation::CookieSpec::from_json(
+                args.get("cookie")
+                    .ok_or_else(|| jx_core::JxError::invalid_argument("missing cookie object"))?,
+            )?;
+            let handle = browser.get(&session_id, &agent, Operation::ManageCookies)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            s.active()?.set_cookie(&spec)?;
+            // Name only in the reply path logs/trace; value is a credential.
+            Ok(json_text(&json!({ "set": spec.name })))
+        }
+        "browser_delete_cookies" => {
+            let name = require_str(args, "name")?.to_string();
+            let url = args.get("url").and_then(Value::as_str).map(str::to_string);
+            let domain = args
+                .get("domain")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let path = args.get("path").and_then(Value::as_str).map(str::to_string);
+            let handle = browser.get(&session_id, &agent, Operation::ManageCookies)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            s.active()?.delete_cookies(
+                &name,
+                url.as_deref(),
+                domain.as_deref(),
+                path.as_deref(),
+            )?;
+            Ok(json_text(&json!({ "deleted": name })))
+        }
+        "browser_clear_storage" => {
+            let handle = browser.get(&session_id, &agent, Operation::ManageCookies)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&s.active()?.clear_storage()?))
         }
         "browser_get_status" => {
             let handle = browser.get(&session_id, &agent, Operation::GetStatus)?;

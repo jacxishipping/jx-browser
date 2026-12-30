@@ -29,6 +29,7 @@ pub enum Operation {
     Check,
     DragAndDrop,
     SetDialogPolicy,
+    Emulate,
     // DOWNLOAD
     Download,
     /// Setting files on a file input exposes local files to the page,
@@ -37,6 +38,7 @@ pub enum Operation {
     // NETWORK
     GetNetworkLogs,
     InterceptNetwork,
+    ManageCookies,
     // ADMIN
     ManageSession,
     ConfigureRuntime,
@@ -57,9 +59,9 @@ impl Operation {
             | Wait
             | GetDialogs => Permission::Read,
             Navigate | Click | Type | Fill | Press | Hover | Scroll | SelectOption | Check
-            | DragAndDrop | SetDialogPolicy => Permission::Interact,
+            | DragAndDrop | SetDialogPolicy | Emulate => Permission::Interact,
             Download | UploadFile => Permission::Download,
-            GetNetworkLogs | InterceptNetwork => Permission::Network,
+            GetNetworkLogs | InterceptNetwork | ManageCookies => Permission::Network,
             ManageSession | ConfigureRuntime | ManagePermissions => Permission::Admin,
         }
     }
@@ -88,9 +90,11 @@ impl Operation {
             DragAndDrop => "drag_and_drop",
             UploadFile => "upload_file",
             SetDialogPolicy => "set_dialog_policy",
+            Emulate => "emulate",
             Download => "download",
             GetNetworkLogs => "get_network_logs",
             InterceptNetwork => "intercept_network",
+            ManageCookies => "manage_cookies",
             ManageSession => "manage_session",
             ConfigureRuntime => "configure_runtime",
             ManagePermissions => "manage_permissions",
