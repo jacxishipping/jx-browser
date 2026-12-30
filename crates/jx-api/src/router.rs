@@ -1309,8 +1309,8 @@ impl Api {
                 // Restore creates a session: scoped tokens get the
                 // same ceiling/quota/domain/TTL treatment as launch,
                 // and the checkpoint permission is never inherited.
-                let (allowed_domains, ttl_seconds) = match &principal {
-                    Principal::Operator => (Vec::new(), 0),
+                let (allowed_domains, ttl_seconds, quota) = match &principal {
+                    Principal::Operator => (Vec::new(), 0, jx_core::UsageQuota::default()),
                     Principal::Scoped(t) => {
                         if permission > principal.ceiling() {
                             return Err(JxError::permission_denied(format!(
@@ -1329,6 +1329,7 @@ impl Api {
                         (
                             t.allowed_domains.clone(),
                             t.session_ttl_seconds.unwrap_or(0),
+                            t.usage_quota(),
                         )
                     }
                 };
@@ -1340,6 +1341,7 @@ impl Api {
                     isolation,
                     &allowed_domains,
                     ttl_seconds,
+                    quota,
                 )?;
                 self.metrics
                     .sessions_created

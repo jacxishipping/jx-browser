@@ -57,7 +57,11 @@ ceiling/quota/domain/TTL treatment on restore as at launch. The
 session permission level is never stored or inherited.
 
 Never persisted: typed/filled text, dialog prompt text, browser
-permission grants, response-body capture (off after restore), and
+permission grants, response-body capture (off after restore),
+human-takeover state (a restored session starts `idle`; a pending
+request does not survive), usage counters (restore starts at zero;
+the quota comes from the restoring caller/global config, never the
+checkpoint), and
 fulfill route bodies/headers (a planted mock can carry test
 credentials; fulfill rules restore with an empty body and only
 `content-type`, counted in the metadata and restore warnings).

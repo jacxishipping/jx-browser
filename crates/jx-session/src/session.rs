@@ -1005,7 +1005,11 @@ impl Session {
     /// not actions.
     pub fn begin_action(&mut self, op: jx_permission::guard::Operation) -> JxResult<()> {
         use jx_permission::guard::Operation::*;
-        if matches!(op, GetStatus | ManageSession) {
+        // Status/usage reads and takeover wait/state polling are
+        // never counted or quota-blocked: an agent that exhausted
+        // its quota must still be able to wait for its human.
+        // (RequestHuman itself is a counted INTERACT action.)
+        if matches!(op, GetStatus | ManageSession | GetTakeover) {
             return Ok(());
         }
         let quota = self.counters.quota;

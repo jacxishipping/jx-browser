@@ -850,6 +850,7 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
                     isolation,
                     &[],
                     0,
+                    jx_core::UsageQuota::default(),
                 )?;
                 Ok(json_text(&report))
             }

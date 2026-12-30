@@ -16,7 +16,9 @@
 //!   component, so one owner's checkpoints are unreachable from
 //!   another owner's namespace (scoped tokens are forced to their own
 //!   name by the REST layer, like auth profiles).
-//! - Never persisted: typed/filled text, dialog prompt text, browser
+//! - Never persisted: typed/filled text, dialog prompt text,
+//!   human-takeover state (restored sessions start `idle`), usage
+//!   counters (restore starts at zero; quota is the caller's), browser
 //!   permission grants (re-granting camera/mic/clipboard silently on
 //!   restore would bypass the ADMIN decision), response-body capture
 //!   (always off after restore), and route-rule *fulfill bodies and
@@ -607,7 +609,8 @@ impl Browser {
 
     /// Restore a checkpoint into a new session for `owner`. Mode and
     /// isolation default to the checkpoint's; permission, domain
-    /// allowlist and session TTL come from the caller exactly like a
+    /// allowlist, session TTL and usage quota come from the caller
+    /// exactly like a
     /// fresh launch (never from the checkpoint). Returns the session
     /// handle and a restore report (warnings included).
     #[allow(clippy::too_many_arguments)]
@@ -620,6 +623,7 @@ impl Browser {
         isolation: Option<&str>,
         allowed_domains: &[String],
         ttl_seconds: u64,
+        quota: jx_core::UsageQuota,
     ) -> JxResult<(crate::browser::SessionHandle, Value)> {
         let root = self.checkpoints_root();
         // Prune expired first so an expired checkpoint reads as gone.
@@ -650,9 +654,25 @@ impl Browser {
                 }
             };
         let handle = if context_mode {
-            self.new_session_context(owner, mode, permission, None, allowed_domains, ttl_seconds)?
+            self.new_session_context_quota(
+                owner,
+                mode,
+                permission,
+                None,
+                allowed_domains,
+                ttl_seconds,
+                quota,
+            )?
         } else {
-            self.new_session_scoped(owner, mode, permission, None, allowed_domains, ttl_seconds)?
+            self.new_session_scoped_quota(
+                owner,
+                mode,
+                permission,
+                None,
+                allowed_domains,
+                ttl_seconds,
+                quota,
+            )?
         };
         let state = value.get("state").cloned().unwrap_or(json!({}));
         let applied = {

@@ -3459,6 +3459,85 @@ fn shadow_dom_snapshot_locators_actions_and_closed_root() {
 }
 
 #[test]
+fn shadow_recording_export_and_replay() {
+    let Some(b) = browser("shadow-replay") else {
+        return;
+    };
+    let base = serve(&[(
+        "/shadow",
+        r#"<!doctype html><html><body><x-login></x-login><script>
+          class XLogin extends HTMLElement {
+            connectedCallback() {
+              const r = this.attachShadow({mode:'open'});
+              r.innerHTML = '<label>Email <input id="email"></label>' +
+                '<button id="go">Shadow Go</button>';
+              r.getElementById('go').onclick = () => {
+                window.__out = 'shadow:' + r.getElementById('email').value;
+              };
+            }
+          }
+          customElements.define('x-login', XLogin);
+        </script></body></html>"#,
+    )]);
+    // Record a flow whose fill/click targets live in a shadow root.
+    let export = {
+        let handle = b.new_session("agent-a").unwrap();
+        let mut s = handle.lock().unwrap();
+        let page = s.active().unwrap();
+        page.goto(&format!("{base}/shadow")).unwrap();
+        page.fill(
+            &Locator {
+                label: Some("Email".into()),
+                exact: Some(true),
+                ..Default::default()
+            },
+            "ada@example.com",
+        )
+        .unwrap();
+        page.click(&Locator::css("#go")).unwrap();
+        assert_eq!(
+            page.evaluate("window.__out").unwrap().as_str(),
+            Some("shadow:ada@example.com")
+        );
+        page.recording_export()
+    };
+    let exported = serde_json::to_string(&export).unwrap();
+    assert!(
+        !exported.contains("ada@example.com"),
+        "typed text must stay a placeholder: {exported}"
+    );
+    let mut subs = serde_json::Map::new();
+    for p in export["placeholders"].as_array().unwrap() {
+        let name = p["name"].as_str().unwrap();
+        let value = match p["kind"].as_str().unwrap() {
+            "fill" => "grace@example.com".to_string(),
+            other => panic!("unexpected placeholder kind {other}"),
+        };
+        subs.insert(name.to_string(), serde_json::json!(value));
+    }
+    // Replay pierces the shadow root on a fresh session.
+    {
+        let handle = b.new_session("agent-b").unwrap();
+        let mut s = handle.lock().unwrap();
+        let page = s.active().unwrap();
+        let report = page
+            .replay(
+                &export["steps"],
+                &serde_json::Value::Object(subs),
+                Duration::from_secs(10),
+                true,
+            )
+            .unwrap();
+        assert_eq!(report["failed_at"], serde_json::Value::Null, "{report}");
+        assert_eq!(
+            page.evaluate("window.__out").unwrap().as_str(),
+            Some("shadow:grace@example.com")
+        );
+    }
+    b.shutdown();
+}
+
+#[test]
 fn checkpoint_resume_across_restart() {
     let Some(b) = browser("checkpoint") else {
         return;
@@ -3596,7 +3675,8 @@ fn checkpoint_resume_across_restart() {
             Permission::Interact,
             None,
             &[],
-            0
+            0,
+            jx_core::UsageQuota::default()
         )
         .is_err());
     assert!(b.delete_checkpoint("agent-b", &checkpoint_id).is_err());
@@ -3646,6 +3726,10 @@ fn checkpoint_resume_across_restart() {
             None,
             &[],
             0,
+            jx_core::UsageQuota {
+                max_actions: Some(500),
+                max_snapshot_bytes: None,
+            },
         )
         .expect("restore");
     assert_eq!(report["tabs_restored"], 2, "report: {report}");
@@ -3660,6 +3744,11 @@ fn checkpoint_resume_across_restart() {
         assert!(info.tabs[0].url.contains("/app"), "tabs: {:?}", info.tabs);
         assert!(info.tabs[1].url.contains("/other"));
         assert!(info.tabs[1].is_active, "active tab restored");
+        // Usage counters are not persisted: restore starts fresh,
+        // with the caller's quota (never the checkpoint's).
+        assert_eq!(info.usage.actions_total, 0);
+        assert_eq!(info.usage.quota.max_actions, Some(500));
+        assert_eq!(info.takeover.status, "idle");
         // Emulation, policies, routes restored; body capture off.
         assert_eq!(s.emulation_state()["viewport"]["width"], 800);
         assert_eq!(s.emulation_state()["locale"], "de-DE");
@@ -3715,6 +3804,7 @@ fn checkpoint_resume_across_restart() {
             None,
             &[],
             0,
+            jx_core::UsageQuota::default(),
         )
         .unwrap_err();
     assert!(err.to_string().contains("corrupt"), "err: {err}");

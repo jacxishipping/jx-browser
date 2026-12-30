@@ -1096,6 +1096,8 @@ fn human_takeover_flow() {
         max_sessions: Some(2),
         allowed_domains: vec![],
         session_ttl_seconds: Some(600),
+        max_actions_per_session: None,
+        max_snapshot_bytes_per_session: None,
     };
     let server = start_server_tokens(b, Some(TOKEN), vec![scoped]);
     let addr = server.addr;

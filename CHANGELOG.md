@@ -7,6 +7,51 @@ workspace and both SDKs; bump them together (workspace `Cargo.toml`,
 
 ## [Unreleased]
 
+Wave-4 agent feature pass (four parallel branches, MCP tools 70 → 78):
+
+- Shadow DOM: snapshots (compact/interactive), every locator
+  strategy except `xpath`, text/link/table extraction, and
+  selector/text waits pierce open shadow roots (nested, depth 10);
+  strict counting/`nth` span boundaries in composed-tree order,
+  refs stay stable inside roots, selectors show the boundary
+  (`x-login >> #go`). Recorded shadow actions replay through the
+  same locators. Residuals: closed roots are inaccessible by
+  platform design — invisible to snapshots/text/locators, though
+  Chromium's accessibility tree still names their controls;
+  `xpath` does not pierce; a CSS descendant selector spanning a
+  boundary (`x-login button`) does not match.
+- Session checkpoints: `browser_checkpoint_session` (ADMIN) plus
+  list/restore/delete, for resume after a server restart — tabs +
+  active tab, cookies + current-origin localStorage, emulation,
+  dialog/popup policy, route rules, in per-owner `0600` credential
+  files (32/owner, TTL default 7 days). Permission, domains, TTL
+  and usage quota come from the restoring caller, never the
+  checkpoint; usage counters restart at zero and takeover state
+  starts `idle`. Residuals: localStorage is active-origin only;
+  fulfill route bodies/headers are dropped on restore (empty body,
+  `content-type` only, counted and warned); permission grants and
+  body capture are not persisted.
+- Usage accounting: `browser_get_usage` plus `SessionInfo.usage`
+  (actions by type, errors, returned snapshot/compact/screenshot/
+  PDF bytes, network requests/bytes, duration, tabs — counts and
+  sizes only), per-session quotas (`max_actions`,
+  `max_snapshot_bytes`; global config and scoped-token quotas
+  intersect), and per-owner `/metrics` gauges. Status, usage,
+  close and takeover wait/state are never quota-blocked.
+  Residuals: raw-CDP endpoint traffic bypasses accounting (trusted
+  operator surface); owner metrics sum live sessions only, so they
+  decrease when a session closes; human viewer input is not
+  counted as agent actions.
+- Human takeover: `browser_request_human` / `browser_wait_for_human`
+  / `browser_get_takeover` — the agent pauses for a captcha/login/
+  2FA, the human drives the authenticated viewer and marks done;
+  input/completion require the operator token or an ADMIN-ceiling
+  scoped token, so an agent cannot complete its own request; audit
+  carries who/when/reason/outcome/input count, never input content.
+  Residuals: the pause is cooperative (the agent must call
+  wait; nothing preempts an in-flight action), and the viewer is a
+  single-operator surface, not a multi-human queue.
+
 Wave-3 agent feature pass (four parallel branches, MCP tools 58 → 70):
 
 - Recording: export a session's recorded steps as a validated,
