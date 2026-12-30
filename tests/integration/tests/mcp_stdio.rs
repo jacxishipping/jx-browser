@@ -176,7 +176,7 @@ fn mcp_stdio_end_to_end() {
     // first is allowlisted (via the config file the MCP server now honors);
     // the second stays blocked by the default private-address policy.
     let allowed_url = serve(
-        "<!doctype html><html><head><title>MCP E2E</title></head><body><h1>MCP E2E</h1><button id='b' onclick=\"document.title='Pressed'\">Press</button><a href='/more'>More</a></body></html>",
+        "<!doctype html><html><head><title>MCP E2E</title></head><body><h1>MCP E2E</h1><button id='b' onclick=\"document.title='Pressed'\">Press</button><a href='/more'>More</a><input id='up' type='file' style='display:none'><input id='cb' type='checkbox'><select id='sel'><option value='a'>Alpha</option><option value='b'>Beta</option></select><div id='src' draggable='true' style='width:100px;height:50px;position:absolute;left:20px;top:220px;background:#cde'>drag</div><div id='dst' style='width:140px;height:70px;position:absolute;left:300px;top:220px;background:#dec'>drop</div><script>document.getElementById('up').addEventListener('change',e=>{document.title='up:'+e.target.files[0].name});document.getElementById('b').addEventListener('dblclick',()=>{document.title='Doubled'});const d=document.getElementById('dst');d.addEventListener('dragover',e=>e.preventDefault());d.addEventListener('drop',e=>{e.preventDefault();document.title='Dropped'});</script></body></html>",
     );
     let blocked_url = serve("<!doctype html><title>Blocked</title><h1>Blocked</h1>");
     let config =
@@ -210,6 +210,12 @@ fn mcp_stdio_end_to_end() {
         "browser_click",
         "browser_screenshot",
         "browser_get_interactive_elements",
+        "browser_double_click",
+        "browser_select_option",
+        "browser_check",
+        "browser_uncheck",
+        "browser_upload_files",
+        "browser_drag_and_drop",
     ] {
         assert!(names.contains(&required), "missing {required}");
     }
@@ -265,6 +271,40 @@ fn mcp_stdio_end_to_end() {
     assert_eq!(content[0]["mimeType"], "image/png");
     let data = content[0]["data"].as_str().unwrap();
     assert!(data.starts_with("iVBORw0KG"), "PNG base64 prefix");
+
+    // Form/action tools: upload (hidden input), check/uncheck, select,
+    // double-click, drag-and-drop. Session is ADMIN, covering the
+    // DOWNLOAD permission upload requires.
+    let upload = std::env::temp_dir().join(format!("jx-mcp-upload-{}.txt", std::process::id()));
+    std::fs::write(&upload, b"mcp upload").unwrap();
+    let (content, is_error) = mcp.call_tool(
+        "browser_upload_files",
+        json!({ "session_id": session_id, "locator": { "css": "#up" },
+                "files": [upload.to_string_lossy()] }),
+    );
+    assert!(!is_error, "upload failed: {content:?}");
+    for (tool, args) in [
+        ("browser_check", json!({ "locator": { "css": "#cb" } })),
+        ("browser_uncheck", json!({ "locator": { "css": "#cb" } })),
+        (
+            "browser_select_option",
+            json!({ "locator": { "css": "#sel" }, "value": "Beta" }),
+        ),
+        (
+            "browser_double_click",
+            json!({ "locator": { "css": "#b" } }),
+        ),
+        (
+            "browser_drag_and_drop",
+            json!({ "source": { "css": "#src" }, "target": { "css": "#dst" } }),
+        ),
+    ] {
+        let mut args = args;
+        args["session_id"] = json!(session_id);
+        let (content, is_error) = mcp.call_tool(tool, args);
+        assert!(!is_error, "{tool} failed: {content:?}");
+    }
+    let _ = std::fs::remove_file(&upload);
 
     // Close.
     let (_, is_error) = mcp.call_tool("browser_close", json!({ "session_id": session_id }));

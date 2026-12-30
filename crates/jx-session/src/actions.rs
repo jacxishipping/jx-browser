@@ -227,3 +227,218 @@ pub fn set_checked(conn: &mut CdpConnection, selector: &str, checked: bool) -> J
         )),
     }
 }
+
+/// Bounds for one upload: an agent must not be able to point the browser
+/// at an unbounded set of local files in a single call.
+pub const MAX_UPLOAD_FILES: usize = 32;
+pub const MAX_UPLOAD_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_UPLOAD_PATH_CHARS: usize = 4096;
+
+/// Validate upload paths and return canonical absolute paths for CDP.
+/// Every path must exist and be a regular file (symlinks are resolved by
+/// canonicalization, so the browser gets the real target). Contents are
+/// never read here.
+pub fn validate_upload_files(paths: &[String]) -> JxResult<Vec<String>> {
+    if paths.is_empty() {
+        return Err(JxError::invalid_argument(
+            "upload requires at least one file path",
+        ));
+    }
+    if paths.len() > MAX_UPLOAD_FILES {
+        return Err(JxError::invalid_argument(format!(
+            "upload accepts at most {MAX_UPLOAD_FILES} files, got {}",
+            paths.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        if path.is_empty() || path.chars().count() > MAX_UPLOAD_PATH_CHARS {
+            return Err(JxError::invalid_argument(
+                "upload file path is empty or too long",
+            ));
+        }
+        let canonical = std::fs::canonicalize(path).map_err(|e| {
+            JxError::invalid_argument(format!("upload file {path:?} cannot be resolved: {e}"))
+        })?;
+        let meta = std::fs::metadata(&canonical).map_err(|e| {
+            JxError::invalid_argument(format!("upload file {path:?} cannot be stat'ed: {e}"))
+        })?;
+        if !meta.is_file() {
+            return Err(JxError::invalid_argument(format!(
+                "upload path {path:?} is not a regular file"
+            )));
+        }
+        if meta.len() > MAX_UPLOAD_FILE_BYTES {
+            return Err(JxError::invalid_argument(format!(
+                "upload file {path:?} is {} bytes, over the {MAX_UPLOAD_FILE_BYTES} byte cap",
+                meta.len()
+            )));
+        }
+        out.push(canonical.to_string_lossy().into_owned());
+    }
+    Ok(out)
+}
+
+/// Set `files` (already validated) on the `<input type=file>` matched by
+/// `selector` via `DOM.setFileInputFiles`. The input may be hidden.
+/// Errors when the element is not a file input, or when several files are
+/// given for an input without `multiple`.
+pub fn set_file_input_files(
+    conn: &mut CdpConnection,
+    selector: &str,
+    files: &[String],
+) -> JxResult<()> {
+    let sel = serde_json::to_string(selector)?;
+    let v = jx_dom::dom::evaluate(
+        conn,
+        &format!(
+            "(() => {{ const el = document.querySelector({sel}); if (!el) return {{ ok: false, why: 'missing' }}; if (el.tagName !== 'INPUT' || el.type !== 'file') return {{ ok: false, why: 'not a file input' }}; return {{ ok: true, multiple: !!el.multiple, disabled: !!el.disabled }}; }})()"
+        ),
+    )?;
+    if v.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(JxError::new(
+            ErrorKind::ElementNotFound,
+            format!(
+                "cannot upload to {selector}: {}",
+                v.get("why").and_then(Value::as_str).unwrap_or("unknown")
+            ),
+        ));
+    }
+    if v.get("disabled").and_then(Value::as_bool) == Some(true) {
+        return Err(JxError::invalid_argument(format!(
+            "file input {selector} is disabled"
+        )));
+    }
+    if files.len() > 1 && v.get("multiple").and_then(Value::as_bool) != Some(true) {
+        return Err(JxError::invalid_argument(format!(
+            "file input {selector} does not accept multiple files ({} given)",
+            files.len()
+        )));
+    }
+    // DOM.setFileInputFiles needs a node reference: take the element's
+    // objectId from a by-reference evaluate.
+    let result = conn.call(
+        "Runtime.evaluate",
+        json!({
+            "expression": format!("document.querySelector({sel})"),
+            "returnByValue": false,
+        }),
+    )?;
+    let object_id = result
+        .get("result")
+        .and_then(|r| r.get("objectId"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            JxError::new(
+                ErrorKind::Protocol,
+                "file input evaluate returned no objectId",
+            )
+        })?
+        .to_string();
+    conn.call("DOM.enable", json!({}))?;
+    conn.call(
+        "DOM.setFileInputFiles",
+        json!({ "files": files, "objectId": object_id }),
+    )?;
+    Ok(())
+}
+
+/// Drag with real mouse events from one viewport point to another:
+/// move, press, stepped moves with the button held (so HTML5 drag and
+/// pointer-based sortable lists both see a drag, not a teleport), release.
+pub fn drag_at(conn: &mut CdpConnection, from: (f64, f64), to: (f64, f64)) -> JxResult<()> {
+    const STEPS: u32 = 12;
+    // Not pipelined: Chromium starts an HTML5 drag asynchronously after
+    // press + first moves, and a single batch of events can outrun it
+    // (verified: pipelined drag produced neither drop nor mouseup).
+    let send = |conn: &mut CdpConnection, params: Value| {
+        conn.call("Input.dispatchMouseEvent", params).map(|_| ())
+    };
+    send(
+        conn,
+        json!({ "type": "mouseMoved", "x": from.0, "y": from.1 }),
+    )?;
+    send(
+        conn,
+        json!({ "type": "mousePressed", "x": from.0, "y": from.1, "button": "left", "buttons": 1, "clickCount": 1 }),
+    )?;
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    for i in 1..=STEPS {
+        let t = f64::from(i) / f64::from(STEPS);
+        send(
+            conn,
+            json!({
+                "type": "mouseMoved",
+                "x": from.0 + (to.0 - from.0) * t,
+                "y": from.1 + (to.1 - from.1) * t,
+                "button": "left",
+                "buttons": 1,
+            }),
+        )?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    send(
+        conn,
+        json!({ "type": "mouseReleased", "x": to.0, "y": to.1, "button": "left", "buttons": 0, "clickCount": 1 }),
+    )
+}
+
+/// Drag between two elements by selector. Both centres are read in one
+/// evaluate after scrolling the target into view, so the coordinates are
+/// consistent; errors when either centre ends up outside the viewport
+/// (the two elements cannot be on screen together).
+pub fn drag_between(conn: &mut CdpConnection, from_sel: &str, to_sel: &str) -> JxResult<()> {
+    let from = serde_json::to_string(from_sel)?;
+    let to = serde_json::to_string(to_sel)?;
+    let v = jx_dom::dom::evaluate(
+        conn,
+        &format!(
+            "(() => {{ const a = document.querySelector({from}); const b = document.querySelector({to}); if (!a || !b) return null; b.scrollIntoView({{ block: 'center', inline: 'center' }}); const ra = a.getBoundingClientRect(); const rb = b.getBoundingClientRect(); return {{ from: [ra.x + ra.width / 2, ra.y + ra.height / 2], to: [rb.x + rb.width / 2, rb.y + rb.height / 2], vw: window.innerWidth, vh: window.innerHeight }}; }})()"
+        ),
+    )?;
+    let point = |key: &str| -> Option<(f64, f64)> {
+        let a = v.get(key)?.as_array()?;
+        Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?))
+    };
+    let (Some(from_xy), Some(to_xy)) = (point("from"), point("to")) else {
+        return Err(JxError::new(
+            ErrorKind::ElementNotFound,
+            "drag source or target no longer in the document",
+        ));
+    };
+    let vw = v.get("vw").and_then(Value::as_f64).unwrap_or(0.0);
+    let vh = v.get("vh").and_then(Value::as_f64).unwrap_or(0.0);
+    for (label, (x, y)) in [("source", from_xy), ("target", to_xy)] {
+        if x < 0.0 || y < 0.0 || x > vw || y > vh {
+            return Err(JxError::invalid_argument(format!(
+                "drag {label} centre ({x:.0}, {y:.0}) is outside the {vw:.0}x{vh:.0} viewport; source and target must be visible together"
+            )));
+        }
+    }
+    drag_at(conn, from_xy, to_xy)
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    #[test]
+    fn upload_validation_bounds_and_regular_files() {
+        assert!(validate_upload_files(&[]).is_err());
+        let many: Vec<String> = (0..=MAX_UPLOAD_FILES)
+            .map(|i| format!("/tmp/{i}"))
+            .collect();
+        assert!(validate_upload_files(&many).is_err());
+        assert!(validate_upload_files(&["/definitely/not/here.bin".to_string()]).is_err());
+        assert!(
+            validate_upload_files(&["/tmp".to_string()]).is_err(),
+            "directory"
+        );
+        let f = std::env::temp_dir().join(format!("jx-upload-unit-{}", std::process::id()));
+        std::fs::write(&f, b"hello").unwrap();
+        let ok = validate_upload_files(&[f.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(ok.len(), 1);
+        assert!(ok[0].starts_with('/'));
+        let _ = std::fs::remove_file(&f);
+    }
+}

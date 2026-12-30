@@ -24,8 +24,13 @@ pub enum Operation {
     Hover,
     Scroll,
     SelectOption,
+    Check,
+    DragAndDrop,
     // DOWNLOAD
     Download,
+    /// Setting files on a file input exposes local files to the page,
+    /// so it sits above INTERACT with downloads.
+    UploadFile,
     // NETWORK
     GetNetworkLogs,
     InterceptNetwork,
@@ -46,10 +51,9 @@ impl Operation {
             | Screenshot
             | GetText
             | GetStatus => Permission::Read,
-            Navigate | Click | Type | Fill | Press | Hover | Scroll | SelectOption => {
-                Permission::Interact
-            }
-            Download => Permission::Download,
+            Navigate | Click | Type | Fill | Press | Hover | Scroll | SelectOption | Check
+            | DragAndDrop => Permission::Interact,
+            Download | UploadFile => Permission::Download,
             GetNetworkLogs | InterceptNetwork => Permission::Network,
             ManageSession | ConfigureRuntime | ManagePermissions => Permission::Admin,
         }
@@ -73,6 +77,9 @@ impl Operation {
             Hover => "hover",
             Scroll => "scroll",
             SelectOption => "select_option",
+            Check => "check",
+            DragAndDrop => "drag_and_drop",
+            UploadFile => "upload_file",
             Download => "download",
             GetNetworkLogs => "get_network_logs",
             InterceptNetwork => "intercept_network",

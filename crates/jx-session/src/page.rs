@@ -6,8 +6,8 @@ use jx_core::{
     NetworkEvent, ScreenshotFormat, ScreenshotOptions, TabId,
 };
 use jx_dom::snapshot::{
-    build_snapshot, filter_snapshot, resolve_locator, resolve_locator_wait, ElementSnapshot,
-    LocatorOutcome,
+    build_snapshot, filter_snapshot, resolve_locator, resolve_locator_any, resolve_locator_wait,
+    ElementSnapshot, LocatorOutcome,
 };
 use jx_network::{policy::NavigationPolicy, recorder::NetworkRecorder};
 use serde_json::{json, Value};
@@ -764,6 +764,80 @@ impl Page {
         })?;
         super::actions::set_checked(&mut self.conn, &sel, false)?;
         Ok(out)
+    }
+
+    /// Set local files on an `<input type=file>`. The input may be hidden
+    /// (the common styled-label pattern), so resolution does not require
+    /// visibility, but it does auto-wait for the element to appear.
+    /// Paths are validated (exist, regular files, bounded count/size)
+    /// before any CDP call; the trace records only the file count, never
+    /// paths or contents.
+    pub fn upload_files(
+        &mut self,
+        locator: &Locator,
+        paths: &[String],
+    ) -> JxResult<LocatorOutcome> {
+        let files = super::actions::validate_upload_files(paths)?;
+        self.record(
+            "upload_files",
+            json!({ "locator": locator.describe(), "files": files.len() }),
+        );
+        let deadline = Instant::now() + self.action_timeout;
+        let out = loop {
+            match resolve_locator_any(&mut self.conn, locator) {
+                Ok(out) => break out,
+                Err(e) if Instant::now() < deadline => {
+                    let _ = e;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let sel = out.element.selector.clone().ok_or_else(|| {
+            JxError::new(
+                ErrorKind::ElementNotFound,
+                "resolved element has no selector",
+            )
+        })?;
+        super::actions::set_file_input_files(&mut self.conn, &sel, &files)?;
+        Ok(out)
+    }
+
+    /// Drag from one element to another with real mouse events (press,
+    /// stepped moves, release). Both elements are auto-waited; they must
+    /// be visible in the viewport together.
+    pub fn drag_and_drop(
+        &mut self,
+        source: &Locator,
+        target: &Locator,
+    ) -> JxResult<(LocatorOutcome, LocatorOutcome)> {
+        self.record(
+            "drag_and_drop",
+            json!({ "source": source.describe(), "target": target.describe() }),
+        );
+        let from = self.resolve_for_action(source)?;
+        let to = self.resolve_for_action(target)?;
+        match (&from.element.selector, &to.element.selector) {
+            (Some(a), Some(b)) => {
+                let (a, b) = (a.clone(), b.clone());
+                super::actions::drag_between(&mut self.conn, &a, &b)?;
+            }
+            _ => {
+                let centre = |o: &LocatorOutcome| -> JxResult<(f64, f64)> {
+                    o.element
+                        .bounding_box
+                        .map(|b| (b.x + b.width / 2.0, b.y + b.height / 2.0))
+                        .ok_or_else(|| {
+                            JxError::new(
+                                ErrorKind::ElementNotFound,
+                                "drag endpoint has no bounding box or selector",
+                            )
+                        })
+                };
+                super::actions::drag_at(&mut self.conn, centre(&from)?, centre(&to)?)?;
+            }
+        }
+        Ok((from, to))
     }
 
     // ----- Visual -----
