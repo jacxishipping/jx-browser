@@ -102,6 +102,21 @@ fn key_events(key: &str) -> Vec<Value> {
     if modifiers != 0 {
         up["modifiers"] = json!(modifiers);
     }
+    if modifiers & 4 != 0 {
+        // macOS Cmd shortcuts need the Meta key itself held, not just
+        // the modifiers bitmask (verified by clipboard fallback
+        // silently no-oping on macOS CI with bitmask alone).
+        let meta_down = json!({
+            "type": "keyDown", "key": "Meta", "code": "MetaLeft",
+            "windowsVirtualKeyCode": 91, "nativeVirtualKeyCode": 91,
+            "modifiers": modifiers
+        });
+        let meta_up = json!({
+            "type": "keyUp", "key": "Meta", "code": "MetaLeft",
+            "windowsVirtualKeyCode": 91, "nativeVirtualKeyCode": 91
+        });
+        return vec![meta_down, down, up, meta_up];
+    }
     vec![down, up]
 }
 
