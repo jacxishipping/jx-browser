@@ -5,7 +5,9 @@ workspace and both SDKs; bump them together (workspace `Cargo.toml`,
 `packages/typescript-sdk/package.json`, `packages/shared-types/package.json`,
 `packages/python-sdk/pyproject.toml`, and the SDK `clientInfo` strings).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-31
+
+Waves 3–6 agent feature passes (MCP tools 58 → 91), detailed below.
 
 Wave-6 agent feature pass (four parallel branches, MCP tools 81 → 91):
 

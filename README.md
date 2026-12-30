@@ -18,7 +18,7 @@ Rust core ──► Chromium (headless shell / full) ──► CDP
 
 ## Status
 
-Version `0.5.0`. Everything below is implemented and tested against a
+Version `0.6.0`. Everything below is implemented and tested against a
 real Chromium on Linux (see `CHANGELOG.md`):
 
 | Area | State |
@@ -110,7 +110,7 @@ install aborts on any mismatch):
 curl -fsSL https://raw.githubusercontent.com/jacxishipping/jx-browser/master/install.sh | sh
 # pinned version / custom dir:
 curl -fsSL https://raw.githubusercontent.com/jacxishipping/jx-browser/master/install.sh \
-  | sh -s -- --version v0.5.0 --install-dir "$HOME/bin"
+  | sh -s -- --version v0.6.0 --install-dir "$HOME/bin"
 ```
 
 Windows PowerShell (installs to `%LOCALAPPDATA%\Programs\jx-browser`,

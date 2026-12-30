@@ -10,7 +10,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jx-api"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jx-cdp",
  "jx-compress",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "jx-browser"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jx-api",
  "jx-cdp",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "jx-cdp"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jx-core",
  "libc",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "jx-compress"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jx-core",
  "jx-dom",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "jx-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "jx-dom"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jx-cdp",
  "jx-core",
@@ -82,14 +82,14 @@ dependencies = [
 
 [[package]]
 name = "jx-integration"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "jx-network"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jx-cdp",
  "jx-core",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "jx-permission"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jx-core",
  "serde",
@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "jx-platform"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jx-core",
  "libc",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "jx-process"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jx-cdp",
  "jx-core",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "jx-resource"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jx-core",
  "serde",
@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "jx-session"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jx-cdp",
  "jx-compress",

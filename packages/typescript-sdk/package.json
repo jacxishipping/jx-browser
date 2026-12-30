@@ -1,6 +1,6 @@
 {
   "name": "@jx-browser/sdk",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "TypeScript SDK for JX Browser, the agent-native browser runtime",
   "type": "module",
   "main": "./dist/index.js",
