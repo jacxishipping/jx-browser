@@ -126,7 +126,7 @@ pub struct CompactElement {
     /// Accessible name, when it differs from `label`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Associated <label> text, when it differs from `label`.
+    /// Associated `<label>` text, when it differs from `label`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_text: Option<String>,
     /// Placeholder, when it differs from `label`/`value`.
