@@ -747,7 +747,9 @@ fn make_browser(cfg: &BrowserConfig) -> JxResult<jx_session::Browser> {
         extra_args: cfg.extra_args.clone(),
         transport: cfg.cdp_transport,
     };
-    jx_session::Browser::new(handle)
+    let browser = jx_session::Browser::new(handle)?;
+    browser.set_default_quota(cfg.usage_quota());
+    Ok(browser)
 }
 
 /// Install SIGINT/SIGTERM handlers that request a clean shutdown, so the

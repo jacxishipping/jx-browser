@@ -797,7 +797,8 @@ impl Session {
                 i += 1;
                 continue;
             }
-            let page = self.pages.remove(i);
+            let mut page = self.pages.remove(i);
+            self.retire_page_totals(&mut page);
             self.record_tab_event(json!({
                 "type": "tab_closed",
                 "tab_id": page.id.to_string(),

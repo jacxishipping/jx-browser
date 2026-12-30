@@ -65,6 +65,26 @@ pub struct NetworkRecorder {
     capture_bodies: bool,
     max_body_bytes: usize,
     pending_bodies: std::collections::VecDeque<PendingBody>,
+    /// Cumulative usage totals. Unlike `events` (a bounded ring),
+    /// these never roll off, so accounting stays true for long
+    /// sessions. Counts/bytes only, no content.
+    total_requests: u64,
+    total_responses: u64,
+    total_failed: u64,
+    total_bytes_in: u64,
+    total_bytes_out: u64,
+}
+
+/// Cumulative network totals observed by a recorder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetworkTotals {
+    pub requests: u64,
+    pub responses: u64,
+    pub failed: u64,
+    /// Wire bytes in (`encodedDataLength`, headers included).
+    pub bytes_in: u64,
+    /// Request-body (`postData`) bytes out; headers not counted.
+    pub bytes_out: u64,
 }
 
 impl NetworkRecorder {
@@ -77,6 +97,23 @@ impl NetworkRecorder {
             capture_bodies: false,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             pending_bodies: std::collections::VecDeque::new(),
+            total_requests: 0,
+            total_responses: 0,
+            total_failed: 0,
+            total_bytes_in: 0,
+            total_bytes_out: 0,
+        }
+    }
+
+    /// Cumulative totals since creation (not cleared by `clear`:
+    /// accounting is for the session's whole life).
+    pub fn totals(&self) -> NetworkTotals {
+        NetworkTotals {
+            requests: self.total_requests,
+            responses: self.total_responses,
+            failed: self.total_failed,
+            bytes_in: self.total_bytes_in,
+            bytes_out: self.total_bytes_out,
         }
     }
 
@@ -224,6 +261,11 @@ impl NetworkRecorder {
                     .unwrap_or("GET")
                     .to_string();
                 let headers = header_map(req.get("headers"));
+                self.total_requests = self.total_requests.saturating_add(1);
+                // postData length only; the body itself is never stored.
+                if let Some(body) = req.get("postData").and_then(Value::as_str) {
+                    self.total_bytes_out = self.total_bytes_out.saturating_add(body.len() as u64);
+                }
                 // Bound in-flight tracking: a page flooding requests that
                 // never finish must not grow this map without limit.
                 if self.inflight.len() >= 4096 {
@@ -270,6 +312,7 @@ impl NetworkRecorder {
                     .inflight
                     .get(&request_id)
                     .map(|(_, _, started)| started.elapsed().as_secs_f64() * 1000.0);
+                self.total_responses = self.total_responses.saturating_add(1);
                 let event = NetworkEvent {
                     event: "response".into(),
                     request_id,
@@ -292,6 +335,22 @@ impl NetworkRecorder {
             "Network.loadingFinished" => {
                 let request_id = ev.params.get("requestId")?.as_str()?;
                 self.inflight.remove(request_id);
+                let encoded = ev
+                    .params
+                    .get("encodedDataLength")
+                    .and_then(Value::as_f64)
+                    .map(|n| n.max(0.0) as u64);
+                if let Some(n) = encoded {
+                    self.total_bytes_in = self.total_bytes_in.saturating_add(n);
+                    if let Some(resp) = self
+                        .events
+                        .iter_mut()
+                        .rev()
+                        .find(|e| e.event == "response" && e.request_id == request_id)
+                    {
+                        resp.body_bytes = Some(n);
+                    }
+                }
                 if self.capture_bodies {
                     if self.pending_bodies.len() >= MAX_PENDING_BODIES {
                         self.pending_bodies.pop_front();
@@ -320,6 +379,7 @@ impl NetworkRecorder {
                     .inflight
                     .remove(&request_id)
                     .map(|(_, _, started)| started.elapsed().as_secs_f64() * 1000.0);
+                self.total_failed = self.total_failed.saturating_add(1);
                 let event = NetworkEvent {
                     event: "failed".into(),
                     request_id,
@@ -554,6 +614,41 @@ mod tests {
         assert_eq!(resp.status, Some(200));
         assert_eq!(resp.headers["Set-Cookie"], "[REDACTED]");
         assert!(resp.duration_ms.unwrap() >= 5.0);
+    }
+
+    #[test]
+    fn totals_are_cumulative_and_survive_ring_and_clear() {
+        let mut rec = NetworkRecorder::new(2);
+        rec.handle(&ev(
+            "Network.requestWillBeSent",
+            json!({ "requestId": "1", "request": { "url": "https://e.com/", "method": "POST", "postData": "hello" } }),
+        ));
+        rec.handle(&ev(
+            "Network.responseReceived",
+            json!({ "requestId": "1", "response": { "url": "https://e.com/", "status": 200, "mimeType": "text/html", "headers": {} } }),
+        ));
+        rec.handle(&ev(
+            "Network.loadingFinished",
+            json!({ "requestId": "1", "encodedDataLength": 1234 }),
+        ));
+        rec.handle(&ev(
+            "Network.requestWillBeSent",
+            json!({ "requestId": "2", "request": { "url": "https://e.com/x", "method": "GET" } }),
+        ));
+        rec.handle(&ev(
+            "Network.loadingFailed",
+            json!({ "requestId": "2", "errorText": "net::ERR_FAILED" }),
+        ));
+        let t = rec.totals();
+        assert_eq!(t.requests, 2);
+        assert_eq!(t.responses, 1);
+        assert_eq!(t.failed, 1);
+        assert_eq!(t.bytes_in, 1234);
+        assert_eq!(t.bytes_out, 5);
+        // Response event carries the wire size even without capture.
+        assert!(rec.events().iter().all(|e| e.body.is_none()));
+        rec.clear();
+        assert_eq!(rec.totals(), t);
     }
 
     #[test]

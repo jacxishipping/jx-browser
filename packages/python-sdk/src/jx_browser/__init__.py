@@ -756,6 +756,10 @@ class Session:
     def status(self) -> dict[str, Any]:
         return _json_of(self._call("browser_get_status"))
 
+    def usage(self) -> dict[str, Any]:
+        """Per-session usage counters and quota (counts/bytes only)."""
+        return _json_of(self._call("browser_get_usage"))
+
     def close(self) -> None:
         if self._closed:
             return

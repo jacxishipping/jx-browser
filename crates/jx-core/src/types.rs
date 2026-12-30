@@ -481,6 +481,76 @@ pub struct TabInfo {
     pub is_active: bool,
 }
 
+/// Per-session usage quota. `None` = unlimited for that dimension.
+/// Quotas are checked before an action runs: `max_actions` blocks
+/// further countable operations once reached, and
+/// `max_snapshot_bytes` blocks further snapshot-class reads
+/// (DOM/accessibility/elements/compact/text) once the returned
+/// snapshot+compact bytes reach it. A single response may cross the
+/// byte quota; the next snapshot read is then refused. Status,
+/// usage and close are never quota-blocked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageQuota {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_actions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_snapshot_bytes: Option<u64>,
+}
+
+impl UsageQuota {
+    /// The stricter of two quotas, per dimension.
+    pub fn intersect(self, other: UsageQuota) -> UsageQuota {
+        fn min(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+            match (a, b) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (x, None) => x,
+                (None, y) => y,
+            }
+        }
+        UsageQuota {
+            max_actions: min(self.max_actions, other.max_actions),
+            max_snapshot_bytes: min(self.max_snapshot_bytes, other.max_snapshot_bytes),
+        }
+    }
+    pub fn is_unlimited(&self) -> bool {
+        self.max_actions.is_none() && self.max_snapshot_bytes.is_none()
+    }
+}
+
+/// Cumulative per-session usage counters. Counts and byte sizes
+/// only — never content (no URLs, text, headers or bodies).
+/// Byte fields measure what was returned to the caller:
+/// `snapshot_bytes` = DOM/accessibility/aria/elements/text payloads,
+/// `compact_bytes` = compact-page payloads (JSON or markdown as
+/// rendered), `screenshot_bytes`/`pdf_bytes` = decoded binary size.
+/// Network bytes are what the recorder observed: `network_bytes_in`
+/// is CDP `encodedDataLength` summed over finished loads (wire
+/// bytes incl. headers); `network_bytes_out` is request-body
+/// (`postData`) bytes only, the part CDP reports — request headers
+/// are not counted.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionUsage {
+    pub actions_total: u64,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub actions_by_type: std::collections::BTreeMap<String, u64>,
+    pub errors_total: u64,
+    pub snapshot_bytes: u64,
+    pub compact_bytes: u64,
+    pub screenshot_bytes: u64,
+    pub pdf_bytes: u64,
+    pub network_requests: u64,
+    pub network_responses: u64,
+    pub network_failed: u64,
+    pub network_bytes_in: u64,
+    pub network_bytes_out: u64,
+    /// Milliseconds since the session was created (at read time).
+    pub duration_ms: u64,
+    pub tabs_current: u64,
+    pub tabs_peak: u64,
+    #[serde(default)]
+    pub quota: UsageQuota,
+}
+
 /// Information about an open session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionInfo {
@@ -497,6 +567,9 @@ pub struct SessionInfo {
     pub created_at_ms: u64,
     pub tabs: Vec<TabInfo>,
     pub suspended: bool,
+    /// Cumulative usage counters (counts/bytes only, no content).
+    #[serde(default)]
+    pub usage: SessionUsage,
 }
 
 fn default_isolation() -> String {

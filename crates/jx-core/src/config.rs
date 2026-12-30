@@ -159,6 +159,15 @@ pub struct ApiTokenConfig {
     /// Per-session TTL cap in seconds for this principal.
     #[serde(default)]
     pub session_ttl_seconds: Option<u64>,
+    /// Per-session countable-action quota for this principal.
+    /// Intersected with the global `max_actions_per_session`.
+    #[serde(default)]
+    pub max_actions_per_session: Option<u64>,
+    /// Per-session snapshot+compact returned-bytes quota for this
+    /// principal. Intersected with the global
+    /// `max_snapshot_bytes_per_session`.
+    #[serde(default)]
+    pub max_snapshot_bytes_per_session: Option<u64>,
 }
 
 fn default_ceiling() -> String {
@@ -242,6 +251,14 @@ pub struct BrowserConfig {
     /// credential. Revoke by removing the entry and restarting.
     #[serde(default)]
     pub api_tokens: Vec<ApiTokenConfig>,
+    /// Global per-session countable-action quota (all surfaces).
+    /// `None` = unlimited. Scoped-token quotas intersect with this.
+    #[serde(default)]
+    pub max_actions_per_session: Option<u64>,
+    /// Global per-session snapshot+compact returned-bytes quota.
+    /// `None` = unlimited. Scoped-token quotas intersect with this.
+    #[serde(default)]
+    pub max_snapshot_bytes_per_session: Option<u64>,
 }
 
 impl Default for BrowserConfig {
@@ -258,11 +275,31 @@ impl Default for BrowserConfig {
             cdp_endpoint_enabled: false,
             cdp_transport: CdpTransport::Tcp,
             api_tokens: Vec::new(),
+            max_actions_per_session: None,
+            max_snapshot_bytes_per_session: None,
+        }
+    }
+}
+
+impl ApiTokenConfig {
+    /// This token's per-session usage quota.
+    pub fn usage_quota(&self) -> crate::UsageQuota {
+        crate::UsageQuota {
+            max_actions: self.max_actions_per_session,
+            max_snapshot_bytes: self.max_snapshot_bytes_per_session,
         }
     }
 }
 
 impl BrowserConfig {
+    /// The global per-session usage quota from config.
+    pub fn usage_quota(&self) -> crate::UsageQuota {
+        crate::UsageQuota {
+            max_actions: self.max_actions_per_session,
+            max_snapshot_bytes: self.max_snapshot_bytes_per_session,
+        }
+    }
+
     /// Validate cross-field invariants. Returns a human-readable error.
     pub fn validate(&self) -> Result<(), String> {
         let o = &self.optimization;
@@ -310,6 +347,22 @@ impl BrowserConfig {
         if self.navigation_timeout_ms > 600_000 || self.action_timeout_ms > 600_000 {
             return Err("timeouts must be <= 600000 ms (10 min)".into());
         }
+        for (what, v, cap) in [
+            (
+                "max_actions_per_session",
+                self.max_actions_per_session,
+                10_000_000u64,
+            ),
+            (
+                "max_snapshot_bytes_per_session",
+                self.max_snapshot_bytes_per_session,
+                1_099_511_627_776u64,
+            ),
+        ] {
+            if v == Some(0) || v.is_some_and(|n| n > cap) {
+                return Err(format!("{what} must be between 1 and {cap}"));
+            }
+        }
         for t in &self.api_tokens {
             if t.name.is_empty()
                 || t.name.len() > 64
@@ -335,6 +388,25 @@ impl BrowserConfig {
             }
             if t.max_sessions == Some(0) {
                 return Err(format!("api_tokens[{}].max_sessions must be >= 1", t.name));
+            }
+            for (what, v, cap) in [
+                (
+                    "max_actions_per_session",
+                    t.max_actions_per_session,
+                    10_000_000u64,
+                ),
+                (
+                    "max_snapshot_bytes_per_session",
+                    t.max_snapshot_bytes_per_session,
+                    1_099_511_627_776u64,
+                ),
+            ] {
+                if v == Some(0) || v.is_some_and(|n| n > cap) {
+                    return Err(format!(
+                        "api_tokens[{}].{what} must be between 1 and {cap}",
+                        t.name
+                    ));
+                }
             }
         }
         for domain in self
@@ -408,6 +480,36 @@ impl BrowserConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_quota_config_validates_and_intersects() {
+        let bad = BrowserConfig {
+            max_actions_per_session: Some(0),
+            ..BrowserConfig::default()
+        };
+        assert!(bad.validate().is_err());
+        let c = BrowserConfig {
+            max_actions_per_session: Some(100),
+            max_snapshot_bytes_per_session: Some(1_000_000),
+            ..BrowserConfig::default()
+        };
+        assert!(c.validate().is_ok());
+        let global = c.usage_quota();
+        let token = crate::UsageQuota {
+            max_actions: Some(10),
+            max_snapshot_bytes: None,
+        };
+        let merged = global.intersect(token);
+        assert_eq!(merged.max_actions, Some(10));
+        assert_eq!(merged.max_snapshot_bytes, Some(1_000_000));
+        // Token quota fields parse from config JSON.
+        let parsed: BrowserConfig = serde_json::from_str(
+            r#"{"api_tokens":[{"name":"a","token_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","max_actions_per_session":5}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.api_tokens[0].usage_quota().max_actions, Some(5));
+        assert!(parsed.validate().is_ok());
+    }
 
     #[test]
     fn defaults_are_valid_and_match_spec() {

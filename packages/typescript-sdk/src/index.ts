@@ -63,6 +63,7 @@ import type {
   RouteRuleInput,
   ScreenshotOptions,
   SessionInfo,
+  SessionUsage,
   TabEventsResult,
   TabInfo,
   UploadOutcome,
@@ -833,6 +834,11 @@ export class Session {
 
   async status(): Promise<SessionInfo> {
     return jsonOf(await this.call("browser_get_status"));
+  }
+
+  /** Per-session usage counters and quota (counts/bytes only). */
+  async usage(): Promise<SessionUsage> {
+    return jsonOf(await this.call("browser_get_usage"));
   }
 
   /** Close this session's browser. */

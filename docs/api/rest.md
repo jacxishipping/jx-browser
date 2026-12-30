@@ -37,7 +37,9 @@ asks for the token itself and talks to the same API.
 | GET | `/v1/status` | Version, uptime, sessions |
 | GET | `/v1/sessions` | List sessions |
 | POST | `/v1/sessions` | Launch a session (`{"owner", "mode"?, "permission"?, "profile"?, "isolation"?, "emulation"?}`) |
-| GET | `/v1/sessions/{id}` | One session's info and tabs |
+| GET | `/v1/sessions/{id}` | One session's info, tabs and `usage` counters |
+| GET | `/v1/sessions/{id}/usage` | Usage counters + quota (counts/bytes only) |
+| GET | `/metrics` | Prometheus exposition incl. per-owner usage gauges (auth) |
 | DELETE | `/v1/sessions/{id}` | Close a session |
 | POST | `/v1/sessions/{id}/navigate` | `{"url"}` |
 | POST | `/v1/sessions/{id}/back` | History back |
@@ -262,3 +264,45 @@ interception is disabled while a CDP client is attached (two Fetch
 clients on one target would stall each other). Treat the credential
 as browser-admin, keep the endpoint off unless you need Puppeteer/
 Playwright compatibility, and terminate TLS in front off-loopback.
+
+## Usage accounting and quotas
+
+Every session carries cumulative counters, returned in session info
+(`usage`) and from `GET /v1/sessions/{id}/usage` /
+`browser_get_usage` / SDK `usage()`: countable actions (total and by
+type; status/usage/close are exempt), errors, returned payload bytes
+(snapshot = DOM/accessibility/aria/elements/text, compact, screenshot
+and PDF decoded sizes), network requests/responses/failures and bytes
+(in = CDP `encodedDataLength` wire bytes; out = request-body bytes
+only, headers not counted), duration, current/peak tabs. Counters
+record counts and sizes only — never URLs, text, headers or bodies.
+Network totals cover all tabs including closed ones and survive
+clearing the network log.
+
+Quotas are per session, checked before an operation runs, and refuse
+with `resource_exhausted` (HTTP 429):
+
+- `max_actions_per_session` — further countable operations refused
+  once reached.
+- `max_snapshot_bytes_per_session` — further snapshot-class reads
+  (DOM/accessibility/elements/compact/text) refused once returned
+  snapshot+compact bytes reach it. One response may cross the cap;
+  the next snapshot read is refused.
+
+Set them globally in config, per scoped token
+(`api_tokens[].max_actions_per_session` /
+`max_snapshot_bytes_per_session`; intersected with the global values,
+stricter wins), or both. Status, usage and close are never
+quota-blocked, so an exhausted session stays inspectable and
+closable. Raw-CDP clients bypass per-operation accounting (trusted
+operator surface); their network traffic is still recorded.
+
+`/metrics` additionally exposes per-owner gauges
+(`jx_owner_sessions`, `jx_owner_actions`, `jx_owner_errors`,
+`jx_owner_snapshot_bytes`, `jx_owner_compact_bytes`,
+`jx_owner_screenshot_bytes`, `jx_owner_pdf_bytes`,
+`jx_owner_network_requests`, `jx_owner_network_bytes_in`,
+`jx_owner_network_bytes_out`, `jx_owner_duration_ms`,
+`jx_owner_tabs_peak`), summed over live sessions — they decrease
+when a session closes, hence gauges. Owner-label cardinality is
+bounded by `max_concurrent_sessions` (<= 256).

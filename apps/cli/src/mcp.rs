@@ -441,6 +441,11 @@ pub fn tools() -> Vec<ToolDef> {
             input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
         },
         ToolDef {
+            name: "browser_get_usage",
+            description: "Per-session usage counters: actions by type, errors, returned snapshot/compact/screenshot/pdf bytes, network requests/bytes, duration, tabs, and the session quota. Counts and sizes only, never content. Never quota-blocked.",
+            input_schema: obj(json!({ "session_id": session_id_prop() }), &["session_id"]),
+        },
+        ToolDef {
             name: "browser_get_status",
             description: "Status of one session (or all sessions when session_id is omitted).",
             input_schema: obj(json!({ "session_id": session_id_prop() }), &[]),
@@ -532,9 +537,98 @@ fn cookie_schema() -> Value {
 
 /// Handle one `tools/call` request. Returns (content blocks, is_error).
 pub fn call_tool(browser: &Browser, name: &str, args: &Value) -> (Vec<Value>, bool) {
-    match call_tool_inner(browser, name, args) {
+    let result = call_tool_inner(browser, name, args);
+    // Usage accounting: returned-payload bytes by class + errors.
+    // Action counting/quota gating happens in Browser::get; this
+    // wrapper only knows the outcome and payload size. Sizes only.
+    if let Some(id) = args
+        .get("session_id")
+        .and_then(Value::as_str)
+        .and_then(jx_core::SessionId::parse)
+    {
+        match &result {
+            Ok(content) => {
+                let (kind, bytes) = returned_bytes(name, content);
+                browser.record_result(&id, kind, bytes, false);
+            }
+            Err(e) => {
+                // Quota refusals already counted as errors at the
+                // gate; status/usage/close are exempt from counting.
+                let exempt = matches!(
+                    name,
+                    "browser_get_status" | "browser_get_usage" | "browser_close"
+                ) || e.to_string().contains("quota reached");
+                if !exempt {
+                    browser.record_result(&id, None, 0, true);
+                }
+            }
+        }
+    }
+    match result {
         Ok(content) => (content, false),
         Err(e) => (vec![json!({ "type": "text", "text": e.to_string() })], true),
+    }
+}
+
+/// Classify a tool result's payload for accounting: (class, bytes).
+/// Snapshot/compact measure the rendered payload returned to the
+/// caller; screenshot/pdf measure decoded binary size.
+fn returned_bytes(name: &str, content: &[Value]) -> (Option<&'static str>, u64) {
+    fn text_len(content: &[Value]) -> u64 {
+        content
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .map(|t| t.len() as u64)
+            .sum()
+    }
+    fn b64_len(data: &str) -> u64 {
+        let padding = data.bytes().rev().take_while(|b| *b == b'=').count() as u64;
+        (data.len() as u64 / 4 * 3).saturating_sub(padding)
+    }
+    match name {
+        "browser_get_dom"
+        | "browser_get_accessibility_tree"
+        | "browser_aria_snapshot"
+        | "browser_get_interactive_elements"
+        | "browser_extract_text"
+        | "browser_list_frames" => (Some("snapshot"), text_len(content)),
+        "browser_get_compact_page" => (Some("compact"), text_len(content)),
+        "browser_screenshot" => (
+            Some("screenshot"),
+            content
+                .iter()
+                .filter_map(|b| b.get("data").and_then(Value::as_str))
+                .map(b64_len)
+                .sum(),
+        ),
+        "browser_capture_frames" => {
+            // Frame bundle JSON: sum decoded frame sizes.
+            let bytes = content
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .filter_map(|t| serde_json::from_str::<Value>(t).ok())
+                .filter_map(|v| {
+                    v.get("frames").and_then(Value::as_array).map(|frames| {
+                        frames
+                            .iter()
+                            .filter_map(|f| f.get("data").and_then(Value::as_str))
+                            .map(b64_len)
+                            .sum::<u64>()
+                    })
+                })
+                .sum();
+            (Some("screenshot"), bytes)
+        }
+        "browser_pdf" => {
+            let bytes = content
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .filter_map(|t| serde_json::from_str::<Value>(t).ok())
+                .filter_map(|v| v.get("bytes").and_then(Value::as_u64))
+                .sum();
+            (Some("pdf"), bytes)
+        }
+        _ => (None, 0),
     }
 }
 
@@ -1562,6 +1656,11 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let info = s.info();
             Ok(json_text(&serde_json::to_value(info)?))
+        }
+        "browser_get_usage" => {
+            let handle = browser.get(&session_id, &agent, Operation::GetStatus)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json_text(&serde_json::to_value(s.usage_counters())?))
         }
         other => Err(jx_core::JxError::invalid_argument(format!(
             "unknown tool: {other}"
