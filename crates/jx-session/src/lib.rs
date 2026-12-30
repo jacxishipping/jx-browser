@@ -17,6 +17,7 @@ pub mod recording;
 pub mod session;
 pub mod tabs;
 pub mod takeover;
+pub mod visual;
 pub mod watch;
 
 pub use browser::{Browser, BrowserHandle, SessionHandle};

@@ -33,6 +33,10 @@ import type {
   CheckpointMeta,
   CheckpointOptions,
   CheckpointRestoreReport,
+  BaselineList,
+  BaselineMeta,
+  VisualDiffOptions,
+  VisualDiffResult,
   BrowserPermission,
   BrowserMode,
   ClearRouteRulesResult,
@@ -418,6 +422,21 @@ export class JXBrowser {
       ...(owner ?? this.launchArgs.owner ? { owner: owner ?? this.launchArgs.owner } : {}),
     };
     return jsonOf(await this.client.callTool("browser_delete_checkpoint", args));
+  }
+
+  /** List the owner's visual baselines (metadata only). */
+  async listBaselines(owner?: string): Promise<BaselineList> {
+    const args = { ...(owner ?? this.launchArgs.owner ? { owner: owner ?? this.launchArgs.owner } : {}) };
+    return jsonOf(await this.client.callTool("browser_list_baselines", args));
+  }
+
+  /** Delete one of the owner's visual baselines. */
+  async deleteBaseline(name: string, owner?: string): Promise<{ deleted: string; owner: string }> {
+    const args = {
+      name,
+      ...(owner ?? this.launchArgs.owner ? { owner: owner ?? this.launchArgs.owner } : {}),
+    };
+    return jsonOf(await this.client.callTool("browser_delete_baseline", args));
   }
 
   /**
@@ -875,6 +894,23 @@ export class Session {
   /** Capture a screenshot as raw bytes. */
   async screenshot(options: ScreenshotOptions = {}): Promise<Screenshot> {
     return imageOf(await this.call("browser_screenshot", options));
+  }
+
+  /**
+   * Capture the viewport as a named visual baseline for this
+   * session's owner (INTERACT; overwrites the same name).
+   */
+  async captureBaseline(name: string): Promise<BaselineMeta> {
+    return jsonOf(await this.call("browser_capture_baseline", { name }));
+  }
+
+  /**
+   * Pixel-diff the current viewport against a named baseline.
+   * Mask selectors exclude dynamic regions; max_diff_ratio sets
+   * the pass bound reported as `passed`.
+   */
+  async visualDiff(name: string, options: VisualDiffOptions = {}): Promise<VisualDiffResult> {
+    return jsonOf(await this.call("browser_visual_diff", { name, ...options }));
   }
 
   /** Alias for full-page capture. */

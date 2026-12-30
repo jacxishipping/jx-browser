@@ -283,6 +283,10 @@ filename/bytes/state only, never paths.
 | Tool | Permission | Arguments |
 |---|---|---|
 | `browser_screenshot` | READ | `session_id`, `format?`, `quality?`, `full_page?`, `element?` (CSS), `locator?` (element box, auto-waited), `clip?` (`{x,y,width,height}` CSS px, bounded) |
+| `browser_capture_baseline` | INTERACT | `session_id`, `name`; viewport PNG stored owner-scoped (0600, max 64/owner, 16 MiB, 16M px), overwrites same name; returns metadata, never image data |
+| `browser_visual_diff` | READ | `session_id`, `name`, `threshold?` (0–255, default 16), `max_diff_ratio?`, `mask_selectors?` (CSS, shadow-pierced, max 32; unmatched reported), `include_diff_image?` (bounded PNG, dropped+flagged past 8 MiB base64); returns changed/compared/masked pixels, `diff_ratio`, `identical`, region boxes (max 20), `passed` when a bound is given; dimension mismatch is an explicit error |
+| `browser_list_baselines` | – | `owner?` (default `mcp-agent`); metadata only, corrupt flagged |
+| `browser_delete_baseline` | – | `name`, `owner?` |
 | `browser_pdf` | READ | `session_id`, `landscape?`, `print_background?`, `scale?` (0.1–2), `paper_width?`/`paper_height?` (inches, default US Letter), `margin_*?` (inches); returns `{mime_type, bytes, data}` base64. Headless modes only — headed sessions get an explicit unsupported error |
 | `browser_evaluate` | ADMIN | `session_id`, `expression` (≤64 KiB; result ≤1 MiB serialized; expression never logged/traced). Arbitrary JS is full page control, hence ADMIN |
 | `browser_get_network_logs` | NETWORK | `session_id`, `clear?` |

@@ -19,6 +19,10 @@ pub struct PlatformPaths {
     /// Session checkpoints, per owner: `checkpoints/<owner>/<id>.json`.
     /// Credential files like auth profiles (cookies/storage/tab URLs).
     pub checkpoints: PathBuf,
+    /// Visual-diff screenshot baselines, per owner:
+    /// `visual-baselines/<owner>/<name>.json` (0600; screenshots can
+    /// show logged-in content).
+    pub visual_baselines: PathBuf,
 }
 
 impl PlatformPaths {
@@ -29,6 +33,7 @@ impl PlatformPaths {
             logs: root.join("logs"),
             auth_profiles: root.join("auth-profiles"),
             checkpoints: root.join("checkpoints"),
+            visual_baselines: root.join("visual-baselines"),
             data: root,
         }
     }
@@ -47,6 +52,7 @@ impl PlatformPaths {
             &self.logs,
             &self.auth_profiles,
             &self.checkpoints,
+            &self.visual_baselines,
         ] {
             std::fs::create_dir_all(d)?;
             restrict_permissions(d);

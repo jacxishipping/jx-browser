@@ -4573,3 +4573,148 @@ fn page_change_watching_events_and_signed_webhook() {
     assert_eq!(stopped["watch"]["webhook"]["deliveries"], 1);
     std::env::remove_var("JX_WATCH_E2E_SECRET");
 }
+
+#[test]
+fn visual_baseline_diff_mask_and_owner_isolation() {
+    let Some(b) = browser("visualdiff") else {
+        return;
+    };
+    let _paths = b.handle.paths.clone();
+    let base = serve(&[(
+        "/page",
+        r#"<!doctype html><title>Visual</title>
+        <body style="margin:0;background:#ffffff">
+          <div id="box" style="position:absolute;left:40px;top:40px;width:120px;height:80px;background:#2244cc"></div>
+          <div id="clock" style="position:absolute;left:400px;top:40px;width:120px;height:80px;background:#111111"></div>
+        </body>"#,
+    )]);
+    let session_id;
+    {
+        let handle = b.new_session("agent-a").unwrap();
+        let mut s = handle.lock().unwrap();
+        session_id = s.id.clone();
+        s.active().unwrap().goto(&format!("{base}/page")).unwrap();
+    }
+    // Capture + identical diff.
+    let meta = b
+        .capture_baseline(&session_id, "agent-a", "home")
+        .expect("capture baseline");
+    assert!(meta["width"].as_u64().unwrap() > 0, "{meta}");
+    assert!(meta["png_bytes"].as_u64().unwrap() > 0, "{meta}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = _paths.visual_baselines.join("agent-a").join("home.json");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "baseline file must be 0600");
+    }
+    let same = b
+        .visual_diff(
+            &session_id,
+            "agent-a",
+            "home",
+            &jx_session::visual::VisualDiffOptions::default(),
+        )
+        .expect("identical diff");
+    assert_eq!(same["changed_pixels"], 0, "{same}");
+    assert_eq!(same["diff_ratio"], 0.0, "{same}");
+    assert_eq!(same["identical"], true, "{same}");
+
+    // Change both boxes: diff detects regions covering #box.
+    {
+        let handle = b.handle_of(&session_id).unwrap();
+        let mut s = handle.lock().unwrap();
+        s.active()
+            .unwrap()
+            .evaluate(
+                "document.getElementById('box').style.background='#cc2222';\
+                 document.getElementById('clock').style.background='#eeeeee'; 'ok'",
+            )
+            .unwrap();
+    }
+    let changed = b
+        .visual_diff(
+            &session_id,
+            "agent-a",
+            "home",
+            &jx_session::visual::VisualDiffOptions {
+                max_diff_ratio: Some(0.0001),
+                include_diff_image: true,
+                ..Default::default()
+            },
+        )
+        .expect("changed diff");
+    assert!(
+        changed["changed_pixels"].as_u64().unwrap() > 1000,
+        "{changed}"
+    );
+    assert_eq!(changed["identical"], false, "{changed}");
+    assert_eq!(changed["passed"], false, "{changed}");
+    let regions = changed["regions"].as_array().unwrap();
+    assert!(!regions.is_empty(), "{changed}");
+    assert!(
+        regions.iter().any(|r| {
+            r["x"].as_u64().unwrap() <= 40
+                && r["y"].as_u64().unwrap() <= 40
+                && r["x"].as_u64().unwrap() + r["width"].as_u64().unwrap() >= 160
+        }),
+        "a region must cover #box: {changed}"
+    );
+    assert!(
+        changed["diff_image_base64"]
+            .as_str()
+            .is_some_and(|s| s.len() > 100),
+        "diff image present: {}",
+        changed["diff_image_mime"]
+    );
+
+    // Masking both changed elements returns to identical; an
+    // unmatched mask selector is reported, not silently ignored.
+    let masked = b
+        .visual_diff(
+            &session_id,
+            "agent-a",
+            "home",
+            &jx_session::visual::VisualDiffOptions {
+                mask_selectors: vec!["#box".into(), "#clock".into(), "#nope".into()],
+                ..Default::default()
+            },
+        )
+        .expect("masked diff");
+    assert_eq!(masked["changed_pixels"], 0, "{masked}");
+    assert!(masked["masked_pixels"].as_u64().unwrap() > 1000, "{masked}");
+    assert_eq!(
+        masked["mask_not_found"],
+        serde_json::json!(["#nope"]),
+        "{masked}"
+    );
+
+    // Owner isolation: agent-b cannot see, diff, or delete it.
+    let listed_b = b.list_baselines("agent-b").unwrap();
+    assert_eq!(listed_b["baselines"].as_array().unwrap().len(), 0);
+    assert!(b
+        .visual_diff(
+            &session_id,
+            "agent-b",
+            "home",
+            &jx_session::visual::VisualDiffOptions::default(),
+        )
+        .is_err());
+    assert!(b.delete_baseline("agent-b", "home").is_err());
+    let listed_a = b.list_baselines("agent-a").unwrap();
+    assert_eq!(listed_a["baselines"].as_array().unwrap().len(), 1);
+    assert!(
+        !listed_a.to_string().contains("png_base64"),
+        "list must not carry image data"
+    );
+    b.delete_baseline("agent-a", "home").unwrap();
+    assert!(b
+        .visual_diff(
+            &session_id,
+            "agent-a",
+            "home",
+            &jx_session::visual::VisualDiffOptions::default(),
+        )
+        .is_err());
+    b.shutdown();
+}

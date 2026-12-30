@@ -152,6 +152,10 @@ asks for the token itself and talks to the same API.
 | POST | `/v1/sessions/{id}/capture-frames` | Timed JPEG frame bundle (not an encoded video); bounded duration/frames/size |
 | POST | `/v1/sessions/{id}/profile` | Save named auth profile |
 | GET | `/v1/profiles?owner=` | List saved auth profiles |
+| POST | `/v1/sessions/{id}/baselines` | Capture named visual baseline `{"name"}` (INTERACT session; owner-scoped 0600 file, max 64/owner) |
+| POST | `/v1/sessions/{id}/visual-diff` | Pixel-diff current viewport vs baseline `{"name","threshold"?,"max_diff_ratio"?,"mask_selectors"?,"include_diff_image"?}` (READ); region boxes + ratio, dimension mismatch explicit |
+| GET | `/v1/baselines` | List the authenticated owner's visual baselines (metadata only) |
+| DELETE | `/v1/baselines/{name}` | Delete one of the owner's visual baselines |
 | POST | `/v1/sessions/{id}/checkpoint` | Checkpoint session for resume after restart (`{"name"?, "ttl_seconds"?}`; ADMIN session; per-owner 0600 credential file, max 32/owner) |
 | GET | `/v1/checkpoints` | List the authenticated owner's checkpoints (metadata, redacted URLs) |
 | POST | `/v1/checkpoints/{id}/restore` | Restore into a new session (`{"mode"?, "permission"?, "isolation"?}`; scoped tokens get ceiling/quota/domains/TTL as at launch) |

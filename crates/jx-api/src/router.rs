@@ -503,6 +503,17 @@ impl Api {
                 (Some("screenshot"), b64 / 4 * 3)
             }
             "pdf" => (Some("pdf"), explicit_bytes.unwrap_or(0)),
+            "visual-diff" => {
+                let b64 = serde_json::from_slice::<Value>(&resp.body)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("diff_image_base64")
+                            .and_then(Value::as_str)
+                            .map(|s| s.len() as u64)
+                    })
+                    .unwrap_or(0);
+                (Some("screenshot"), b64 / 4 * 3)
+            }
             "dom" => (
                 Some("snapshot"),
                 explicit_bytes.unwrap_or(resp.body.len() as u64),
@@ -1625,6 +1636,78 @@ impl Api {
                     Ok(Response::json(200, &s.import_storage_state(state)?))
                 }
                 _ => Ok(method_not_allowed("GET, POST")),
+            },
+
+            // Visual baselines: owner-scoped named viewport PNGs in
+            // the data dir (0600). Owner is the authenticated agent,
+            // never a body field (same rule as checkpoints).
+            ["v1", "sessions", id, "baselines"] => {
+                if req.method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let sid = parse_session_id(id)?;
+                self.session(id, Operation::ManageBaselines, &agent)?;
+                let name = body
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| JxError::invalid_argument("name (string) is required"))?;
+                let meta = self.browser.capture_baseline(&sid, &agent, name)?;
+                Ok(Response::json(201, &meta))
+            }
+
+            ["v1", "sessions", id, "visual-diff"] => {
+                if req.method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let sid = parse_session_id(id)?;
+                let name = body
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| JxError::invalid_argument("name (string) is required"))?;
+                if body.get("threshold").is_some_and(|v| v.as_u64().is_none()) {
+                    return Err(JxError::invalid_argument(
+                        "threshold must be an integer 0..=255",
+                    ));
+                }
+                let opts = jx_session::visual::VisualDiffOptions {
+                    threshold: body
+                        .get("threshold")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(jx_session::visual::DEFAULT_THRESHOLD),
+                    max_diff_ratio: body.get("max_diff_ratio").and_then(Value::as_f64),
+                    mask_selectors: body
+                        .get("mask_selectors")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    include_diff_image: body
+                        .get("include_diff_image")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                };
+                self.session(id, Operation::VisualDiff, &agent)?;
+                Ok(Response::json(
+                    200,
+                    &self.browser.visual_diff(&sid, &agent, name, &opts)?,
+                ))
+            }
+
+            ["v1", "baselines"] => match req.method.as_str() {
+                "GET" => Ok(Response::json(200, &self.browser.list_baselines(&agent)?)),
+                _ => Ok(method_not_allowed("GET")),
+            },
+
+            ["v1", "baselines", name] => match req.method.as_str() {
+                "DELETE" => Ok(Response::json(
+                    200,
+                    &self.browser.delete_baseline(&agent, name)?,
+                )),
+                _ => Ok(method_not_allowed("DELETE")),
             },
 
             // Session checkpoints: opt-in persistence/resume across

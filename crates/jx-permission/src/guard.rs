@@ -34,6 +34,9 @@ pub enum Operation {
     GetConsoleLogs,
     /// List page-change watches / wait for a change event.
     GetWatches,
+    /// Visual diff against a stored baseline: fixed in-page canvas
+    /// program over two screenshots, read-only class.
+    VisualDiff,
     // INTERACT
     Navigate,
     Click,
@@ -60,6 +63,9 @@ pub enum Operation {
     /// the clipboard is an action on the page; reading it back can
     /// exfiltrate whatever the user copied, so read is ADMIN.
     ClipboardWrite,
+    /// Capture/list/delete named visual baselines: writes/deletes
+    /// owner-scoped files in the data dir, so INTERACT, not READ.
+    ManageBaselines,
     // DOWNLOAD
     Download,
     /// Setting files on a file input exposes local files to the page,
@@ -123,10 +129,11 @@ impl Operation {
             | GetTakeover
             | A11yAudit
             | GetConsoleLogs
-            | GetWatches => Permission::Read,
+            | GetWatches
+            | VisualDiff => Permission::Read,
             Navigate | Click | Type | Fill | Press | Hover | Scroll | SelectOption | Check
             | DragAndDrop | SetDialogPolicy | SetPopupPolicy | Emulate | Replay | RequestHuman
-            | ClipboardWrite => Permission::Interact,
+            | ClipboardWrite | ManageBaselines => Permission::Interact,
             Download | UploadFile => Permission::Download,
             GetNetworkLogs | InterceptNetwork | ManageCookies | ExportRecording | ManageWatches => {
                 Permission::Network
@@ -163,6 +170,7 @@ impl Operation {
             A11yAudit => "a11y_audit",
             GetConsoleLogs => "get_console_logs",
             GetWatches => "get_watches",
+            VisualDiff => "visual_diff",
             Navigate => "navigate",
             Click => "click",
             Type => "type",
@@ -180,6 +188,7 @@ impl Operation {
             Replay => "replay",
             RequestHuman => "request_human",
             ClipboardWrite => "clipboard_write",
+            ManageBaselines => "manage_baselines",
             Download => "download",
             GetNetworkLogs => "get_network_logs",
             InterceptNetwork => "intercept_network",

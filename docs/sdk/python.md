@@ -28,7 +28,7 @@ finally:
 
 ## API
 
-- `JXBrowser.launch(...)`, `new_session(...)`, `list_sessions()`, `attach(id)`, `list_checkpoints()` / `restore_checkpoint(id)` / `delete_checkpoint(id)`, `close()`
+- `JXBrowser.launch(...)`, `new_session(...)`, `list_sessions()`, `attach(id)`, `list_checkpoints()` / `restore_checkpoint(id)` / `delete_checkpoint(id)`, `list_baselines()` / `delete_baseline(name)`, `close()`
 - `Session`: `goto`/`navigate`, `back`, `forward`, `new_page`, `close_page`,
   `list_tabs`, `focus_tab`, `list_popups`, `wait_for_popup`, `set_popup_policy`, `tab_events`, `start_watch`/`list_watches`/`wait_for_change`/`stop_watch` (page-change watching; start/stop NETWORK, webhook hosts operator-allowlisted), `set_permission` (ADMIN), `list_permissions`, `reset_permissions` (ADMIN), `click`, `double_click`, `fill`, `type`, `hover`, `press`,
   `scroll`, `select_option`, `check`, `uncheck`, `drag_and_drop`,
@@ -39,7 +39,7 @@ finally:
   `interactive_elements`, `links`, `tables`, `extract` (declarative structured extraction, `{data, errors}`),
   `screenshot`/`element_screenshot`, `pdf` (returns `Pdf(data, mime_type)`), `evaluate` (ADMIN), `network_logs`,
   `console_logs`, `a11y_audit`, `clipboard_read` (ADMIN), `clipboard_write`, `add_route_rule`, `import_har`, `list_route_rules`, `clear_route_rules`,
-  `set_body_capture`, `page_errors`, `export_recording`, `replay`, `capture_frames`, `reload`, `compact_page`, `save_profile`, `checkpoint` (ADMIN), `har`, `trace`, `status`,
+  `set_body_capture`, `page_errors`, `export_recording`, `replay`, `capture_frames`, `reload`, `compact_page`, `capture_baseline`, `visual_diff`, `save_profile`, `checkpoint` (ADMIN), `har`, `trace`, `status`,
   `close`
 - Launch options include `profile`, `storage_state` (Playwright storage state, mutually exclusive with `profile`), `isolation` and `emulation`
   (viewport/locale/timezone/geolocation/user_agent, also settable live
