@@ -2148,9 +2148,21 @@ static LOCATOR_ROUTES: &[(&str, &str)] = &[(
     <div data-testid="total-price">$42</div>
     <input id="agree" type="checkbox" checked>
     <button disabled>Unavailable</button>
+    <label>Labelled action <button id="labelled-btn">Inner text</button></label>
+    <div contenteditable aria-label="Notes editor">draft</div>
+    <section aria-label="Summary region"><p>Totals</p></section>
     <div id="out"></div>
     </body></html>"#,
 )];
+
+fn role_name(role: &str, name: &str) -> Locator {
+    Locator {
+        role: Some(role.into()),
+        accessible_name: Some(name.into()),
+        exact: Some(true),
+        ..Default::default()
+    }
+}
 
 #[test]
 fn semantic_locators_strict_mode_and_aria_snapshot() {
@@ -2270,6 +2282,27 @@ fn semantic_locators_strict_mode_and_aria_snapshot() {
             })
             .unwrap_err();
         assert_eq!(err.kind, jx_core::ErrorKind::AmbiguousLocator, "{err}");
+
+        // Accessible-name precedence: a wrapping <label> names even
+        // a button (label text includes the button's own text), and
+        // implicit roles cover contenteditable/section/heading.
+        let labelled = page
+            .resolve(&Locator {
+                role: Some("button".into()),
+                accessible_name: Some("Labelled action Inner text".into()),
+                exact: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(labelled.element.tag, "button");
+        let notes = page.resolve(&role_name("textbox", "Notes editor")).unwrap();
+        assert_eq!(notes.element.tag, "div");
+        let region = page
+            .resolve(&role_name("region", "Summary region"))
+            .unwrap();
+        assert_eq!(region.element.tag, "section");
+        let heading = page.resolve(&role_name("heading", "Checkout")).unwrap();
+        assert_eq!(heading.element.tag, "h1");
 
         // Compact page carries role/name/label/placeholder signals.
         let compact = page

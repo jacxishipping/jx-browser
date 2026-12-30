@@ -466,17 +466,26 @@ fn extract_js(fields: &[Field]) -> JxResult<String> {
   {helpers}
   const SCHEMA = {schema};
   const MAX_SCAN = 20000;
+  // Cached per scope: every field re-scans its scope, and the DOM
+  // cannot change during this synchronous program.
+  const __scopedCache = new WeakMap();
   const scopedAll = (scope) => {{
-    const out = [];
-    const walk = (node, depth) => {{
-      if (out.length >= MAX_SCAN) return;
-      if (node.nodeType === 1) out.push(node);
-      if (node.shadowRoot && depth < 10) {{
-        for (const c of node.shadowRoot.children) walk(c, depth + 1);
+    let out = __scopedCache.get(scope);
+    if (out) return out;
+    out = [scope];
+    // Composed preorder via native querySelectorAll per root (see
+    // deepAll): scope, its shadow subtree, then light descendants
+    // with each host's shadow subtree after the host.
+    const walkRoot = (root, depth) => {{
+      for (const el of root.querySelectorAll('*')) {{
+        if (out.length >= MAX_SCAN) return;
+        out.push(el);
+        if (el.shadowRoot && depth < 10) walkRoot(el.shadowRoot, depth + 1);
       }}
-      for (const c of node.children || []) walk(c, depth);
     }};
-    walk(scope, 0);
+    if (scope.shadowRoot) walkRoot(scope.shadowRoot, 1);
+    walkRoot(scope, 0);
+    __scopedCache.set(scope, out);
     return out;
   }};
   const inScope = (scope, el) => el === scope || composedContains(scope, el);
@@ -487,13 +496,14 @@ fn extract_js(fields: &[Field]) -> JxResult<String> {
       case 'css': return cand.filter(el => el.matches(value));
       case 'ref': return cand.filter(el => el.getAttribute('data-jx-ref') === value);
       case 'test_id': return cand.filter(el => el.getAttribute('data-testid') === value);
-      case 'placeholder': return cand.filter(el => matchText(el.getAttribute('placeholder'), value, exact));
-      case 'role': return cand.filter(el => implicitRole(el) === value.toLowerCase() && (!name || matchText(accName(el), name, exact)));
-      case 'accessible_name': return cand.filter(el => implicitRole(el) && matchText(accName(el), value, exact));
+      case 'placeholder': {{ const m = textMatcher(value, exact); return cand.filter(el => m(el.getAttribute('placeholder'))); }}
+      case 'role': {{ const m = name ? textMatcher(name, exact) : null; const wr = value.toLowerCase(); return cand.filter(el => implicitRole(el) === wr && (!m || accNameMatches(el, m))); }}
+      case 'accessible_name': {{ const m = textMatcher(value, exact); return cand.filter(el => implicitRole(el) && accNameMatches(el, m)); }}
       case 'label': {{
+        const m = textMatcher(value, exact);
         const out = [];
         for (const lab of cand.filter(e => e.tagName === 'LABEL')) {{
-          if (matchText(deepText(lab, 500), value, exact)) {{
+          if (deepTextMatches(lab, m, 500, 500)) {{
             const c = lab.control || (lab.htmlFor ? byIdInRoot(lab, lab.htmlFor) : null) || lab.querySelector('input,textarea,select,button');
             if (c && inScope(scope, c)) out.push(c);
           }}
@@ -503,7 +513,7 @@ fn extract_js(fields: &[Field]) -> JxResult<String> {
             const aria = el.getAttribute('aria-label');
             const lb = el.getAttribute('aria-labelledby');
             const lbText = lb ? lb.split(/\s+/).map(id => {{ const t = byIdInRoot(el, id); return t ? norm(deepText(t, 500)) : ''; }}).join(' ') : '';
-            if (matchText(aria, value, exact) || matchText(lbText, value, exact)) out.push(el);
+            if (m(aria) || m(lbText)) out.push(el);
           }}
         }}
         return dedupe(out);
@@ -518,8 +528,9 @@ fn extract_js(fields: &[Field]) -> JxResult<String> {
         return out;
       }}
       case 'text': {{
-        const els = cand.filter(el => !['SCRIPT','STYLE','TEMPLATE','NOSCRIPT','HEAD','TITLE','META','LINK'].includes(el.tagName) && matchText(deepText(el, 2000), value, exact));
-        return els.filter(el => !els.some(other => other !== el && composedContains(el, other)));
+        const m = textMatcher(value, exact);
+        const els = cand.filter(el => !__jxSkipTags.has(el.tagName) && deepTextMatches(el, m, 2000, 2000));
+        return els.filter((el, i) => i + 1 >= els.length || !composedContains(el, els[i + 1]));
       }}
     }}
     return [];

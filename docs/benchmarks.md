@@ -129,3 +129,54 @@ fixture measure ~40 ms total; most of the remaining ~254 ms is
 CDP `returnByValue` transfer/parse of the 2,000-row payload.
 Semantic-locator scan on the heavy page (~67 ms) did not
 measurably move and remains the next hot path.
+
+## Semantic locator hot path (2026-12-31, wave 6)
+
+Same corpus harness, now also printing per-strategy locator
+medians on the heavy fixture (2,500 product rows, 10,011 composed
+elements; deep target = last row). Release, rounds=15, p50.
+Before = one run (load average ~3.3); after = median of four
+runs' p50s (load ~1.4–2.0), so absolutes are indicative, but the
+strategy-level drops are far outside the load difference.
+
+| Heavy-fixture locator | Before | After |
+|---|---|---|
+| role+name (exact, deep) | 40.3 ms | ~16.3 ms |
+| role only, nth=99 | 27.7 ms | ~9.8 ms |
+| accessible_name (exact, deep) | 101.0 ms | ~38.5 ms |
+| text (exact, deep) | 107.3 ms | ~23.3 ms |
+| label | 69.0 ms | ~7.6 ms |
+| placeholder | 33.5 ms | ~5.9 ms |
+| css, nth=99 | 61.7 ms | ~7.0 ms |
+| css `#id` | 20.1 ms | ~4.9 ms |
+| Fixture-loop locator (role+name after snapshot/compact) | 67.5 ms | ~16.3 ms |
+| Snapshot / compact (same runs) | 203.6 / 214.5 ms | ~110 / ~114 ms |
+
+What was slow, in-page profile first: `deepAll` recursive walk
+4.6 ms vs native `querySelectorAll('*')` 0.1 ms; `deepText` over
+all elements 75.6 ms and accessible-name scan 93.1 ms, mostly
+repeated `checkVisibility` and subtree text for every ancestor
+and descendant of every candidate; candidate-info enrichment
+tagged and fully described up to 100 candidates (deepText +
+accName + label + rect each, DOM mutation interleaved with
+layout reads); text smallest-element filter was O(n²) pairwise
+containment; label strategy scanned the tree twice.
+
+Fixes, semantics preserved (strict counting, nth order,
+ambiguous examples, name precedence all regression-tested):
+composed preorder via native `querySelectorAll` per root with
+shadow subtrees emitted after their host; per-evaluate caches
+for visibility state, container text, role, accessible name,
+label and wrapping-label chains (one synchronous script, page
+JS cannot interleave); streaming text/name matching that stops
+when the match is decided (exact divergence/overflow, substring
+found, cap prefix complete) and skips the visibility check when
+raw leaf text already decides; O(n) smallest-text via the
+next-match containment property of preorder; single-scan label
+strategy; candidate infos enriched only for the chosen element
+and the first five ambiguous-error examples, only the chosen
+element tagged. Compact payload unchanged (9,614 B heavy
+markdown): the remaining fields are API signal, not redundancy.
+Accessible-name scan (~38 ms) is now the slowest strategy;
+per-candidate attribute reads and label-ancestor walks dominate
+what is left.
