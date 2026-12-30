@@ -419,6 +419,27 @@ def test_actions_waits_dialogs_downloads_emulation_cookies_routes_errors(
     assert popup["state"] == "auto_closed", popup
     session.set_popup_policy("allow")
 
+    # Checkpoints: capture, list, restore into a new session, delete.
+    meta = session.checkpoint(name="sdk-resume", ttl_seconds=3600)
+    assert meta["checkpoint_id"].startswith("chk_"), meta
+    assert meta["owner"] == "pytest", meta
+    assert len(meta["tabs"]) >= 1, meta
+    listed = browser.list_checkpoints()
+    assert any(c["checkpoint_id"] == meta["checkpoint_id"] for c in listed["checkpoints"])
+    assert browser.list_checkpoints("someone-else")["checkpoints"] == []
+    restored, report = browser.restore_checkpoint(
+        meta["checkpoint_id"], permission="ADMIN"
+    )
+    assert report["checkpoint_id"] == meta["checkpoint_id"], report
+    assert report["tabs_restored"] >= 1, report
+    assert len(restored.list_tabs()) >= 1
+    restored.close()
+    browser.delete_checkpoint(meta["checkpoint_id"])
+    assert not any(
+        c["checkpoint_id"] == meta["checkpoint_id"]
+        for c in browser.list_checkpoints()["checkpoints"]
+    )
+
     # Browser permissions (ADMIN session): grant/deny/list/reset.
     session.set_permission("geolocation", "granted")
     assert session.evaluate(

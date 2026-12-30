@@ -43,6 +43,32 @@ the file lands in a per-session directory with a 100 MiB cap, and
 denial is restored afterwards. Clicking a download link with INTERACT
 alone writes nothing.
 
+## Session checkpoints
+
+Opt-in persistence for resume after a server restart. A checkpoint
+(tabs + active tab, cookies + current-origin localStorage, emulation,
+dialog/popup policy, route rules) is a credential file:
+`checkpoints/<owner>/<id>.json` in the data dir, directories `0700`,
+files `0600`, written atomically (same-directory temp + rename).
+Creating one requires ADMIN (like saving an auth profile); listing,
+restoring and deleting are scoped to the authenticated owner —
+scoped tokens are forced to their own name and get the same
+ceiling/quota/domain/TTL treatment on restore as at launch. The
+session permission level is never stored or inherited.
+
+Never persisted: typed/filled text, dialog prompt text, browser
+permission grants, response-body capture (off after restore), and
+fulfill route bodies/headers (a planted mock can carry test
+credentials; fulfill rules restore with an empty body and only
+`content-type`, counted in the metadata and restore warnings).
+Abort/continue rules restore exactly, and tab URLs re-navigate under
+the *current* SSRF policy — a checkpoint cannot allowlist anything.
+Bounds: 32 checkpoints per owner (create fails explicitly, nothing
+silently evicted), 8 MiB per file, TTL default 7 days (60 s–30 days),
+expired files pruned on list/create/restore, corrupt files are an
+explicit error, never a half-restore. List/create responses carry
+redacted tab URLs only.
+
 ## Popups
 
 Page-opened tabs (`target=_blank`, `window.open`) are new targets no

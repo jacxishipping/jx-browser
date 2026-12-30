@@ -248,6 +248,43 @@ class JXBrowser:
         self._sessions.append(session)
         return session
 
+    def list_checkpoints(self, owner: Optional[str] = None) -> dict[str, Any]:
+        """List the owner's session checkpoints (metadata only)."""
+        args = {}
+        owner = owner or self._launch_args.get("owner")
+        if owner:
+            args["owner"] = owner
+        return _json_of(self._client.call_tool("browser_list_checkpoints", args))
+
+    def restore_checkpoint(
+        self, checkpoint_id: str, **overrides: Any
+    ) -> tuple["Session", dict[str, Any]]:
+        """Restore a checkpoint into a new session (resume after a
+        server restart). Returns (session, restore report)."""
+        if self._closed:
+            raise JXError("browser is closed")
+        args: dict[str, Any] = {"checkpoint_id": checkpoint_id}
+        owner = overrides.get("owner") or self._launch_args.get("owner")
+        if owner:
+            args["owner"] = owner
+        for key in ("mode", "permission", "isolation"):
+            if overrides.get(key):
+                args[key] = overrides[key]
+        report = _json_of(self._client.call_tool("browser_restore_checkpoint", args))
+        session = Session(self._client, report["session_id"])
+        self._sessions.append(session)
+        return session, report
+
+    def delete_checkpoint(
+        self, checkpoint_id: str, owner: Optional[str] = None
+    ) -> dict[str, Any]:
+        """Delete one of the owner's session checkpoints."""
+        args: dict[str, Any] = {"checkpoint_id": checkpoint_id}
+        owner = owner or self._launch_args.get("owner")
+        if owner:
+            args["owner"] = owner
+        return _json_of(self._client.call_tool("browser_delete_checkpoint", args))
+
     def close(self) -> None:
         if self._closed:
             return
@@ -738,6 +775,19 @@ class Session:
         if options.get("format") == "markdown":
             return _text_of(blocks)
         return _json_of(blocks)
+
+    def checkpoint(
+        self, name: Optional[str] = None, ttl_seconds: Optional[int] = None
+    ) -> dict[str, Any]:
+        """Checkpoint this session for resume after a server restart
+        (ADMIN session). Typed text, permission grants, body capture
+        and fulfill bodies are never persisted."""
+        args: dict[str, Any] = {}
+        if name is not None:
+            args["name"] = name
+        if ttl_seconds is not None:
+            args["ttl_seconds"] = ttl_seconds
+        return _json_of(self._call("browser_checkpoint_session", args))
 
     def save_profile(self, name: str) -> str:
         """Save auth state under a named profile for the owner."""

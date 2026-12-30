@@ -3457,3 +3457,275 @@ fn shadow_dom_snapshot_locators_actions_and_closed_root() {
     drop(s);
     b.shutdown();
 }
+
+#[test]
+fn checkpoint_resume_across_restart() {
+    let Some(b) = browser("checkpoint") else {
+        return;
+    };
+    let paths = b.handle.paths.clone();
+    let base = serve(&[
+        (
+            "/app",
+            r#"<!doctype html><title>App</title><body><div id="out"></div>
+            <script>
+              document.getElementById('out').innerText =
+                (document.cookie.includes('session=abc123') ? 'cookie ' : '') +
+                (localStorage.getItem('token') === 'xyz' ? 'storage' : '');
+            </script></body>"#,
+        ),
+        (
+            "/other",
+            "<!doctype html><title>Other</title><body>other</body>",
+        ),
+    ]);
+    let session_id;
+    {
+        let handle = b
+            .new_session_profile(
+                "agent-a",
+                jx_core::BrowserMode::Lightweight,
+                Permission::Admin,
+                None,
+            )
+            .expect("session");
+        let mut s = handle.lock().unwrap();
+        session_id = s.id.clone();
+        s.active()
+            .unwrap()
+            .goto(&format!("{base}/app?token=secret123"))
+            .expect("goto");
+        s.active()
+            .unwrap()
+            .evaluate(
+                "document.cookie = 'session=abc123; path=/'; localStorage.setItem('token', 'xyz'); 'ok'",
+            )
+            .unwrap();
+        s.set_emulation(
+            &jx_session::emulation::EmulationOptions::from_json(&serde_json::json!({
+                "viewport": { "width": 800, "height": 600 },
+                "locale": "de-DE"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        s.set_dialog_policy(
+            jx_session::DialogPolicy::Accept,
+            Some("prompt-secret".into()),
+        )
+        .unwrap();
+        s.set_popup_policy(jx_session::PopupPolicy::AutoClose);
+        s.routes
+            .add(
+                "https://blocked.invalid/*",
+                jx_network::routing::RouteAction::Abort {
+                    error_reason: "BlockedByClient".into(),
+                },
+            )
+            .unwrap();
+        s.routes
+            .add(
+                "https://mock.invalid/*",
+                jx_network::routing::RouteAction::Fulfill {
+                    status: 200,
+                    headers: vec![
+                        ("content-type".into(), "text/plain".into()),
+                        ("authorization".into(), "Bearer planted-secret".into()),
+                    ],
+                    body: "secret-body".into(),
+                },
+            )
+            .unwrap();
+        s.set_body_capture(true, None).unwrap();
+        // Second tab, left active.
+        let mut opts = jx_session::session::SessionOptions::new(
+            "agent-a",
+            std::path::PathBuf::new(),
+            std::env::temp_dir().join("jx-test-unused"),
+        );
+        opts.policy = s.policy.clone();
+        s.new_page(&opts).unwrap();
+        s.active().unwrap().goto(&format!("{base}/other")).unwrap();
+    }
+    let meta = b
+        .create_checkpoint(&session_id, "agent-a", Some("resume"), Some(3600))
+        .expect("checkpoint");
+    let checkpoint_id = meta["checkpoint_id"].as_str().unwrap().to_string();
+    assert_eq!(meta["tabs"].as_array().unwrap().len(), 2);
+    assert_eq!(meta["active_tab"], 1);
+    assert_eq!(meta["fulfill_bodies_dropped"], 1);
+    assert!(
+        !meta.to_string().contains("secret123"),
+        "meta must redact tab URL tokens: {meta}"
+    );
+    // The file is a 0600 credential, but fulfill bodies/headers and
+    // dialog prompt text are never persisted.
+    let file = paths
+        .checkpoints
+        .join("agent-a")
+        .join(format!("{checkpoint_id}.json"));
+    let raw = std::fs::read_to_string(&file).unwrap();
+    assert!(!raw.contains("secret-body"), "fulfill body persisted");
+    assert!(!raw.contains("planted-secret"), "fulfill header persisted");
+    assert!(!raw.contains("prompt-secret"), "prompt text persisted");
+    assert!(raw.contains("abc123"), "cookie should be checkpointed");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "checkpoint file mode {mode:o}");
+        let dir_mode = std::fs::metadata(file.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(dir_mode & 0o777, 0o700, "checkpoint dir mode {dir_mode:o}");
+    }
+    // Owner isolation: another owner sees/restores/deletes nothing.
+    assert_eq!(
+        b.list_checkpoints("agent-b").unwrap()["checkpoints"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(b
+        .restore_checkpoint(
+            "agent-b",
+            &checkpoint_id,
+            None,
+            Permission::Interact,
+            None,
+            &[],
+            0
+        )
+        .is_err());
+    assert!(b.delete_checkpoint("agent-b", &checkpoint_id).is_err());
+    assert!(b
+        .create_checkpoint(&session_id, "agent-b", None, None)
+        .is_err());
+
+    // Simulate a server restart: shut the manager down, build a new
+    // one over the same data directory.
+    b.shutdown();
+    drop(b);
+    let binary = discover_chromium(None).expect("chromium");
+    let policy = NavigationPolicy::new(NetworkPolicy {
+        block_private_addresses: false,
+        ..Default::default()
+    });
+    let b2 = Browser::new(BrowserHandle {
+        binary,
+        paths: paths.clone(),
+        no_sandbox: true,
+        optimization: OptimizationConfig {
+            max_concurrent_sessions: 4,
+            ..Default::default()
+        },
+        policy,
+        navigation_timeout: Duration::from_secs(20),
+        action_timeout: Duration::from_secs(10),
+        default_mode: jx_core::BrowserMode::Lightweight,
+        headless_shell: None,
+        extra_args: Vec::new(),
+        transport: jx_core::CdpTransport::Tcp,
+    })
+    .expect("browser after restart");
+    assert_eq!(
+        b2.list_checkpoints("agent-a").unwrap()["checkpoints"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let (handle, report) = b2
+        .restore_checkpoint(
+            "agent-a",
+            &checkpoint_id,
+            None,
+            Permission::Admin,
+            None,
+            &[],
+            0,
+        )
+        .expect("restore");
+    assert_eq!(report["tabs_restored"], 2, "report: {report}");
+    assert!(
+        report["warnings"].to_string().contains("fulfill"),
+        "warnings name dropped bodies: {report}"
+    );
+    {
+        let mut s = handle.lock().unwrap();
+        let info = s.info();
+        assert_eq!(info.tabs.len(), 2);
+        assert!(info.tabs[0].url.contains("/app"), "tabs: {:?}", info.tabs);
+        assert!(info.tabs[1].url.contains("/other"));
+        assert!(info.tabs[1].is_active, "active tab restored");
+        // Emulation, policies, routes restored; body capture off.
+        assert_eq!(s.emulation_state()["viewport"]["width"], 800);
+        assert_eq!(s.emulation_state()["locale"], "de-DE");
+        assert_eq!(s.dialog_policy.as_str(), "accept");
+        assert_eq!(s.popup_policy().as_str(), "auto_close");
+        assert_eq!(s.body_capture_state()["enabled"], false);
+        let rules = s.routes.list();
+        assert_eq!(rules.len(), 2);
+        assert!(matches!(
+            &rules[1].action,
+            jx_network::routing::RouteAction::Fulfill { body, .. } if body.is_empty()
+        ));
+        // Cookie + localStorage live again on the first tab.
+        let first = info.tabs[0].id.clone();
+        s.focus_page(&first).unwrap();
+        s.active().unwrap().goto(&format!("{base}/app")).unwrap();
+        let out = s
+            .active()
+            .unwrap()
+            .evaluate("document.getElementById('out').innerText")
+            .unwrap();
+        assert_eq!(out.as_str(), Some("cookie storage"));
+        // Fulfill rule answers locally with the (empty) restored body.
+        s.active().unwrap().goto("https://mock.invalid/x").unwrap();
+        let text = s.active().unwrap().text().unwrap_or_default();
+        assert!(!text.contains("secret-body"));
+    }
+    // Corrupt checkpoint: explicit error on restore, flagged in list.
+    let corrupt_id = "chk_0123456789abcdef";
+    std::fs::write(
+        paths
+            .checkpoints
+            .join("agent-a")
+            .join(format!("{corrupt_id}.json")),
+        "{not json",
+    )
+    .unwrap();
+    let list = b2.list_checkpoints("agent-a").unwrap();
+    assert!(
+        list["checkpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["corrupt"] == true),
+        "list flags corrupt: {list}"
+    );
+    let err = b2
+        .restore_checkpoint(
+            "agent-a",
+            corrupt_id,
+            None,
+            Permission::Interact,
+            None,
+            &[],
+            0,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("corrupt"), "err: {err}");
+    b2.delete_checkpoint("agent-a", corrupt_id).unwrap();
+    b2.delete_checkpoint("agent-a", &checkpoint_id).unwrap();
+    assert_eq!(
+        b2.list_checkpoints("agent-a").unwrap()["checkpoints"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    b2.shutdown();
+}

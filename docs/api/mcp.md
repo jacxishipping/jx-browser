@@ -173,6 +173,17 @@ in HAR `content.text`, capped per body and at 4 MiB total per page
 | `browser_replay` | INTERACT (+DOWNLOAD if steps contain upload_files) | `session_id`, `steps` (≤500, validated first; evaluate steps rejected), `substitutions?`, `step_timeout_ms?`, `stop_on_error?` (default true) |
 | `browser_capture_frames` | READ | `session_id`, `duration_ms?` (100–30000), `max_frames?` (≤300), `quality?`, `max_width?`, `max_height?`; timed JPEG frame bundle, not an encoded video |
 | `browser_save_profile` | ADMIN | `session_id`, `name` |
+| `browser_checkpoint_session` | ADMIN | `session_id`, `name?`, `ttl_seconds?` (60–2592000, default 7 days); captures tabs + active tab, cookies/localStorage, emulation, dialog/popup policy, route rules to a per-owner 0600 file (max 32/owner, 8 MiB); returns metadata with redacted URLs |
+| `browser_list_checkpoints` | – | `owner?` (default `mcp-agent`); metadata only, expired pruned, corrupt flagged |
+| `browser_restore_checkpoint` | – | `checkpoint_id`, `owner?`, `mode?`, `permission?` (default INTERACT, never from the checkpoint), `isolation?`; new session, works after server restart, report lists warnings |
+| `browser_delete_checkpoint` | – | `checkpoint_id`, `owner?` |
+
+Checkpoints are opt-in session persistence: typed text, dialog prompt
+text, browser permission grants and response-body capture are never
+persisted (body capture is off after restore), and fulfill route
+bodies/headers are dropped at capture (restored with an empty body and
+only `content-type`; counted in the metadata and restore warnings).
+Tab URLs re-navigate under the current SSRF policy on restore.
 
 ### Test emulation and cookies
 

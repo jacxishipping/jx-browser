@@ -95,6 +95,10 @@ asks for the token itself and talks to the same API.
 | POST | `/v1/sessions/{id}/capture-frames` | Timed JPEG frame bundle (not an encoded video); bounded duration/frames/size |
 | POST | `/v1/sessions/{id}/profile` | Save named auth profile |
 | GET | `/v1/profiles?owner=` | List saved auth profiles |
+| POST | `/v1/sessions/{id}/checkpoint` | Checkpoint session for resume after restart (`{"name"?, "ttl_seconds"?}`; ADMIN session; per-owner 0600 credential file, max 32/owner) |
+| GET | `/v1/checkpoints` | List the authenticated owner's checkpoints (metadata, redacted URLs) |
+| POST | `/v1/checkpoints/{id}/restore` | Restore into a new session (`{"mode"?, "permission"?, "isolation"?}`; scoped tokens get ceiling/quota/domains/TTL as at launch) |
+| DELETE | `/v1/checkpoints/{id}` | Delete one of the owner's checkpoints |
 | GET | `/v1/sessions/{id}/page-errors?clear=true` | Page errors (exceptions + Log errors, bounded, redacted) |
 | POST | `/v1/sessions/{id}/routes` | Add route rule `{"pattern","action":"fulfill\|abort\|continue","status"?,"headers"?,"content_type"?,"body"?,"error_reason"?}` (NETWORK) |
 | GET | `/v1/sessions/{id}/routes` | List route rules (NETWORK; bodies not echoed) |

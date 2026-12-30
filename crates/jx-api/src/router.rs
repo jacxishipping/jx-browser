@@ -999,6 +999,99 @@ impl Api {
                 ))
             }
 
+            // Session checkpoints: opt-in persistence/resume across
+            // server restarts. Files are per-owner credentials; the
+            // owner is the authenticated agent (scoped tokens are
+            // forced to their own name), never a body field.
+            ["v1", "sessions", id, "checkpoint"] => {
+                if req.method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let sid = parse_session_id(id)?;
+                self.session(id, Operation::ManageSession, &agent)?;
+                let name = body.get("name").and_then(Value::as_str);
+                let ttl = body.get("ttl_seconds").and_then(Value::as_u64);
+                let meta = self.browser.create_checkpoint(&sid, &agent, name, ttl)?;
+                Ok(Response::json(201, &meta))
+            }
+
+            ["v1", "checkpoints"] => match req.method.as_str() {
+                "GET" => Ok(Response::json(200, &self.browser.list_checkpoints(&agent)?)),
+                _ => Ok(method_not_allowed("GET")),
+            },
+
+            ["v1", "checkpoints", checkpoint_id] => match req.method.as_str() {
+                "DELETE" => Ok(Response::json(
+                    200,
+                    &self.browser.delete_checkpoint(&agent, checkpoint_id)?,
+                )),
+                _ => Ok(method_not_allowed("DELETE")),
+            },
+
+            ["v1", "checkpoints", checkpoint_id, "restore"] => {
+                if req.method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let mode =
+                    match body.get("mode").and_then(Value::as_str) {
+                        Some(m) => Some(BrowserMode::parse(m).ok_or_else(|| {
+                            JxError::invalid_argument(format!("unknown mode {m}"))
+                        })?),
+                        None => None,
+                    };
+                let permission = match body.get("permission").and_then(Value::as_str) {
+                    Some(p) => Permission::parse(p).ok_or_else(|| {
+                        JxError::invalid_argument(format!("unknown permission {p}"))
+                    })?,
+                    None => Permission::Interact,
+                };
+                let isolation = body.get("isolation").and_then(Value::as_str);
+                // Restore creates a session: scoped tokens get the
+                // same ceiling/quota/domain/TTL treatment as launch,
+                // and the checkpoint permission is never inherited.
+                let (allowed_domains, ttl_seconds) = match &principal {
+                    Principal::Operator => (Vec::new(), 0),
+                    Principal::Scoped(t) => {
+                        if permission > principal.ceiling() {
+                            return Err(JxError::permission_denied(format!(
+                                "permission {permission:?} exceeds token ceiling {:?}",
+                                principal.ceiling()
+                            )));
+                        }
+                        if let Some(max) = t.max_sessions {
+                            if self.browser.session_count_for(&t.name) >= max {
+                                return Err(JxError::new(
+                                    jx_core::ErrorKind::ResourceExhausted,
+                                    format!("token {} session quota ({max}) reached", t.name),
+                                ));
+                            }
+                        }
+                        (
+                            t.allowed_domains.clone(),
+                            t.session_ttl_seconds.unwrap_or(0),
+                        )
+                    }
+                };
+                let (_handle, report) = self.browser.restore_checkpoint(
+                    &agent,
+                    checkpoint_id,
+                    mode,
+                    permission,
+                    isolation,
+                    &allowed_domains,
+                    ttl_seconds,
+                )?;
+                self.metrics
+                    .sessions_created
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.events.publish(json!({
+                    "event": "session.created",
+                    "session_id": report.get("session_id"),
+                    "checkpoint_id": checkpoint_id,
+                }));
+                Ok(Response::json(201, &report))
+            }
+
             // Opt-in response-body capture: bodies can contain
             // secrets, so NETWORK permission; off by default.
             ["v1", "sessions", id, "body-capture"] => match req.method.as_str() {

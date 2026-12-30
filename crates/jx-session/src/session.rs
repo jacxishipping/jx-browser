@@ -1001,11 +1001,11 @@ impl Session {
         }
     }
 
-    /// Save cookies + current-origin localStorage to `path` (0600).
-    /// The file is a credential: it restores a logged-in session.
+    /// Capture cookies + current-origin localStorage as a value.
+    /// The value is a credential: it restores a logged-in session.
     /// localStorage is captured for the active page's origin only;
     /// cookies are captured for all domains.
-    pub fn save_storage_state(&mut self, path: &std::path::Path) -> JxResult<()> {
+    pub fn capture_storage_state(&mut self) -> JxResult<serde_json::Value> {
         let page = self.active()?;
         let cookies = page
             .conn
@@ -1026,11 +1026,16 @@ impl Session {
         {
             origins.push(origin_state);
         }
-        let state = serde_json::json!({
+        Ok(serde_json::json!({
             "version": 1,
             "cookies": cookies,
             "origins": origins,
-        });
+        }))
+    }
+
+    /// Save cookies + current-origin localStorage to `path` (0600).
+    pub fn save_storage_state(&mut self, path: &std::path::Path) -> JxResult<()> {
+        let state = self.capture_storage_state()?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
             jx_platform::restrict_permissions(parent);
@@ -1040,13 +1045,18 @@ impl Session {
         Ok(())
     }
 
-    /// Restore a state file written by [`Session::save_storage_state`]:
-    /// cookies immediately, localStorage via an init script that applies
-    /// on navigation to each saved origin.
+    /// Restore a state file written by [`Session::save_storage_state`].
     pub fn restore_storage_state(&mut self, path: &std::path::Path) -> JxResult<()> {
         let raw = std::fs::read_to_string(path)?;
         let state: serde_json::Value = serde_json::from_str(&raw)
             .map_err(|e| JxError::invalid_argument(format!("invalid auth profile: {e}")))?;
+        self.restore_storage_state_value(&state)
+    }
+
+    /// Restore a captured storage-state value: cookies immediately,
+    /// localStorage via an init script that applies on navigation to
+    /// each saved origin.
+    pub fn restore_storage_state_value(&mut self, state: &serde_json::Value) -> JxResult<()> {
         let page = self.active()?;
         if let Some(cookies) = state.get("cookies").and_then(serde_json::Value::as_array) {
             // Network.setCookies wants url or domain per cookie; getAllCookies

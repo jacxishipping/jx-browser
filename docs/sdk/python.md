@@ -28,7 +28,7 @@ finally:
 
 ## API
 
-- `JXBrowser.launch(...)`, `new_session(...)`, `list_sessions()`, `attach(id)`, `close()`
+- `JXBrowser.launch(...)`, `new_session(...)`, `list_sessions()`, `attach(id)`, `list_checkpoints()` / `restore_checkpoint(id)` / `delete_checkpoint(id)`, `close()`
 - `Session`: `goto`/`navigate`, `back`, `forward`, `new_page`, `close_page`,
   `list_tabs`, `focus_tab`, `list_popups`, `wait_for_popup`, `set_popup_policy`, `tab_events`, `set_permission` (ADMIN), `list_permissions`, `reset_permissions` (ADMIN), `click`, `double_click`, `fill`, `type`, `hover`, `press`,
   `scroll`, `select_option`, `check`, `uncheck`, `drag_and_drop`,
@@ -39,7 +39,7 @@ finally:
   `interactive_elements`, `links`, `tables`,
   `screenshot`/`element_screenshot`, `pdf` (returns `Pdf(data, mime_type)`), `evaluate` (ADMIN), `network_logs`,
   `console_logs`, `add_route_rule`, `list_route_rules`, `clear_route_rules`,
-  `set_body_capture`, `page_errors`, `export_recording`, `replay`, `capture_frames`, `reload`, `compact_page`, `save_profile`, `har`, `trace`, `status`,
+  `set_body_capture`, `page_errors`, `export_recording`, `replay`, `capture_frames`, `reload`, `compact_page`, `save_profile`, `checkpoint` (ADMIN), `har`, `trace`, `status`,
   `close`
 - Launch options include `profile`, `isolation` and `emulation`
   (viewport/locale/timezone/geolocation/user_agent, also settable live

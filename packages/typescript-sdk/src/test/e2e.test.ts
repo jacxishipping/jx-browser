@@ -436,6 +436,28 @@ test("actions, waits, dialogs, downloads, emulation, cookies, routes, page error
     assert.equal(closed.state, "auto_closed");
     await session.setPopupPolicy("allow");
 
+    // Checkpoints: capture, list, restore into a new session, delete.
+    const meta = await session.checkpoint({ name: "sdk-resume", ttl_seconds: 3600 });
+    assert.ok(meta.checkpoint_id.startsWith("chk_"), meta.checkpoint_id);
+    assert.equal(meta.owner, "sdk-parity");
+    assert.ok(meta.tabs.length >= 1);
+    const listed = await browser.listCheckpoints();
+    assert.ok(listed.checkpoints.some((c) => c.checkpoint_id === meta.checkpoint_id));
+    assert.equal((await browser.listCheckpoints("someone-else")).checkpoints.length, 0);
+    const { session: restored, report } = await browser.restoreCheckpoint(meta.checkpoint_id, {
+      permission: "ADMIN",
+    });
+    assert.equal(report.checkpoint_id, meta.checkpoint_id);
+    assert.ok(report.tabs_restored >= 1);
+    assert.ok((await restored.listTabs()).length >= 1);
+    await restored.close();
+    await browser.deleteCheckpoint(meta.checkpoint_id);
+    assert.ok(
+      !(await browser.listCheckpoints()).checkpoints.some(
+        (c) => c.checkpoint_id === meta.checkpoint_id,
+      ),
+    );
+
     // Browser permissions (ADMIN session): grant/list/reset.
     await session.setPermission("geolocation", "granted");
     assert.equal(
