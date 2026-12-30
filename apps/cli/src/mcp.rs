@@ -123,6 +123,36 @@ pub fn tools() -> Vec<ToolDef> {
             input_schema: obj(json!({ "session_id": session_id_prop(), "locator": locator_schema() }), &["session_id", "locator"]),
         },
         ToolDef {
+            name: "browser_double_click",
+            description: "Double-click an element. Provide at least one locator field.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "locator": locator_schema() }), &["session_id", "locator"]),
+        },
+        ToolDef {
+            name: "browser_select_option",
+            description: "Select a <select> option by value or label, dispatching input/change events.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "locator": locator_schema(), "value": { "type": "string" } }), &["session_id", "locator", "value"]),
+        },
+        ToolDef {
+            name: "browser_check",
+            description: "Check a checkbox or radio (no-op if already checked).",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "locator": locator_schema() }), &["session_id", "locator"]),
+        },
+        ToolDef {
+            name: "browser_uncheck",
+            description: "Uncheck a checkbox (no-op if already unchecked).",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "locator": locator_schema() }), &["session_id", "locator"]),
+        },
+        ToolDef {
+            name: "browser_upload_files",
+            description: "Set local files on an <input type=file> (may be hidden). Paths are on the machine running jx-browser; at most 32 regular files, 512 MiB each. Requires DOWNLOAD permission: uploading exposes local files to the page. Launch the session with permission DOWNLOAD or higher.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "locator": locator_schema(), "files": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 32 } }), &["session_id", "locator", "files"]),
+        },
+        ToolDef {
+            name: "browser_drag_and_drop",
+            description: "Drag from the source element to the target element with real mouse events. Both must be visible in the viewport together.",
+            input_schema: obj(json!({ "session_id": session_id_prop(), "source": locator_schema(), "target": locator_schema() }), &["session_id", "source", "target"]),
+        },
+        ToolDef {
             name: "browser_screenshot",
             description: "Capture the viewport, full page or an element. Returns a PNG/JPEG image content block.",
             input_schema: obj(json!({
@@ -249,9 +279,13 @@ fn require_str<'a>(args: &'a Value, key: &str) -> JxResult<&'a str> {
 }
 
 fn parse_locator(args: &Value) -> JxResult<Locator> {
+    parse_locator_key(args, "locator")
+}
+
+fn parse_locator_key(args: &Value, key: &str) -> JxResult<Locator> {
     let v = args
-        .get("locator")
-        .ok_or_else(|| jx_core::JxError::invalid_argument("missing locator"))?;
+        .get(key)
+        .ok_or_else(|| jx_core::JxError::invalid_argument(format!("missing {key}")))?;
     let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
     let coordinates = v
         .get("coordinates")
@@ -275,6 +309,22 @@ fn parse_locator(args: &Value) -> JxResult<Locator> {
         ));
     }
     Ok(loc)
+}
+
+fn parse_files(args: &Value) -> JxResult<Vec<String>> {
+    let arr = args
+        .get("files")
+        .and_then(Value::as_array)
+        .ok_or_else(|| jx_core::JxError::invalid_argument("missing files array"))?;
+    let mut files = Vec::with_capacity(arr.len());
+    for item in arr {
+        files.push(
+            item.as_str()
+                .ok_or_else(|| jx_core::JxError::invalid_argument("files entries must be strings"))?
+                .to_string(),
+        );
+    }
+    Ok(files)
 }
 
 fn text(v: impl Into<String>) -> Vec<Value> {
@@ -448,6 +498,63 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
             let out = s.active()?.hover(&loc)?;
             Ok(json_text(&json!({ "element": out.element })))
+        }
+        "browser_double_click" => {
+            let loc = parse_locator(args)?;
+            let handle = browser.get(&session_id, &agent, Operation::Click)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let out = s.active()?.double_click(&loc)?;
+            Ok(json_text(
+                &json!({ "element": out.element, "strategy": out.strategy }),
+            ))
+        }
+        "browser_select_option" => {
+            let loc = parse_locator(args)?;
+            let value = require_str(args, "value")?.to_string();
+            let handle = browser.get(&session_id, &agent, Operation::SelectOption)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let out = s.active()?.select_option(&loc, &value)?;
+            Ok(json_text(
+                &json!({ "element": out.element, "strategy": out.strategy }),
+            ))
+        }
+        "browser_check" => {
+            let loc = parse_locator(args)?;
+            let handle = browser.get(&session_id, &agent, Operation::Check)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let out = s.active()?.check(&loc)?;
+            Ok(json_text(
+                &json!({ "element": out.element, "strategy": out.strategy }),
+            ))
+        }
+        "browser_uncheck" => {
+            let loc = parse_locator(args)?;
+            let handle = browser.get(&session_id, &agent, Operation::Check)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let out = s.active()?.uncheck(&loc)?;
+            Ok(json_text(
+                &json!({ "element": out.element, "strategy": out.strategy }),
+            ))
+        }
+        "browser_upload_files" => {
+            let loc = parse_locator(args)?;
+            let files = parse_files(args)?;
+            let handle = browser.get(&session_id, &agent, Operation::UploadFile)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let out = s.active()?.upload_files(&loc, &files)?;
+            Ok(json_text(
+                &json!({ "element": out.element, "strategy": out.strategy, "files": files.len() }),
+            ))
+        }
+        "browser_drag_and_drop" => {
+            let source = parse_locator_key(args, "source")?;
+            let target = parse_locator_key(args, "target")?;
+            let handle = browser.get(&session_id, &agent, Operation::DragAndDrop)?;
+            let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let (from, to) = s.active()?.drag_and_drop(&source, &target)?;
+            Ok(json_text(
+                &json!({ "source": from.element, "target": to.element }),
+            ))
         }
         "browser_screenshot" => {
             let opts = ScreenshotOptions {

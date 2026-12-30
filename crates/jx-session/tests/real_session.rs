@@ -134,6 +134,39 @@ static ROUTES: &[(&str, &str)] = &[
           }, 300);
         </script></body></html>"#,
     ),
+    (
+        "/actions",
+        r#"<!doctype html><html><head><title>Actions</title><style>
+        #src{width:120px;height:60px;background:#cde;position:absolute;left:20px;top:220px}
+        #dst{width:160px;height:80px;background:#dec;position:absolute;left:300px;top:220px}
+        </style></head><body>
+        <input id="up" type="file" multiple style="display:none">
+        <input id="up1" type="file">
+        <div id="files"></div>
+        <button id="dbl" type="button">Double</button><div id="dblout">0</div>
+        <input id="cb" type="checkbox">
+        <select id="sel"><option value="a">Alpha</option><option value="b">Beta</option></select>
+        <div id="src" draggable="true">drag me</div>
+        <div id="dst">drop here</div><div id="dropout"></div>
+        <script>
+          const show = id => e => { document.getElementById('files').innerText =
+            id + ':' + Array.from(e.target.files).map(f => f.name + '=' + f.size).join(','); };
+          document.getElementById('up').addEventListener('change', show('up'));
+          document.getElementById('up1').addEventListener('change', show('up1'));
+          let n = 0;
+          document.getElementById('dbl').addEventListener('dblclick', () => {
+            document.getElementById('dblout').innerText = String(++n);
+          });
+          const dst = document.getElementById('dst');
+          dst.addEventListener('dragover', e => e.preventDefault());
+          dst.addEventListener('drop', e => { e.preventDefault();
+            document.getElementById('dropout').innerText = 'dropped'; });
+          dst.addEventListener('mouseup', () => {
+            if (!document.getElementById('dropout').innerText)
+              document.getElementById('dropout').innerText = 'mouseup';
+          });
+        </script></body></html>"#,
+    ),
 ];
 
 fn ensure_chromium() -> Option<std::path::PathBuf> {
@@ -1076,5 +1109,107 @@ fn websocket_handshake_to_private_address_is_blocked() {
         std::thread::sleep(Duration::from_millis(100));
     }
     drop(s);
+    b.shutdown();
+}
+
+#[test]
+fn upload_double_click_check_select_and_drag() {
+    let Some(b) = browser("actions") else {
+        return;
+    };
+    let base = serve(ROUTES);
+    let dir = std::env::temp_dir().join(format!("jx-upload-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f1 = dir.join("alpha.txt");
+    let f2 = dir.join("beta.txt");
+    std::fs::write(&f1, b"hello").unwrap();
+    std::fs::write(&f2, b"world!").unwrap();
+    {
+        let handle = b.new_session("agent-a").expect("session");
+        let mut s = handle.lock().unwrap();
+        let page = s.active().expect("page");
+        page.goto(&format!("{base}/actions")).expect("goto");
+
+        // Hidden multiple file input: two files.
+        page.upload_files(
+            &Locator::css("#up"),
+            &[
+                f1.to_string_lossy().into_owned(),
+                f2.to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap();
+        page.wait_for_function("document.getElementById('files').innerText.startsWith('up:')")
+            .unwrap();
+        let files = page
+            .evaluate("document.getElementById('files').innerText")
+            .unwrap();
+        assert_eq!(files.as_str(), Some("up:alpha.txt=5,beta.txt=6"));
+
+        // Single-file input rejects two files; missing file rejected.
+        assert!(page
+            .upload_files(
+                &Locator::css("#up1"),
+                &[
+                    f1.to_string_lossy().into_owned(),
+                    f2.to_string_lossy().into_owned()
+                ],
+            )
+            .is_err());
+        assert!(page
+            .upload_files(&Locator::css("#up1"), &["/no/such/file.bin".to_string()])
+            .is_err());
+        // Non-file element rejected.
+        assert!(page
+            .upload_files(&Locator::css("#dbl"), &[f1.to_string_lossy().into_owned()])
+            .is_err());
+        page.upload_files(&Locator::css("#up1"), &[f1.to_string_lossy().into_owned()])
+            .unwrap();
+        page.wait_for_function("document.getElementById('files').innerText.startsWith('up1:')")
+            .unwrap();
+
+        // Trace records the upload count, never the path.
+        let trace = serde_json::to_string(page.trace()).unwrap();
+        assert!(trace.contains("upload_files"), "{trace}");
+        assert!(!trace.contains("alpha.txt"), "trace leaks path: {trace}");
+
+        page.double_click(&Locator::css("#dbl")).unwrap();
+        page.wait_for_function("document.getElementById('dblout').innerText === '1'")
+            .unwrap();
+
+        page.check(&Locator::css("#cb")).unwrap();
+        assert_eq!(
+            page.evaluate("document.getElementById('cb').checked")
+                .unwrap(),
+            serde_json::json!(true)
+        );
+        page.uncheck(&Locator::css("#cb")).unwrap();
+        assert_eq!(
+            page.evaluate("document.getElementById('cb').checked")
+                .unwrap(),
+            serde_json::json!(false)
+        );
+
+        page.select_option(&Locator::css("#sel"), "Beta").unwrap();
+        assert_eq!(
+            page.evaluate("document.getElementById('sel').value")
+                .unwrap(),
+            serde_json::json!("b")
+        );
+
+        page.drag_and_drop(&Locator::css("#src"), &Locator::css("#dst"))
+            .unwrap();
+        page.wait_for_function("document.getElementById('dropout').innerText.length > 0")
+            .unwrap();
+        let dropped = page
+            .evaluate("document.getElementById('dropout').innerText")
+            .unwrap();
+        assert_eq!(
+            dropped.as_str(),
+            Some("dropped"),
+            "HTML5 drop event should fire from real mouse drag"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
     b.shutdown();
 }

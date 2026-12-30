@@ -807,3 +807,88 @@ fn scoped_token_is_confined() {
     let (status, _) = request(addr, "POST", "/v1/sessions", Some(TOKEN), Some("{}"));
     assert_eq!(status, 201);
 }
+
+#[test]
+fn rest_form_action_routes() {
+    let Some(b) = browser("rest-actions") else {
+        return;
+    };
+    let server = start_server(b, Some(TOKEN));
+    let addr = server.addr;
+
+    let create = |permission: &str| -> String {
+        let body = serde_json::json!({ "permission": permission }).to_string();
+        let (status, body) = request(addr, "POST", "/v1/sessions", Some(TOKEN), Some(&body));
+        assert_eq!(status, 201, "{body}");
+        body.split("\"id\":\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .expect("session id")
+            .to_string()
+    };
+    let post = |sid: &str, route: &str, payload: serde_json::Value| -> (u16, String) {
+        request(
+            addr,
+            "POST",
+            &format!("/v1/sessions/{sid}/{route}"),
+            Some(TOKEN),
+            Some(&payload.to_string()),
+        )
+    };
+
+    let page = "data:text/html,<title>Actions</title><input id='up' type='file' style='display:none'><input id='cb' type='checkbox'><button id='b'>Go</button><div id='src' draggable='true' style='width:100px;height:50px;position:absolute;left:20px;top:220px;background:%23cde'>drag</div><div id='dst' style='width:140px;height:70px;position:absolute;left:300px;top:220px;background:%23dec'>drop</div>";
+    let upload = std::env::temp_dir().join(format!("jx-rest-upload-{}.txt", std::process::id()));
+    std::fs::write(&upload, b"rest upload").unwrap();
+    let upload_payload = serde_json::json!({
+        "locator": { "css": "#up" },
+        "files": [upload.to_string_lossy()],
+    });
+
+    // INTERACT session: upload is denied (needs DOWNLOAD).
+    let sid = create("INTERACT");
+    let (status, _) = post(&sid, "navigate", serde_json::json!({ "url": page }));
+    assert_eq!(status, 200);
+    let (status, body) = post(&sid, "upload", upload_payload.clone());
+    assert_eq!(status, 403, "upload needs DOWNLOAD: {body}");
+    let (status, _) = request(
+        addr,
+        "DELETE",
+        &format!("/v1/sessions/{sid}"),
+        Some(TOKEN),
+        None,
+    );
+    assert_eq!(status, 200);
+
+    // DOWNLOAD session: every new route works.
+    let sid = create("DOWNLOAD");
+    let (status, _) = post(&sid, "navigate", serde_json::json!({ "url": page }));
+    assert_eq!(status, 200);
+    for (route, payload) in [
+        ("upload", upload_payload),
+        ("check", serde_json::json!({ "locator": { "css": "#cb" } })),
+        (
+            "uncheck",
+            serde_json::json!({ "locator": { "css": "#cb" } }),
+        ),
+        (
+            "double-click",
+            serde_json::json!({ "locator": { "css": "#b" } }),
+        ),
+        (
+            "drag",
+            serde_json::json!({ "source": { "css": "#src" }, "target": { "css": "#dst" } }),
+        ),
+    ] {
+        let (status, body) = post(&sid, route, payload);
+        assert_eq!(status, 200, "{route}: {body}");
+    }
+    let _ = std::fs::remove_file(&upload);
+    let (status, _) = request(
+        addr,
+        "DELETE",
+        &format!("/v1/sessions/{sid}"),
+        Some(TOKEN),
+        None,
+    );
+    assert_eq!(status, 200);
+}

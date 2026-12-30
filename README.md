@@ -26,14 +26,15 @@ real Chromium on Linux (see `CHANGELOG.md`):
 | Chromium discovery, spawn, clean shutdown, crash detection + dead-session eviction | Implemented, integration-tested |
 | CDP client (own WebSocket + HTTP implementation, no deps) | Implemented, unit-tested |
 | Session isolation (cookies, storage, auth per session) | Implemented, integration-tested |
-| Navigation, click, fill, type, keys, scroll, select, check | Implemented, integration-tested |
+| Navigation, click, double-click, fill, type, keys, scroll, select, check/uncheck, drag-and-drop | Implemented, integration-tested |
+| File upload (`DOM.setFileInputFiles`, hidden inputs, bounded paths; DOWNLOAD permission) | Implemented, integration-tested |
 | DOM / accessibility / interactive-element snapshot, multi-strategy locators | Implemented, integration-tested |
 | Screenshots (viewport, full page, element; PNG/JPEG) | Implemented, integration-tested |
 | Network monitoring with header/URL redaction | Implemented, integration-tested |
 | SSRF / private-network / metadata policy on every request (Fetch interception) | Implemented, unit + integration-tested |
 | Permissions (READ/INTERACT/DOWNLOAD/NETWORK/ADMIN) and ownership | Implemented, integration-tested |
 | Resource controller + background reaper (idle suspension, memory pressure, TTL, concurrency cap, warm pool) | Implemented, unit + integration-tested |
-| MCP server with 29 tools | Implemented, e2e-tested through the shipped binary |
+| MCP server with 35 tools | Implemented, e2e-tested through the shipped binary |
 | REST/WebSocket API service (`jx-browser serve`) | Implemented, e2e-tested against real Chromium |
 | Browserless-compatible raw CDP endpoint (`/cdp`, `/json/version`; opt-in) | Implemented, Puppeteer + Playwright verified |
 | TypeScript SDK `@jx-browser/sdk` | Implemented, e2e-tested against real Chromium |

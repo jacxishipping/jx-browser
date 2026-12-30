@@ -36,6 +36,11 @@ for screenshots. Tool failures set `isError: true` and the text starts with
 | `browser_scroll` | INTERACT | `session_id`, `selector?`, `dx?`, `dy?` |
 | `browser_press_key` | INTERACT | `session_id`, `key` |
 | `browser_hover` | INTERACT | `session_id`, `locator` |
+| `browser_double_click` | INTERACT | `session_id`, `locator` |
+| `browser_select_option` | INTERACT | `session_id`, `locator`, `value` (option value or label) |
+| `browser_check` / `browser_uncheck` | INTERACT | `session_id`, `locator` |
+| `browser_drag_and_drop` | INTERACT | `session_id`, `source`, `target` (locators; both visible together) |
+| `browser_upload_files` | DOWNLOAD | `session_id`, `locator`, `files` (local paths, max 32 regular files, 512 MiB each; input may be hidden) |
 
 ### Inspection
 

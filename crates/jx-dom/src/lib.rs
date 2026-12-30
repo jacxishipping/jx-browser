@@ -10,5 +10,6 @@ pub mod snapshot;
 
 pub use dom::{get_html, get_text, query_all, query_one, QueryResult};
 pub use snapshot::{
-    build_snapshot, resolve_locator, resolve_locator_wait, ElementSnapshot, LocatorOutcome,
+    build_snapshot, resolve_locator, resolve_locator_any, resolve_locator_wait, ElementSnapshot,
+    LocatorOutcome,
 };

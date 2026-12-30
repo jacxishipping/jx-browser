@@ -320,6 +320,25 @@ fn strategy_js(strategy: &str, value: &str) -> JxResult<Option<String>> {
 /// Returns the first visible match, or an `ElementNotFound` error that lists
 /// every strategy attempted.
 pub fn resolve_locator(conn: &mut CdpConnection, locator: &Locator) -> JxResult<LocatorOutcome> {
+    resolve_locator_impl(conn, locator, true)
+}
+
+/// Like [`resolve_locator`] but also matches hidden elements. File inputs
+/// are commonly `display:none` behind a styled label, and setting their
+/// files needs no visibility; pointer actions must keep using
+/// [`resolve_locator`].
+pub fn resolve_locator_any(
+    conn: &mut CdpConnection,
+    locator: &Locator,
+) -> JxResult<LocatorOutcome> {
+    resolve_locator_impl(conn, locator, false)
+}
+
+fn resolve_locator_impl(
+    conn: &mut CdpConnection,
+    locator: &Locator,
+    require_visible: bool,
+) -> JxResult<LocatorOutcome> {
     if locator.field_count() == 0 {
         return Err(JxError::invalid_argument("empty locator: provide at least one of css, xpath, text, role, accessible_name, label, placeholder, test_id, reference or coordinates"));
     }
@@ -349,13 +368,14 @@ pub fn resolve_locator(conn: &mut CdpConnection, locator: &Locator) -> JxResult<
         // returned bounding box is click-ready viewport coordinates and the
         // caller needs no separate scroll evaluate before acting.
         let expr = format!(
-            "(() => {{ const el = {js}; if (!el || el.nodeType !== 1) return null; let r = el.getBoundingClientRect(); const cs = getComputedStyle(el); const visible = r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden'; if (visible) {{ el.scrollIntoView({{ block: 'center', inline: 'center' }}); r = el.getBoundingClientRect(); }} const hit = 'h' + Math.random().toString(36).slice(2); el.setAttribute('data-jx-hit', hit); return {{ visible, ref: el.getAttribute('data-jx-ref'), tag: el.tagName.toLowerCase(), text: ((el.innerText||'').replace(/\\s+/g,' ').trim()).slice(0,200), role: el.getAttribute('role'), selector: '[data-jx-hit=\"' + hit + '\"]', bbox: {{ x: r.x, y: r.y, width: r.width, height: r.height }} }}; }})()"
+            "(() => {{ const el = {js}; if (!el || el.nodeType !== 1) return null; let r = el.getBoundingClientRect(); const cs = getComputedStyle(el); const visible = r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden'; if (visible) {{ el.scrollIntoView({{ block: 'center', inline: 'center' }}); r = el.getBoundingClientRect(); }} const hit = 'h' + Math.random().toString(36).slice(2); el.setAttribute('data-jx-hit', hit); return {{ visible, ref: el.getAttribute('data-jx-ref'), tag: el.tagName.toLowerCase(), text: ((el.innerText||'').replace(/\\s+/g,' ').trim()).slice(0,200), role: el.getAttribute('role'), enabled: !el.disabled, input_type: el.getAttribute('type'), selector: '[data-jx-hit=\"' + hit + '\"]', bbox: {{ x: r.x, y: r.y, width: r.width, height: r.height }} }}; }})()"
         );
         let v = evaluate(conn, &expr)?;
         if v.is_null() {
             continue;
         }
-        if !v.get("visible").and_then(Value::as_bool).unwrap_or(false) {
+        let visible = v.get("visible").and_then(Value::as_bool).unwrap_or(false);
+        if require_visible && !visible {
             continue;
         }
         let element = ElementInfo {
@@ -378,13 +398,16 @@ pub fn resolve_locator(conn: &mut CdpConnection, locator: &Locator) -> JxResult<
             label: None,
             placeholder: None,
             name_attr: None,
-            input_type: None,
+            input_type: v
+                .get("input_type")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             href: None,
             selector: v
                 .get("selector")
                 .and_then(Value::as_str)
                 .map(str::to_string),
-            visible: true,
+            visible,
             enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             bounding_box: v.get("bbox").and_then(|b| {
                 Some(BoundingBox {
@@ -403,7 +426,8 @@ pub fn resolve_locator(conn: &mut CdpConnection, locator: &Locator) -> JxResult<
     Err(JxError::new(
         ErrorKind::ElementNotFound,
         format!(
-            "no visible element matched locator [{}]; tried: {}",
+            "no {}element matched locator [{}]; tried: {}",
+            if require_visible { "visible " } else { "" },
             locator.describe(),
             attempts
                 .iter()

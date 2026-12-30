@@ -624,6 +624,65 @@ impl Api {
                 ))
             }
 
+            ["v1", "sessions", id, "double-click"] => {
+                let loc = parse_locator(&body)?;
+                let handle = self.session(id, Operation::Click, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let outcome = s.active()?.double_click(&loc)?;
+                Ok(Response::json(
+                    200,
+                    &json!({ "element": outcome.element, "strategy": outcome.strategy }),
+                ))
+            }
+
+            ["v1", "sessions", id, "check"] => {
+                let loc = parse_locator(&body)?;
+                let handle = self.session(id, Operation::Check, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let outcome = s.active()?.check(&loc)?;
+                Ok(Response::json(
+                    200,
+                    &json!({ "element": outcome.element, "strategy": outcome.strategy }),
+                ))
+            }
+
+            ["v1", "sessions", id, "uncheck"] => {
+                let loc = parse_locator(&body)?;
+                let handle = self.session(id, Operation::Check, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let outcome = s.active()?.uncheck(&loc)?;
+                Ok(Response::json(
+                    200,
+                    &json!({ "element": outcome.element, "strategy": outcome.strategy }),
+                ))
+            }
+
+            // Upload exposes local files to the page: DOWNLOAD permission,
+            // paths validated in jx-session (exist, regular, bounded).
+            ["v1", "sessions", id, "upload"] => {
+                let loc = parse_locator(&body)?;
+                let files = parse_files(&body)?;
+                let handle = self.session(id, Operation::UploadFile, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let outcome = s.active()?.upload_files(&loc, &files)?;
+                Ok(Response::json(
+                    200,
+                    &json!({ "element": outcome.element, "strategy": outcome.strategy, "files": files.len() }),
+                ))
+            }
+
+            ["v1", "sessions", id, "drag"] => {
+                let source = parse_locator_key(&body, "source")?;
+                let target = parse_locator_key(&body, "target")?;
+                let handle = self.session(id, Operation::DragAndDrop, &agent)?;
+                let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let (from, to) = s.active()?.drag_and_drop(&source, &target)?;
+                Ok(Response::json(
+                    200,
+                    &json!({ "source": from.element, "target": to.element }),
+                ))
+            }
+
             ["v1", "sessions", id, "screenshot"] => {
                 let opts = ScreenshotOptions {
                     full_page: body
@@ -1062,9 +1121,13 @@ fn required_str(body: &Value, field: &str) -> JxResult<String> {
 
 /// Parse a locator object, mirroring the MCP tool's semantics.
 pub fn parse_locator(body: &Value) -> JxResult<Locator> {
+    parse_locator_key(body, "locator")
+}
+
+pub fn parse_locator_key(body: &Value, key: &str) -> JxResult<Locator> {
     let v = body
-        .get("locator")
-        .ok_or_else(|| JxError::invalid_argument("missing locator"))?;
+        .get(key)
+        .ok_or_else(|| JxError::invalid_argument(format!("missing {key}")))?;
     let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
     let coordinates = v
         .get("coordinates")
@@ -1088,6 +1151,22 @@ pub fn parse_locator(body: &Value) -> JxResult<Locator> {
         ));
     }
     Ok(loc)
+}
+
+fn parse_files(body: &Value) -> JxResult<Vec<String>> {
+    let arr = body
+        .get("files")
+        .and_then(Value::as_array)
+        .ok_or_else(|| JxError::invalid_argument("missing files array"))?;
+    let mut files = Vec::with_capacity(arr.len());
+    for item in arr {
+        files.push(
+            item.as_str()
+                .ok_or_else(|| JxError::invalid_argument("files entries must be strings"))?
+                .to_string(),
+        );
+    }
+    Ok(files)
 }
 
 /// Static assets that need no browser access.
