@@ -251,6 +251,51 @@ fn corpus_messy_real_pages() {
     page.click(&role_name("button", "Add product 2499 to cart"))
         .expect("add deep product");
     assert!(status(page).contains("added:2499"));
+    // Locator semantics at scale (strict counting past the
+    // candidate-info cap, nth, smallest-text, name/label scans):
+    // these lock the optimized scan paths to the same outcomes.
+    let err = page
+        .resolve(&Locator {
+            role: Some("button".into()),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.kind, jx_core::ErrorKind::AmbiguousLocator, "{err}");
+    assert!(err.message.contains("matched 2500"), "{err}");
+    let nth = page
+        .resolve(&Locator {
+            css: Some("button.add".into()),
+            nth: Some(99),
+            ..Default::default()
+        })
+        .expect("css nth 99");
+    assert_eq!(nth.element.text.as_deref(), Some("Add product 99 to cart"));
+    let by_name = page
+        .resolve(&Locator {
+            accessible_name: Some("Add product 2499 to cart".into()),
+            exact: Some(true),
+            ..Default::default()
+        })
+        .expect("accessible name deep");
+    assert_eq!(by_name.element.tag, "button");
+    // Substring text matches buttons 249 and 2490..=2499; ancestor
+    // <li> matches are dropped as non-smallest, so exactly 11.
+    let err = page
+        .resolve(&Locator {
+            text: Some("Add product 249".into()),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.kind, jx_core::ErrorKind::AmbiguousLocator, "{err}");
+    assert!(err.message.contains("matched 11"), "{err}");
+    let by_label = page
+        .resolve(&Locator {
+            label: Some("Filter products".into()),
+            exact: Some(true),
+            ..Default::default()
+        })
+        .expect("label filter");
+    assert_eq!(by_label.element.tag, "input");
 
     // --- Shadow + iframe mix: shadow controls in main snapshot,
     // iframe controls via frame API.
@@ -392,6 +437,78 @@ fn corpus_perf() {
             median_ms(snap_ms),
             median_ms(compact_ms),
             median_ms(locator_ms),
+        );
+    }
+    // Per-strategy locator medians on the heavy fixture: semantic
+    // strategies scan the whole composed tree, so this is where
+    // accName/label/text costs show up.
+    page.goto(&format!("{base}/heavy")).expect("goto heavy");
+    let _ = page.snapshot().expect("warm snapshot");
+    for (name, locator) in [
+        ("role+name", role_name("button", "Add product 2499 to cart")),
+        (
+            "role-nth99",
+            Locator {
+                role: Some("button".into()),
+                nth: Some(99),
+                ..Default::default()
+            },
+        ),
+        (
+            "accessible_name",
+            Locator {
+                accessible_name: Some("Add product 2499 to cart".into()),
+                exact: Some(true),
+                ..Default::default()
+            },
+        ),
+        (
+            "text",
+            Locator {
+                text: Some("Add product 2499 to cart".into()),
+                exact: Some(true),
+                ..Default::default()
+            },
+        ),
+        (
+            "label",
+            Locator {
+                label: Some("Filter products".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "placeholder",
+            Locator {
+                placeholder: Some("Filter".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "css-nth99",
+            Locator {
+                css: Some("button.add".into()),
+                nth: Some(99),
+                ..Default::default()
+            },
+        ),
+        (
+            "css-id",
+            Locator {
+                css: Some("#filter".into()),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let mut ms = Vec::new();
+        for _ in 0..rounds {
+            let t = Instant::now();
+            page.resolve(&locator).expect("resolve strategy");
+            ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "corpus_perf heavy-locator {name}: p50={:.2}ms (rounds={rounds})",
+            median_ms(ms)
         );
     }
 }

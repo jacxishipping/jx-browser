@@ -17,22 +17,64 @@ use serde_json::{json, Value};
 /// `byIdInRoot`.
 pub const DEEP_JS: &str = r#"
   const __jxMaxShadowDepth = 10;
+  const __jxSkipTags = new Set(['SCRIPT','STYLE','TEMPLATE','NOSCRIPT','HEAD','TITLE','META','LINK']);
+  // Whitespace-normalize; already-normalized strings (deepText
+  // output, most labels) skip the replace. The test matches
+  // leading/trailing/consecutive whitespace or any non-space
+  // whitespace, i.e. exactly what the replace would change.
+  const __jxNorm = (s) => {
+    if (!s) return '';
+    return /(^|\s)\s|\s$|[^\S ]/.test(s) ? s.replace(/\s+/g, ' ').trim() : s;
+  };
+  // Per-evaluate caches. Every script embedding these helpers runs
+  // synchronously, so page JS cannot mutate the DOM between calls
+  // within one evaluate; our own tagging (data-jx-ref/-hit) does not
+  // affect text or visibility. Without the caches, semantic locator
+  // scans recompute checkVisibility/deepText for every ancestor and
+  // descendant of every candidate (measured: deepText over all
+  // elements of a 10k-element page ~76ms, most of it repeats).
+  // Visibility state per element: 0 visible, 1 pruned as hidden,
+  // 2 checkVisibility false but display:contents (children render),
+  // 3 checkVisibility unavailable.
+  const __jxVisStateCache = new WeakMap();
+  const __jxVisState = (el) => {
+    let v = __jxVisStateCache.get(el);
+    if (v === undefined) {
+      if (typeof el.checkVisibility !== 'function') v = 3;
+      else if (el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) v = 0;
+      else v = getComputedStyle(el).display === 'contents' ? 2 : 1;
+      __jxVisStateCache.set(el, v);
+    }
+    return v;
+  };
+  // checkVisibility result, or null where the API is unavailable.
+  const deepCheckVisible = (el) => {
+    const v = __jxVisState(el);
+    return v === 3 ? null : v === 0;
+  };
+  // True when deepText must prune this subtree as hidden.
+  const deepPruned = (el) => __jxVisState(el) === 1;
   const deepAll = (limit) => {
+    // Composed preorder via native querySelectorAll per root: the
+    // light-DOM list is already preorder, so emitting a host's
+    // shadow subtree right after the host (before its light
+    // descendants, which follow in the list) reproduces the exact
+    // order of a recursive composed walk at native speed
+    // (measured ~4.6ms -> sub-ms on a 10k-element page).
     const out = [];
-    const walk = (node, depth) => {
-      for (const child of node.children || []) {
+    const walkRoot = (root, depth) => {
+      for (const el of root.querySelectorAll('*')) {
         if (out.length >= limit) return;
-        out.push(child);
-        if (child.shadowRoot && depth < __jxMaxShadowDepth) walk(child.shadowRoot, depth + 1);
-        walk(child, depth);
+        out.push(el);
+        if (el.shadowRoot && depth < __jxMaxShadowDepth) {
+          walkRoot(el.shadowRoot, depth + 1);
+        }
       }
     };
-    if (document.body) walk(document.body, 0);
+    if (document.body) walkRoot(document.body, 0);
     return out;
   };
   const deepQueryAll = (sel) => {
-    // One traversal: shadow roots to query and, if needed, the
-    // composed-order index (this used to walk the tree twice).
     const all = deepAll(20000);
     const roots = [document];
     for (const el of all) if (el.shadowRoot) roots.push(el.shadowRoot);
@@ -51,8 +93,19 @@ pub const DEEP_JS: &str = r#"
     return found;
   };
   const deepQuery = (sel) => deepQueryAll(sel)[0] || null;
+  const __jxTextCache = new WeakMap();
   const deepText = (rootEl, maxChars) => {
     const cap = maxChars || 4000000;
+    // Only container results are cached: leaf text is cheaper to
+    // recompute than a per-element Map, and containers are where
+    // ancestor/descendant scans repeat work.
+    const cacheable = rootEl.nodeType === 1 &&
+      (rootEl.childElementCount > 0 || rootEl.shadowRoot);
+    let byCap = cacheable ? __jxTextCache.get(rootEl) : undefined;
+    if (byCap) {
+      const hit = byCap.get(cap);
+      if (hit !== undefined) return hit;
+    }
     let out = '';
     let visited = 0;
     const walk = (node, depth) => {
@@ -61,13 +114,8 @@ pub const DEEP_JS: &str = r#"
       if (node.nodeType === 3) { out += node.nodeValue + ' '; return; }
       if (node.nodeType !== 1 && node.nodeType !== 11) return;
       const tag = node.tagName || '';
-      if (['SCRIPT','STYLE','TEMPLATE','NOSCRIPT','HEAD','TITLE','META','LINK'].includes(tag)) return;
-      if (node.nodeType === 1 && typeof node.checkVisibility === 'function' &&
-          !node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
-        // display:contents wrappers (incl. <slot>) report invisible but
-        // their children render; only prune real hidden subtrees.
-        if (getComputedStyle(node).display !== 'contents') return;
-      }
+      if (__jxSkipTags.has(tag)) return;
+      if (node.nodeType === 1 && deepPruned(node)) return;
       if (tag === 'SLOT' && node.assignedNodes) {
         const assigned = node.assignedNodes({ flatten: true });
         if (assigned.length) { for (const n of assigned) walk(n, depth); return; }
@@ -78,20 +126,116 @@ pub const DEEP_JS: &str = r#"
       }
       for (const n of node.childNodes) walk(n, depth);
     };
+    let result;
     // Leaf fast path: no element children and no shadow root means
     // the composed text is the element's own text (visibility of
     // the root itself still checked, as in the walk).
     if (rootEl.nodeType === 1 && !rootEl.shadowRoot &&
         rootEl.childElementCount === 0 && rootEl.tagName !== 'SLOT' &&
-        !['SCRIPT','STYLE','TEMPLATE','NOSCRIPT','HEAD','TITLE','META','LINK'].includes(rootEl.tagName || '')) {
-      if (typeof rootEl.checkVisibility === 'function' &&
-          !rootEl.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
-          getComputedStyle(rootEl).display !== 'contents') return '';
-      return (rootEl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, cap);
+        !__jxSkipTags.has(rootEl.tagName || '')) {
+      result = deepPruned(rootEl)
+        ? ''
+        : (rootEl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, cap);
+    } else {
+      walk(rootEl, 0);
+      result = out.replace(/\s+/g, ' ').trim().slice(0, cap);
     }
-    walk(rootEl, 0);
-    return out.replace(/\s+/g, ' ').trim().slice(0, cap);
+    if (cacheable) {
+      if (!byCap) { byCap = new Map(); __jxTextCache.set(rootEl, byCap); }
+      byCap.set(cap, result);
+    }
+    return result;
   };
+  // Streaming equivalent of matcher(deepText(rootEl, rawCap)
+  // .slice(0, finalCap)) for a textMatcher (see locator helpers):
+  // walks composed text segment by segment and stops as soon as
+  // the match is decided — exact match diverges or overflows,
+  // substring found, or the final-cap prefix is complete. This is
+  // what makes name/text scans over container elements cheap: a
+  // catalogue <ul> or row <li> is rejected on its first text
+  // segment instead of walking the whole subtree. Returns
+  // { matched, hasText } so callers with a fallback (accessible
+  // name placeholder/title) can tell "no text" from "no match".
+  // Raw/visited caps replicate deepText's walk exactly.
+  const deepTextMatchState = (rootEl, matcher, rawCap, finalCap) => {
+    const want = matcher.want;
+    if (!want) return { matched: false, hasText: false };
+    // Leaf: match the raw text first and only pay the visibility
+    // check when it matches (hidden leaf text is empty, which
+    // cannot match a non-empty want).
+    if (rootEl.nodeType === 1 && !rootEl.shadowRoot &&
+        rootEl.childElementCount === 0 && rootEl.tagName !== 'SLOT' &&
+        !__jxSkipTags.has(rootEl.tagName || '')) {
+      const raw = __jxNorm(rootEl.textContent).slice(0, finalCap);
+      if (!raw) return { matched: false, hasText: false };
+      if (!matcher(raw)) {
+        // Non-matching visible text vs hidden (empty) text differ
+        // only for fallback callers; report hasText conservatively
+        // as unknown-but-present unless pruned. Checking prune here
+        // would defeat the fast path, so hasText=true and callers
+        // that need the fallback for hidden leaves must check
+        // deepPruned themselves (accNameMatches does).
+        return { matched: false, hasText: true };
+      }
+      return deepPruned(rootEl)
+        ? { matched: false, hasText: false }
+        : { matched: true, hasText: true };
+    }
+    let acc = '';
+    let rawLen = 0;
+    let visited = 0;
+    let decided = null;
+    let searched = 0;
+    const segment = (text) => {
+      const seg = __jxNorm(text);
+      if (!seg) return;
+      acc = acc ? acc + ' ' + seg : seg;
+      if (matcher.exact) {
+        if (acc.length >= finalCap) {
+          decided = acc.slice(0, finalCap) === want;
+        } else if (acc.length > want.length ||
+            acc.slice(0, want.length) !== want.slice(0, acc.length)) {
+          decided = false;
+        }
+      } else {
+        // Search only the tail that could newly complete a match.
+        const from = Math.max(0, searched - matcher.wl.length + 1);
+        if (acc.slice(from, finalCap).toLowerCase().includes(matcher.wl)) {
+          decided = true;
+        } else if (acc.length >= finalCap) {
+          decided = false;
+        }
+        searched = Math.min(acc.length, finalCap);
+      }
+    };
+    const walk = (node, depth) => {
+      if (decided !== null || rawLen >= rawCap || visited >= 50000) return;
+      visited += 1;
+      if (node.nodeType === 3) {
+        rawLen += node.nodeValue.length + 1;
+        segment(node.nodeValue);
+        return;
+      }
+      if (node.nodeType !== 1 && node.nodeType !== 11) return;
+      const tag = node.tagName || '';
+      if (__jxSkipTags.has(tag)) return;
+      if (node.nodeType === 1 && deepPruned(node)) return;
+      if (tag === 'SLOT' && node.assignedNodes) {
+        const assigned = node.assignedNodes({ flatten: true });
+        if (assigned.length) { for (const n of assigned) walk(n, depth); return; }
+      }
+      if (node.shadowRoot && depth < __jxMaxShadowDepth) {
+        for (const n of node.shadowRoot.childNodes) walk(n, depth + 1);
+        return;
+      }
+      for (const n of node.childNodes) walk(n, depth);
+    };
+    walk(rootEl, 0);
+    if (decided !== null) return { matched: decided, hasText: acc.length > 0 };
+    return { matched: matcher(acc.slice(0, finalCap)), hasText: acc.length > 0 };
+  };
+  const deepTextMatches = (rootEl, matcher, rawCap, finalCap) =>
+    deepTextMatchState(rootEl, matcher, rawCap, finalCap).matched;
   const composedContains = (ancestor, el) => {
     let cur = el;
     while (cur) {
