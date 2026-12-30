@@ -4380,11 +4380,23 @@ fn a11y_audit_console_ring_and_clipboard() {
 
     // Clipboard round-trip (loopback is a secure context). Content
     // must not land in the trace.
-    let written = s.clipboard_write("clip-secret-value").unwrap();
-    assert_eq!(written["written"], true, "{written}");
-    let read = s.clipboard_read().unwrap();
-    assert_eq!(read["text"], "clip-secret-value", "{read}");
-    assert_eq!(read["truncated"], false);
+    match s.clipboard_write("clip-secret-value") {
+        Ok(written) => {
+            assert_eq!(written["written"], true, "{written}");
+            let read = s.clipboard_read().unwrap();
+            assert_eq!(read["text"], "clip-secret-value", "{read}");
+            assert_eq!(read["truncated"], false);
+        }
+        Err(e) => {
+            // macOS headless-shell clipboard silently no-ops; the
+            // write must say so explicitly instead of claiming
+            // success. Any other platform must round-trip.
+            if !cfg!(target_os = "macos") {
+                panic!("clipboard write failed on non-macOS: {e}");
+            }
+            assert!(e.to_string().contains("did not land"), "{e}");
+        }
+    }
     let trace = serde_json::to_string(s.active().unwrap().trace()).unwrap();
     assert!(!trace.contains("clip-secret-value"), "{trace}");
     assert!(s.clipboard_write(&"x".repeat(256 * 1024 + 1)).is_err());
