@@ -1512,9 +1512,12 @@ fn hardening_rate_limit_audit_and_live_revocation() {
 
     // Revocation/rotation are live: old credentials die, new works,
     // revoked principal's session is gone.
-    std::thread::sleep(Duration::from_millis(300));
+    // Auth-failure bucket refills 1/3s; wait so these read as 403,
+    // not the brake's 429.
+    std::thread::sleep(Duration::from_millis(3200));
     let (status, _) = request(addr, "GET", "/v1/status", Some("b-secret"), None);
     assert_eq!(status, 403, "revoked token rejected");
+    std::thread::sleep(Duration::from_millis(3200));
     let (status, _) = request(addr, "GET", "/v1/status", Some("a-secret-v1"), None);
     assert_eq!(status, 403, "rotated-out token rejected");
     let (status, body) = request(addr, "GET", "/v1/sessions", Some(TOKEN), None);
