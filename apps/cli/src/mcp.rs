@@ -253,7 +253,7 @@ pub fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "browser_extract_text",
-            description: "Visible text of the page (innerText). Pass frame_id for an iframe's text.",
+            description: "Visible text of the page, composed across open shadow roots (closed roots inaccessible). Pass frame_id for an iframe's text.",
             input_schema: obj(json!({ "session_id": session_id_prop(), "selector": { "type": "string" }, "frame_id": frame_id_prop() }), &["session_id"]),
         },
         ToolDef {
@@ -1083,9 +1083,10 @@ fn call_tool_inner(browser: &Browser, name: &str, args: &Value) -> JxResult<Vec<
         "browser_extract_tables" => {
             let handle = browser.get(&session_id, &agent, Operation::GetDom)?;
             let mut s = handle.lock().unwrap_or_else(|e| e.into_inner());
-            let v = s.active()?.evaluate(
-                "Array.from(document.querySelectorAll('table')).map(t => Array.from(t.rows).map(r => Array.from(r.cells).map(c => (c.innerText||'').trim())))",
-            )?;
+            let v = s.active()?.evaluate(&format!(
+                "(() => {{ {} return deepQueryAll('table').map(t => Array.from(t.rows).map(r => Array.from(r.cells).map(c => deepText(c, 2000)))); }})()",
+                jx_dom::dom::DEEP_JS
+            ))?;
             Ok(json_text(&v))
         }
         "browser_get_network_logs" => {

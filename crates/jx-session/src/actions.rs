@@ -7,6 +7,7 @@
 
 use jx_cdp::CdpConnection;
 use jx_core::{ErrorKind, JxError, JxResult};
+use jx_dom::dom::DEEP_JS;
 use jx_dom::snapshot::{focus_element, scroll_into_view_center};
 use serde_json::{json, Value};
 
@@ -200,7 +201,7 @@ pub fn select_option(conn: &mut CdpConnection, selector: &str, value: &str) -> J
     let sel = serde_json::to_string(selector)?;
     let val = serde_json::to_string(value)?;
     let expr = format!(
-        "(() => {{ const el = document.querySelector({sel}); if (!el || el.tagName !== 'SELECT') return {{ ok: false, why: 'not a select' }}; const opt = Array.from(el.options).find(o => o.value === {val} || (o.label || o.text) === {val}); if (!opt) return {{ ok: false, why: 'no such option' }}; el.value = opt.value; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return {{ ok: true, value: opt.value }}; }})()"
+        "(() => {{ {DEEP_JS} const el = deepQuery({sel}); if (!el || el.tagName !== 'SELECT') return {{ ok: false, why: 'not a select' }}; const opt = Array.from(el.options).find(o => o.value === {val} || (o.label || o.text) === {val}); if (!opt) return {{ ok: false, why: 'no such option' }}; el.value = opt.value; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return {{ ok: true, value: opt.value }}; }})()"
     );
     let v = jx_dom::dom::evaluate(conn, &expr)?;
     if v.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -219,7 +220,7 @@ pub fn select_option(conn: &mut CdpConnection, selector: &str, value: &str) -> J
 pub fn set_checked(conn: &mut CdpConnection, selector: &str, checked: bool) -> JxResult<()> {
     let sel = serde_json::to_string(selector)?;
     let expr = format!(
-        "(() => {{ const el = document.querySelector({sel}); if (!el) return 'missing'; if (el.checked === {checked}) return 'ok'; el.click(); return el.checked === {checked} ? 'ok' : 'unchanged'; }})()"
+        "(() => {{ {DEEP_JS} const el = deepQuery({sel}); if (!el) return 'missing'; if (el.checked === {checked}) return 'ok'; el.click(); return el.checked === {checked} ? 'ok' : 'unchanged'; }})()"
     );
     let v = jx_dom::dom::evaluate(conn, &expr)?;
     match v.as_str() {
@@ -299,7 +300,7 @@ pub fn set_file_input_files(
     let v = jx_dom::dom::evaluate(
         conn,
         &format!(
-            "(() => {{ const el = document.querySelector({sel}); if (!el) return {{ ok: false, why: 'missing' }}; if (el.tagName !== 'INPUT' || el.type !== 'file') return {{ ok: false, why: 'not a file input' }}; return {{ ok: true, multiple: !!el.multiple, disabled: !!el.disabled }}; }})()"
+            "(() => {{ {DEEP_JS} const el = deepQuery({sel}); if (!el) return {{ ok: false, why: 'missing' }}; if (el.tagName !== 'INPUT' || el.type !== 'file') return {{ ok: false, why: 'not a file input' }}; return {{ ok: true, multiple: !!el.multiple, disabled: !!el.disabled }}; }})()"
         ),
     )?;
     if v.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -327,7 +328,7 @@ pub fn set_file_input_files(
     let result = conn.call(
         "Runtime.evaluate",
         json!({
-            "expression": format!("document.querySelector({sel})"),
+            "expression": format!("(() => {{ {DEEP_JS} return deepQuery({sel}); }})()"),
             "returnByValue": false,
         }),
     )?;
@@ -400,7 +401,7 @@ pub fn drag_between(conn: &mut CdpConnection, from_sel: &str, to_sel: &str) -> J
     let v = jx_dom::dom::evaluate(
         conn,
         &format!(
-            "(() => {{ const a = document.querySelector({from}); const b = document.querySelector({to}); if (!a || !b) return null; b.scrollIntoView({{ block: 'center', inline: 'center' }}); const ra = a.getBoundingClientRect(); const rb = b.getBoundingClientRect(); return {{ from: [ra.x + ra.width / 2, ra.y + ra.height / 2], to: [rb.x + rb.width / 2, rb.y + rb.height / 2], vw: window.innerWidth, vh: window.innerHeight }}; }})()"
+            "(() => {{ {DEEP_JS} const a = deepQuery({from}); const b = deepQuery({to}); if (!a || !b) return null; b.scrollIntoView({{ block: 'center', inline: 'center' }}); const ra = a.getBoundingClientRect(); const rb = b.getBoundingClientRect(); return {{ from: [ra.x + ra.width / 2, ra.y + ra.height / 2], to: [rb.x + rb.width / 2, rb.y + rb.height / 2], vw: window.innerWidth, vh: window.innerHeight }}; }})()"
         ),
     )?;
     let point = |key: &str| -> Option<(f64, f64)> {

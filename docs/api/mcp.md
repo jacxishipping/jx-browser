@@ -59,6 +59,22 @@ Text-like strategies are case-insensitive substring by default;
 or set `nth` (0-based, document order). Multiple strategy fields
 are otherwise tried in a fixed fallback order.
 
+**Shadow DOM:** snapshots (compact/interactive), every locator
+strategy except `xpath`, text/link/table extraction, and
+`wait_for_selector`/`wait_for_text` pierce **open** shadow roots,
+nested included (bounded: depth 10, scan caps as documented per
+surface). Strict counting and `nth` use composed-tree order across
+boundaries, refs stay stable inside shadow roots, and snapshot
+selectors show the boundary (`x-login >> #go`). A CSS selector is
+matched within each root, so a descendant selector spanning a
+boundary (`x-login button`) does not match — use `button` or a
+semantic locator. **Closed** shadow roots are inaccessible by
+platform design: their controls never appear in snapshots, text, or
+locator results and cannot be acted on; Chromium's accessibility
+tree (aria snapshot / accessibility tree) still names them, since
+the browser computes it internally. Shadow content inside iframes
+works via `frame_id` as usual.
+
 ### Inspection
 
 | Tool | Permission | Arguments |

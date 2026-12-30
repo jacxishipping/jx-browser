@@ -5,6 +5,7 @@ use jx_core::{
     BoundingBox, ElementInfo, ErrorKind, InteractiveQuery, JxError, JxResult, Locator,
     NetworkEvent, PdfOptions, ScreenshotFormat, ScreenshotOptions, TabId,
 };
+use jx_dom::dom::DEEP_JS;
 use jx_dom::snapshot::{
     build_snapshot, build_snapshot_in, filter_snapshot, resolve_locator, resolve_locator_any,
     resolve_locator_wait, resolve_locator_wait_in, ElementSnapshot, LocatorOutcome,
@@ -999,7 +1000,7 @@ impl Page {
             json!({ "selector": selector, "state": state.as_str() }),
         );
         let expr = format!(
-            "(() => {{ let el; try {{ el = document.querySelector({sel}); }} catch (e) {{ return {{ error: 'invalid_selector' }}; }} \
+            "(() => {{ {DEEP_JS} let el; try {{ el = deepQuery({sel}); }} catch (e) {{ return {{ error: 'invalid_selector' }}; }} \
              if (!el) return {{ state: 'absent' }}; \
              const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); \
              const visible = r.width > 0 && r.height > 0 && cs.display !== 'none' \
@@ -1049,10 +1050,10 @@ impl Page {
             json!({ "chars": text.chars().count(), "selector": selector }),
         );
         let expr = format!(
-            "(() => {{ let el = document.body; \
-             if ({sel} !== null) {{ try {{ el = document.querySelector({sel}); }} catch (e) {{ return {{ error: 'invalid_selector' }}; }} \
+            "(() => {{ {DEEP_JS} let el = document.body; \
+             if ({sel} !== null) {{ try {{ el = deepQuery({sel}); }} catch (e) {{ return {{ error: 'invalid_selector' }}; }} \
                if (!el) return {{ state: 'scope_absent' }}; }} \
-             const hay = el ? (el.innerText || '') : ''; \
+             const hay = el ? deepText(el) : ''; \
              const found = {cs} ? hay.includes({needle}) \
                : hay.toLowerCase().includes({needle}.toLowerCase()); \
              return {{ state: found ? 'present' : 'absent', text_length: hay.length }}; }})()",
@@ -1843,7 +1844,7 @@ impl Page {
     pub fn get_links(&mut self) -> JxResult<Vec<Value>> {
         let v = jx_dom::dom::evaluate(
             &mut self.conn,
-            "Array.from(document.querySelectorAll('a[href]')).map(a => ({ text: (a.innerText||'').trim().slice(0,200), href: a.href }))",
+            &format!("(() => {{ {DEEP_JS} return deepQueryAll('a[href]').map(a => ({{ text: deepText(a, 500).slice(0,200), href: a.href }})); }})()"),
         )?;
         Ok(v.as_array().cloned().unwrap_or_default())
     }
@@ -1851,7 +1852,7 @@ impl Page {
     pub fn get_forms(&mut self) -> JxResult<Vec<Value>> {
         let v = jx_dom::dom::evaluate(
             &mut self.conn,
-            "Array.from(document.forms).map(f => ({ action: f.action, method: f.method, fields: Array.from(f.elements).map(e => ({ tag: e.tagName.toLowerCase(), name: e.name, type: e.type || null, value: (e.type === 'password' ? null : e.value) })) }))",
+            &format!("(() => {{ {DEEP_JS} return deepQueryAll('form').map(f => ({{ action: f.action, method: f.method, fields: Array.from(f.elements).map(e => ({{ tag: e.tagName.toLowerCase(), name: e.name, type: e.type || null, value: (e.type === 'password' ? null : e.value) }})) }})); }})()"),
         )?;
         Ok(v.as_array().cloned().unwrap_or_default())
     }
@@ -2258,7 +2259,7 @@ impl Page {
         } else if let Some(sel) = &opts.element {
             let box_json = jx_dom::dom::evaluate(
                 &mut self.conn,
-                &format!("(() => {{ const el = document.querySelector({sel}); if (!el) return null; const r = el.getBoundingClientRect(); return {{ x: r.x, y: r.y, width: r.width, height: r.height }}; }})()", sel = serde_json::to_string(sel)?),
+                &format!("(() => {{ {DEEP_JS} const el = deepQuery({sel}); if (!el) return null; const r = el.getBoundingClientRect(); return {{ x: r.x, y: r.y, width: r.width, height: r.height }}; }})()", sel = serde_json::to_string(sel)?),
             )?;
             if box_json.is_null() {
                 return Err(JxError::new(

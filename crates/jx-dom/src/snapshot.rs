@@ -17,7 +17,7 @@ use jx_core::{
 };
 use serde_json::Value;
 
-use crate::dom::{evaluate, evaluate_in};
+use crate::dom::{evaluate, evaluate_in, DEEP_JS};
 
 /// Result of one snapshot.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,12 +47,17 @@ pub struct LocatorOutcome {
 /// between calls; it returns JSON-serializable data only.
 const SNAPSHOT_JS: &str = r#"
 (() => {
+  /*__DEEP__*/
   const INTERACTIVE_TAGS = new Set(['A','BUTTON','INPUT','TEXTAREA','SELECT','OPTION','SUMMARY','DETAILS']);
   const INTERACTIVE_ROLES = new Set(['button','link','checkbox','radio','textbox','combobox','menuitem','tab','switch','slider','spinbutton','searchbox','dialog','alertdialog','navigation']);
   // Label lookup built once instead of a querySelector per element.
-  const labelsByFor = new Map();
-  for (const lab of document.querySelectorAll('label[for]')) {
-    if (!labelsByFor.has(lab.htmlFor)) labelsByFor.set(lab.htmlFor, (lab.innerText || '').trim());
+  const labelsByRoot = new WeakMap();
+  for (const lab of deepAll(50000)) {
+    if (lab.tagName !== 'LABEL' || !lab.htmlFor) continue;
+    const root = lab.getRootNode();
+    if (!labelsByRoot.has(root)) labelsByRoot.set(root, new Map());
+    const m = labelsByRoot.get(root);
+    if (!m.has(lab.htmlFor)) m.set(lab.htmlFor, deepText(lab, 500));
   }
   // Returns the element's rect when visible, else null. checkVisibility
   // already covers display/visibility/opacity, so computed style is only
@@ -69,6 +74,11 @@ const SNAPSHOT_JS: &str = r#"
     return r.width > 0 && r.height > 0 ? r : null;
   };
   const cssPath = (el) => {
+    const root = el.getRootNode ? el.getRootNode() : null;
+    if (root && root.host) return cssPath(root.host) + ' >> ' + cssPathInner(el);
+    return cssPathInner(el);
+  };
+  const cssPathInner = (el) => {
     if (el.id) return '#' + CSS.escape(el.id);
     const dataTest = el.getAttribute('data-testid');
     if (dataTest) return '[data-testid="' + CSS.escape(dataTest) + '"]';
@@ -97,8 +107,8 @@ const SNAPSHOT_JS: &str = r#"
     const labelledby = el.getAttribute('aria-labelledby');
     if (labelledby) {
       const parts = labelledby.split(/\s+/).map(id => {
-        const t = document.getElementById(id);
-        return t ? (t.innerText || t.textContent || '') : '';
+        const t = byIdInRoot(el, id);
+        return t ? deepText(t, 500) : '';
       }).filter(Boolean);
       if (parts.length) return parts.join(' ').trim();
     }
@@ -158,12 +168,12 @@ const SNAPSHOT_JS: &str = r#"
   // new elements continues past the highest existing ref, so a snapshot
   // after an action does not renumber everything the agent already saw.
   let n = 0;
-  for (const el of document.querySelectorAll('[data-jx-ref]')) {
+  for (const el of deepAll(50000)) { if (!el.hasAttribute('data-jx-ref')) continue;
     const m = /^e(\d+)$/.exec(el.getAttribute('data-jx-ref') || '');
     if (m) n = Math.max(n, parseInt(m[1], 10));
   }
   const seenRefs = new Set();
-  const all = document.querySelectorAll('body *');
+  const all = deepAll(50000);
   for (const el of all) {
     const tag = el.tagName.toLowerCase();
     if (tag === 'option') continue;
@@ -181,13 +191,14 @@ const SNAPSHOT_JS: &str = r#"
     }
     seenRefs.add(ref);
     const disabled = el.disabled === true || el.getAttribute('aria-disabled') === 'true';
-    let labelText = el.id ? labelsByFor.get(el.id) : undefined;
+    const rootLabels = labelsByRoot.get(el.getRootNode());
+    let labelText = el.id && rootLabels ? rootLabels.get(el.id) : undefined;
     if (labelText === undefined) {
-      const wrap = el.closest ? el.closest('label') : null;
-      if (wrap) labelText = (wrap.innerText || wrap.textContent || '').replace(/\s+/g, ' ').trim();
+      const wrap = closestComposed(el, 'label');
+      if (wrap) labelText = deepText(wrap, 500);
     }
-    // innerText forces layout; read it once and share between fields.
-    const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+    // Composed text (pierces open shadow roots), read once and shared.
+    const text = deepText(el, 2000);
     if (results.length >= 2000) { truncated += 1; continue; }
     results.push({
       ref,
@@ -223,7 +234,11 @@ pub fn build_snapshot_in(
     conn: &mut CdpConnection,
     context_id: Option<i64>,
 ) -> JxResult<ElementSnapshot> {
-    let v = evaluate_in(conn, SNAPSHOT_JS, context_id)?;
+    let v = evaluate_in(
+        conn,
+        &SNAPSHOT_JS.replace("/*__DEEP__*/", DEEP_JS),
+        context_id,
+    )?;
     let url = v
         .get("url")
         .and_then(Value::as_str)
@@ -335,11 +350,12 @@ const LOCATOR_HELPERS_JS: &str = r#"
   };
   const labelTextOf = (el) => {
     if (el.id) {
-      const lab = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
-      if (lab) return norm(lab.innerText || lab.textContent);
+      const root = el.getRootNode ? el.getRootNode() : document;
+      const lab = root.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+      if (lab) return norm(deepText(lab, 500));
     }
-    const wrap = el.closest ? el.closest('label') : null;
-    return wrap ? norm(wrap.innerText || wrap.textContent) : '';
+    const wrap = closestComposed(el, 'label');
+    return wrap ? norm(deepText(wrap, 500)) : '';
   };
   const accName = (el) => {
     const aria = el.getAttribute('aria-label');
@@ -347,8 +363,8 @@ const LOCATOR_HELPERS_JS: &str = r#"
     const labelledby = el.getAttribute('aria-labelledby');
     if (labelledby) {
       const parts = labelledby.split(/\s+/).map(id => {
-        const t = document.getElementById(id);
-        return t ? norm(t.innerText || t.textContent) : '';
+        const t = byIdInRoot(el, id);
+        return t ? norm(deepText(t, 500)) : '';
       }).filter(Boolean);
       if (parts.length) return parts.join(' ');
     }
@@ -362,7 +378,7 @@ const LOCATOR_HELPERS_JS: &str = r#"
       return norm(el.value || el.getAttribute('alt') || '');
     }
     if (tag === 'img') return norm(el.getAttribute('title') || '');
-    const text = norm(el.innerText || el.textContent);
+    const text = norm(deepText(el, 2000));
     if (text) return text.slice(0, 500);
     if (el.placeholder) return norm(el.placeholder);
     return norm(el.getAttribute('title') || '');
@@ -421,7 +437,7 @@ const LOCATOR_HELPERS_JS: &str = r#"
     return r.width > 0 && r.height > 0;
   };
   // Bounded scan: a pathological page must not make matching unbounded.
-  const scanAll = () => Array.from(document.querySelectorAll('body *')).slice(0, 20000);
+  const scanAll = () => deepAll(20000);
   const dedupe = (els) => Array.from(new Set(els.filter(el => el && el.nodeType === 1)));
 "#;
 
@@ -432,14 +448,14 @@ fn strategy_js(strategy: &str, value: &str, name: Option<&str>, exact: bool) -> 
     let v = js_str(value)?;
     let exact_js = if exact { "true" } else { "false" };
     let body = match strategy {
-        "css" => format!("Array.from(document.querySelectorAll({v}))"),
+        "css" => format!("deepQueryAll({v})"),
         "xpath" => format!(
             "(() => {{ const snap = document.evaluate({v}, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); const out = []; for (let i = 0; i < Math.min(snap.snapshotLength, 1000); i++) out.push(snap.snapshotItem(i)); return out; }})()"
         ),
         // Smallest elements containing the text: a match whose
         // descendant also matches is dropped (getByText semantics).
         "text" => format!(
-            "(() => {{ const els = scanAll().filter(el => !['SCRIPT','STYLE','TEMPLATE','NOSCRIPT','HEAD','TITLE','META','LINK'].includes(el.tagName) && matchText(el.innerText || el.textContent, {v}, {exact_js})); return els.filter(el => !els.some(other => other !== el && el.contains(other))); }})()"
+            "(() => {{ const els = scanAll().filter(el => !['SCRIPT','STYLE','TEMPLATE','NOSCRIPT','HEAD','TITLE','META','LINK'].includes(el.tagName) && matchText(deepText(el, 2000), {v}, {exact_js})); return els.filter(el => !els.some(other => other !== el && composedContains(el, other))); }})()"
         ),
         "role" => {
             let name_filter = match name {
@@ -459,21 +475,21 @@ fn strategy_js(strategy: &str, value: &str, name: Option<&str>, exact: bool) -> 
         // getByLabel: <label> text (for/wrapping) resolving to its
         // control, plus aria-label/aria-labelledby on the control.
         "label" => format!(
-            "(() => {{ const out = []; for (const lab of document.querySelectorAll('label')) {{ if (matchText(lab.innerText || lab.textContent, {v}, {exact_js})) {{ const c = lab.control || (lab.htmlFor ? document.getElementById(lab.htmlFor) : null) || lab.querySelector('input,textarea,select,button'); if (c) out.push(c); }} }} for (const el of scanAll()) {{ if (['INPUT','TEXTAREA','SELECT'].includes(el.tagName) || el.isContentEditable) {{ const aria = el.getAttribute('aria-label'); const lb = el.getAttribute('aria-labelledby'); const lbText = lb ? lb.split(/\\s+/).map(id => {{ const t = document.getElementById(id); return t ? norm(t.innerText || t.textContent) : ''; }}).join(' ') : ''; if (matchText(aria, {v}, {exact_js}) || matchText(lbText, {v}, {exact_js})) out.push(el); }} }} return dedupe(out); }})()"
+            "(() => {{ const out = []; for (const lab of scanAll().filter(e => e.tagName === 'LABEL')) {{ if (matchText(deepText(lab, 500), {v}, {exact_js})) {{ const c = lab.control || (lab.htmlFor ? byIdInRoot(lab, lab.htmlFor) : null) || lab.querySelector('input,textarea,select,button'); if (c) out.push(c); }} }} for (const el of scanAll()) {{ if (['INPUT','TEXTAREA','SELECT'].includes(el.tagName) || el.isContentEditable) {{ const aria = el.getAttribute('aria-label'); const lb = el.getAttribute('aria-labelledby'); const lbText = lb ? lb.split(/\\s+/).map(id => {{ const t = byIdInRoot(el, id); return t ? norm(deepText(t, 500)) : ''; }}).join(' ') : ''; if (matchText(aria, {v}, {exact_js}) || matchText(lbText, {v}, {exact_js})) out.push(el); }} }} return dedupe(out); }})()"
         ),
         "placeholder" => format!(
-            "Array.from(document.querySelectorAll('[placeholder]')).filter(el => matchText(el.getAttribute('placeholder'), {v}, {exact_js}))"
+            "deepQueryAll('[placeholder]').filter(el => matchText(el.getAttribute('placeholder'), {v}, {exact_js}))"
         ),
         "test_id" => format!(
-            "Array.from(document.querySelectorAll('[data-testid]')).filter(el => el.getAttribute('data-testid') === {v})"
+            "deepQueryAll('[data-testid]').filter(el => el.getAttribute('data-testid') === {v})"
         ),
         "ref" => format!(
-            "Array.from(document.querySelectorAll('[data-jx-ref]')).filter(el => el.getAttribute('data-jx-ref') === {v})"
+            "deepQueryAll('[data-jx-ref]').filter(el => el.getAttribute('data-jx-ref') === {v})"
         ),
         _ => return Ok("[]".to_string()),
     };
     Ok(format!(
-        "(() => {{ {LOCATOR_HELPERS_JS} try {{ return dedupe({body}); }} catch (e) {{ return {{ __jx_error: String(e && e.message || e) }}; }} }})()"
+        "(() => {{ {DEEP_JS} {LOCATOR_HELPERS_JS} try {{ return dedupe({body}); }} catch (e) {{ return {{ __jx_error: String(e && e.message || e) }}; }} }})()"
     ))
 }
 
@@ -567,11 +583,11 @@ fn resolve_locator_impl(
         // Tag every candidate so the chosen one is addressable, and
         // report visibility/enabled/name for strict counting.
         let expr = format!(
-            "(() => {{ const els = {js}; if (!Array.isArray(els)) return els; const total = els.length; const infos = els.slice(0, {MAX_LOCATOR_CANDIDATES}).map((el, i) => {{ const hit = 'h' + Math.random().toString(36).slice(2) + '-' + i; el.setAttribute('data-jx-hit', hit); const r = el.getBoundingClientRect(); return {{ visible: isVisible(el), ref: el.getAttribute('data-jx-ref'), tag: el.tagName.toLowerCase(), text: norm(el.innerText || el.textContent).slice(0, 200), role: implicitRole(el) || null, accessible_name: accName(el) || null, label: labelTextOf(el) || null, placeholder: el.getAttribute('placeholder'), enabled: !el.disabled && el.getAttribute('aria-disabled') !== 'true', input_type: el.getAttribute('type'), selector: '[data-jx-hit=\"' + hit + '\"]', bbox: {{ x: r.x, y: r.y, width: r.width, height: r.height }} }}; }}); return {{ total, infos }}; }})"
+            "(() => {{ const els = {js}; if (!Array.isArray(els)) return els; const total = els.length; const infos = els.slice(0, {MAX_LOCATOR_CANDIDATES}).map((el, i) => {{ const hit = 'h' + Math.random().toString(36).slice(2) + '-' + i; el.setAttribute('data-jx-hit', hit); const r = el.getBoundingClientRect(); return {{ visible: isVisible(el), ref: el.getAttribute('data-jx-ref'), tag: el.tagName.toLowerCase(), text: norm(deepText(el, 2000)).slice(0, 200), role: implicitRole(el) || null, accessible_name: accName(el) || null, label: labelTextOf(el) || null, placeholder: el.getAttribute('placeholder'), enabled: !el.disabled && el.getAttribute('aria-disabled') !== 'true', input_type: el.getAttribute('type'), selector: '[data-jx-hit=\"' + hit + '\"]', bbox: {{ x: r.x, y: r.y, width: r.width, height: r.height }} }}; }}); return {{ total, infos }}; }})"
         );
         // isVisible/accName/etc. are defined inside strategy_js's IIFE;
         // re-define them here by evaluating helpers + body together.
-        let expr = format!("(() => {{ {LOCATOR_HELPERS_JS} try {{ return ({expr})(); }} catch (e) {{ return {{ __jx_error: String(e && e.stack || e) }}; }} }})()");
+        let expr = format!("(() => {{ {DEEP_JS} {LOCATOR_HELPERS_JS} try {{ return ({expr})(); }} catch (e) {{ return {{ __jx_error: String(e && e.stack || e) }}; }} }})()");
         let v = evaluate_in(conn, &expr, context_id)?;
         if let Some(err) = v.get("__jx_error").and_then(Value::as_str) {
             return Err(JxError::invalid_argument(format!(
@@ -656,7 +672,7 @@ fn resolve_locator_impl(
         let refreshed = evaluate_in(
             conn,
             &format!(
-                "(() => {{ const el = document.querySelector({sel}); if (!el) return null; el.scrollIntoView({{ block: 'center', inline: 'center' }}); const r = el.getBoundingClientRect(); return {{ x: r.x, y: r.y, width: r.width, height: r.height }}; }})()"
+                "(() => {{ {DEEP_JS} const el = deepQuery({sel}); if (!el) return null; el.scrollIntoView({{ block: 'center', inline: 'center' }}); const r = el.getBoundingClientRect(); return {{ x: r.x, y: r.y, width: r.width, height: r.height }}; }})()"
             ),
             context_id,
         )?;
@@ -811,7 +827,7 @@ pub fn resolve_locator_wait_in(
                         std::thread::sleep(std::time::Duration::from_millis(16));
                         if let Ok(sel) = js_str(&selector) {
                             let expr = format!(
-                                "(() => {{ const el = document.querySelector({sel}); if (!el) return null; const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return {{ x: r.x, y: r.y, width: r.width, height: r.height, visible: r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none', enabled: !el.disabled && el.getAttribute('aria-disabled') !== 'true' }}; }})()"
+                                "(() => {{ {DEEP_JS} const el = deepQuery({sel}); if (!el) return null; const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return {{ x: r.x, y: r.y, width: r.width, height: r.height, visible: r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none', enabled: !el.disabled && el.getAttribute('aria-disabled') !== 'true' }}; }})()"
                             );
                             if let Ok(v) = evaluate_in(conn, &expr, context_id) {
                                 if !v.is_null() {
@@ -884,7 +900,7 @@ pub fn resolve_locator_wait_in(
 pub fn scroll_into_view_center(conn: &mut CdpConnection, selector: &str) -> JxResult<(f64, f64)> {
     let sel = js_str(selector)?;
     let expr = format!(
-        "(() => {{ const el = document.querySelector({sel}); if (!el) return null; el.scrollIntoView({{ block: 'center', inline: 'center' }}); const r = el.getBoundingClientRect(); return {{ x: r.x + r.width / 2, y: r.y + r.height / 2 }}; }})()"
+        "(() => {{ {DEEP_JS} const el = deepQuery({sel}); if (!el) return null; el.scrollIntoView({{ block: 'center', inline: 'center' }}); const r = el.getBoundingClientRect(); return {{ x: r.x + r.width / 2, y: r.y + r.height / 2 }}; }})()"
     );
     let v = evaluate(conn, &expr)?;
     if v.is_null() {
@@ -912,7 +928,7 @@ pub fn focus_element_in(
     context_id: Option<i64>,
 ) -> JxResult<()> {
     let sel = js_str(selector)?;
-    let expr = format!("(() => {{ const el = document.querySelector({sel}); if (!el) return false; el.focus(); return true; }})()");
+    let expr = format!("(() => {{ {DEEP_JS} const el = deepQuery({sel}); if (!el) return false; el.focus(); return true; }})()");
     let v = evaluate_in(conn, &expr, context_id)?;
     if v.as_bool() == Some(true) {
         Ok(())
@@ -927,9 +943,12 @@ pub fn focus_element_in(
 /// Check whether a selector matches anything on the page.
 pub fn exists(conn: &mut CdpConnection, selector: &str) -> JxResult<bool> {
     let sel = js_str(selector)?;
-    Ok(evaluate(conn, &format!("!!document.querySelector({sel})"))?
-        .as_bool()
-        .unwrap_or(false))
+    Ok(evaluate(
+        conn,
+        &format!("(() => {{ {DEEP_JS} return !!deepQuery({sel}); }})()"),
+    )?
+    .as_bool()
+    .unwrap_or(false))
 }
 
 /// Helper used by tests and callers that already hold JSON.
