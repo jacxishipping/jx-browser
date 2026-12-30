@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Corpus Tables + Forms</title>
+<style>td,th{padding:2px 8px;border-bottom:1px solid #eee}</style></head>
+<body>
+<h1>Admin console</h1>
+<form id="search-form">
+  <label for="q">Search users</label>
+  <input id="q" name="q" placeholder="name or email">
+  <label for="role">Role filter</label>
+  <select id="role" name="role">
+    <option value="all">All roles</option>
+    <option value="admin">Admin</option>
+    <option value="member">Member</option>
+  </select>
+  <label><input type="checkbox" id="active-only"> Active only</label>
+  <button id="run-search" type="button">Run search</button>
+</form>
+<table id="users">
+  <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Last seen</th><th></th></tr></thead>
+  <tbody></tbody>
+</table>
+<div id="status" role="status"></div>
+<script>
+const tbody = document.querySelector('#users tbody');
+const frag = document.createDocumentFragment();
+for (let i = 0; i < 200; i++) {
+  const tr = document.createElement('tr');
+  tr.innerHTML =
+    `<td>User ${i}</td><td>user${i}@example.com</td>` +
+    `<td>${i % 5 === 0 ? 'admin' : 'member'}</td><td>${i % 30}d ago</td>` +
+    `<td><button class="edit" data-i="${i}">Edit user ${i}</button></td>`;
+  frag.appendChild(tr);
+}
+tbody.appendChild(frag);
+tbody.addEventListener('click', (e) => {
+  if (e.target.classList.contains('edit')) {
+    document.getElementById('status').textContent = 'editing:' + e.target.dataset.i;
+  }
+});
+document.getElementById('run-search').addEventListener('click', () => {
+  document.getElementById('status').textContent =
+    'search:' + document.getElementById('q').value + ':' +
+    document.getElementById('role').value + ':' +
+    document.getElementById('active-only').checked;
+});
+</script>
+</body></html>

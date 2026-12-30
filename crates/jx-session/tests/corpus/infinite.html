@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Corpus Infinite Scroll</title>
+<style>.item{height:60px;border-bottom:1px solid #ddd;padding:8px}</style></head>
+<body>
+<h1>Feed</h1>
+<div id="feed"></div>
+<div id="sentinel">Loading more…</div>
+<div id="status" role="status"></div>
+<script>
+let batch = 0;
+const MAX_BATCHES = 12;
+function loadMore() {
+  if (batch >= MAX_BATCHES) {
+    document.getElementById('sentinel').textContent = 'End of feed';
+    return;
+  }
+  const feed = document.getElementById('feed');
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < 25; i++) {
+    const n = batch * 25 + i;
+    const d = document.createElement('div');
+    d.className = 'item';
+    d.innerHTML = `<span>Item ${n}</span> <button class="open" data-n="${n}">Open item ${n}</button>`;
+    frag.appendChild(d);
+  }
+  feed.appendChild(frag);
+  batch += 1;
+}
+loadMore(); loadMore();
+new IntersectionObserver((entries) => {
+  if (entries.some(e => e.isIntersecting)) setTimeout(loadMore, 50);
+}).observe(document.getElementById('sentinel'));
+document.getElementById('feed').addEventListener('click', (e) => {
+  if (e.target.classList.contains('open')) {
+    document.getElementById('status').textContent = 'opened:' + e.target.dataset.n;
+  }
+});
+</script>
+</body></html>

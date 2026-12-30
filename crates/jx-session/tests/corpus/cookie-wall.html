@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Corpus Cookie Wall</title>
+<style>
+#wall{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:9999;
+  display:flex;align-items:center;justify-content:center}
+#wall .box{background:#fff;padding:24px;max-width:420px}
+.hidden-promo{display:none}
+</style></head>
+<body>
+<main>
+  <h1>Article headline</h1>
+  <p>Article body that sits behind the consent wall.</p>
+  <button id="subscribe">Subscribe now</button>
+  <div class="hidden-promo"><button>Hidden promo action</button></div>
+</main>
+<div id="wall" role="dialog" aria-modal="true" aria-labelledby="wall-title">
+  <div class="box">
+    <h2 id="wall-title">We value your privacy</h2>
+    <p>We and our partners use cookies to improve your experience.</p>
+    <button id="accept">Accept all cookies</button>
+    <button id="reject">Reject non-essential</button>
+    <a href="#preferences" id="prefs">Cookie preferences</a>
+  </div>
+</div>
+<div id="status" role="status"></div>
+<script>
+function dismiss(choice) {
+  document.getElementById('wall').remove();
+  document.getElementById('status').textContent = 'consent:' + choice;
+}
+document.getElementById('accept').addEventListener('click', () => dismiss('accepted'));
+document.getElementById('reject').addEventListener('click', () => dismiss('rejected'));
+document.getElementById('subscribe').addEventListener('click', () => {
+  document.getElementById('status').textContent = 'subscribed';
+});
+</script>
+</body></html>

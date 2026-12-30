@@ -31,8 +31,11 @@ pub const DEEP_JS: &str = r#"
     return out;
   };
   const deepQueryAll = (sel) => {
+    // One traversal: shadow roots to query and, if needed, the
+    // composed-order index (this used to walk the tree twice).
+    const all = deepAll(20000);
     const roots = [document];
-    for (const el of deepAll(20000)) if (el.shadowRoot) roots.push(el.shadowRoot);
+    for (const el of all) if (el.shadowRoot) roots.push(el.shadowRoot);
     const found = [];
     for (const root of roots) {
       for (const el of root.querySelectorAll(sel)) {
@@ -41,8 +44,8 @@ pub const DEEP_JS: &str = r#"
       }
       if (found.length >= 1000) break;
     }
-    if (found.length > 1) {
-      const order = new Map(deepAll(20000).map((el, i) => [el, i]));
+    if (found.length > 1 && roots.length > 1) {
+      const order = new Map(all.map((el, i) => [el, i]));
       found.sort((a, b) => (order.has(a) ? order.get(a) : 1e9) - (order.has(b) ? order.get(b) : 1e9));
     }
     return found;
@@ -75,6 +78,17 @@ pub const DEEP_JS: &str = r#"
       }
       for (const n of node.childNodes) walk(n, depth);
     };
+    // Leaf fast path: no element children and no shadow root means
+    // the composed text is the element's own text (visibility of
+    // the root itself still checked, as in the walk).
+    if (rootEl.nodeType === 1 && !rootEl.shadowRoot &&
+        rootEl.childElementCount === 0 && rootEl.tagName !== 'SLOT' &&
+        !['SCRIPT','STYLE','TEMPLATE','NOSCRIPT','HEAD','TITLE','META','LINK'].includes(rootEl.tagName || '')) {
+      if (typeof rootEl.checkVisibility === 'function' &&
+          !rootEl.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
+          getComputedStyle(rootEl).display !== 'contents') return '';
+      return (rootEl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, cap);
+    }
     walk(rootEl, 0);
     return out.replace(/\s+/g, ' ').trim().slice(0, cap);
   };
@@ -88,10 +102,12 @@ pub const DEEP_JS: &str = r#"
     return false;
   };
   const closestComposed = (el, sel) => {
+    // Manual composed-ancestor walk: closest() per shadow level
+    // rescans the ancestor chain each time.
     let cur = el;
     while (cur && cur.nodeType === 1) {
-      const hit = cur.closest ? cur.closest(sel) : null;
-      if (hit) return hit;
+      if (cur.matches && cur.matches(sel)) return cur;
+      if (cur.parentElement) { cur = cur.parentElement; continue; }
       const root = cur.getRootNode ? cur.getRootNode() : null;
       cur = root && root.host ? root.host : null;
     }

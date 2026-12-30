@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Corpus SPA</title>
+<style>nav button{margin-right:8px}.card{border:1px solid #ccc;padding:8px;margin:4px}</style></head>
+<body>
+<header><nav>
+  <button data-route="home">Home</button>
+  <button data-route="orders">Orders</button>
+  <button data-route="settings">Settings</button>
+</nav></header>
+<main id="app"></main>
+<div id="status" role="status"></div>
+<script>
+const views = {
+  home: () => '<h1>Home feed</h1>' + Array.from({length: 30}, (_, i) =>
+    `<article class="card"><h2>Post ${i}</h2><p>Body of post ${i} with some text.</p>` +
+    `<button class="like" data-i="${i}">Like post ${i}</button></article>`).join(''),
+  orders: () => '<h1>Orders</h1><table><thead><tr><th>Id</th><th>Total</th><th></th></tr></thead><tbody>' +
+    Array.from({length: 20}, (_, i) =>
+      `<tr><td>ORD-${1000 + i}</td><td>$${(i * 7 % 90) + 10}.00</td>` +
+      `<td><button class="track" data-i="${i}">Track order ${1000 + i}</button></td></tr>`).join('') +
+    '</tbody></table>',
+  settings: () => `<h1>Settings</h1>
+    <label for="display-name">Display name</label>
+    <input id="display-name" placeholder="Your name">
+    <label><input type="checkbox" id="emails"> Email notifications</label>
+    <button id="save-settings">Save settings</button>`,
+};
+function render(route) {
+  // Full innerHTML re-render: every element is replaced, like a
+  // framework route change. Old refs must not be trusted after this.
+  document.getElementById('app').innerHTML = views[route]();
+  location.hash = route;
+  document.title = 'Corpus SPA - ' + route;
+}
+document.querySelectorAll('[data-route]').forEach(b =>
+  b.addEventListener('click', () => render(b.dataset.route)));
+document.getElementById('app').addEventListener('click', (e) => {
+  const t = e.target;
+  const status = document.getElementById('status');
+  if (t.classList.contains('like')) status.textContent = 'liked:' + t.dataset.i;
+  if (t.classList.contains('track')) status.textContent = 'tracking:' + t.dataset.i;
+  if (t.id === 'save-settings') {
+    status.textContent = 'saved:' + document.getElementById('display-name').value +
+      ':' + document.getElementById('emails').checked;
+  }
+});
+render('home');
+</script>
+</body></html>

@@ -83,3 +83,49 @@ Playwright contexts — context mode (above) is the answer when
 isolation allows it. The 2026-12-24 quieter-host recording had jx
 click at 2.2–3.3 ms in-process and snapshot 7.8–8.4 ms; do not
 compare absolute numbers across hosts/loads.
+
+## Real-site corpus + snapshot hot path (2026-12-30, wave 5)
+
+Local fixtures simulating messy real pages live in
+`crates/jx-session/tests/corpus/` (SPA re-render, infinite scroll,
+cookie wall, heavy DOM with 5,000 interactive elements,
+shadow+iframe mix, 200-row table + forms), served on loopback —
+no external network in CI. `corpus_messy_real_pages` asserts
+snapshot/locator/action success and compact-payload bounds on
+every fixture (heavy: 2,000 elements at cap, 3,004 truncated,
+9,614 B compact markdown). Timing harness (release, rounds=15,
+p50 per fixture):
+
+```bash
+cargo test --release -p jx-session --test corpus corpus_perf -- --ignored --nocapture
+```
+
+Host: same 4 vCPU VM, Chrome 159 headless-shell, under parallel
+agent load (load average 0.5–3.1 across runs), so absolutes move;
+the heavy-page change is far outside that noise. Before = one run
+(load ~2.8); after = median of four runs' p50s.
+
+| Fixture | Snapshot before | Snapshot after | Compact after | Locator after |
+|---|---|---|---|---|
+| SPA (33 els) | 3.8 ms | ~2.8 ms | ~2.7 ms | ~2.5 ms |
+| Cookie wall (5 els) | 1.3 ms | ~1.4 ms | ~1.4 ms | ~2.4 ms |
+| Heavy DOM (2,000 els, cap) | **2,102 ms** | **~254 ms** | ~241 ms | ~67 ms |
+| Shadow+iframe (42 els) | 3.6 ms | ~3.2 ms | ~3.5 ms | ~2.9 ms |
+| Tables+forms (204 els) | 28.6 ms | ~17 ms | ~17 ms | ~7.6 ms |
+
+What was slow: the snapshot script walked the composed tree
+three times, interleaved `data-jx-ref` assignment with
+`checkVisibility`/`getBoundingClientRect` reads (forcing a
+style/layout recalc per element), computed `nth-of-type` by
+scanning all siblings for every element and ancestor (O(n²) on
+long lists), and did label/text work for elements past the
+2,000-element payload cap. Fixes: one shared traversal, a
+read-only visibility phase before any DOM mutation, a per-parent
+sibling-index cache, cap check before label/text/selector work,
+wrapping-label lookup only for labelable elements, null fields
+omitted from the CDP payload, and locator helpers parsed once
+per resolve instead of twice. In-page primitives on the heavy
+fixture measure ~40 ms total; most of the remaining ~254 ms is
+CDP `returnByValue` transfer/parse of the 2,000-row payload.
+Semantic-locator scan on the heavy page (~67 ms) did not
+measurably move and remains the next hot path.

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Corpus Shadow + Iframe</title></head>
+<body>
+<h1>Checkout widgets</h1>
+<x-login></x-login>
+<x-cart></x-cart>
+<iframe id="payment" src="/frame-inner" title="Payment frame" width="420" height="220"></iframe>
+<div id="status" role="status"></div>
+<script>
+class XLogin extends HTMLElement {
+  connectedCallback() {
+    const root = this.attachShadow({ mode: 'open' });
+    root.innerHTML = `
+      <style>label{display:block}</style>
+      <label for="user">Username</label>
+      <input id="user" placeholder="username">
+      <button id="go">Sign in to account</button>`;
+    root.getElementById('go').addEventListener('click', () => {
+      document.getElementById('status').textContent =
+        'login:' + root.getElementById('user').value;
+    });
+  }
+}
+customElements.define('x-login', XLogin);
+
+class XCart extends HTMLElement {
+  connectedCallback() {
+    const root = this.attachShadow({ mode: 'open' });
+    let items = '';
+    for (let i = 0; i < 40; i++) {
+      items += `<div><span>Cart item ${i}</span> ` +
+        `<button class="remove" data-i="${i}">Remove item ${i}</button></div>`;
+    }
+    root.innerHTML = '<h2>Your cart</h2>' + items;
+    root.addEventListener('click', (e) => {
+      if (e.target.classList.contains('remove')) {
+        document.getElementById('status').textContent = 'removed:' + e.target.dataset.i;
+      }
+    });
+  }
+}
+customElements.define('x-cart', XCart);
+</script>
+</body></html>

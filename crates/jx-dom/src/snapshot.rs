@@ -50,9 +50,13 @@ const SNAPSHOT_JS: &str = r#"
   /*__DEEP__*/
   const INTERACTIVE_TAGS = new Set(['A','BUTTON','INPUT','TEXTAREA','SELECT','OPTION','SUMMARY','DETAILS']);
   const INTERACTIVE_ROLES = new Set(['button','link','checkbox','radio','textbox','combobox','menuitem','tab','switch','slider','spinbutton','searchbox','dialog','alertdialog','navigation']);
+  // One composed-tree traversal shared by the label lookup, the
+  // stable-ref scan and the candidate filter below (this used to
+  // walk the tree three times).
+  const all = deepAll(50000);
   // Label lookup built once instead of a querySelector per element.
   const labelsByRoot = new WeakMap();
-  for (const lab of deepAll(50000)) {
+  for (const lab of all) {
     if (lab.tagName !== 'LABEL' || !lab.htmlFor) continue;
     const root = lab.getRootNode();
     if (!labelsByRoot.has(root)) labelsByRoot.set(root, new Map());
@@ -73,6 +77,7 @@ const SNAPSHOT_JS: &str = r#"
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 ? r : null;
   };
+  const siblingCache = new WeakMap();
   const cssPath = (el) => {
     const root = el.getRootNode ? el.getRootNode() : null;
     if (root && root.host) return cssPath(root.host) + ' >> ' + cssPathInner(el);
@@ -90,11 +95,22 @@ const SNAPSHOT_JS: &str = r#"
       let part = cur.tagName.toLowerCase();
       const parent = cur.parentElement;
       if (parent) {
-        let count = 0, index = 0;
-        for (const sib of parent.children) {
-          if (sib.tagName === cur.tagName) { count += 1; if (sib === cur) index = count; }
+        // Sibling positions cached per parent: scanning
+        // parent.children for every element is O(n^2) on long
+        // same-tag lists (catalogues, tables, feeds).
+        let info = siblingCache.get(parent);
+        if (!info) {
+          info = { counts: new Map(), index: new WeakMap() };
+          for (const sib of parent.children) {
+            const c = (info.counts.get(sib.tagName) || 0) + 1;
+            info.counts.set(sib.tagName, c);
+            info.index.set(sib, c);
+          }
+          siblingCache.set(parent, info);
         }
-        if (count > 1) part += ':nth-of-type(' + index + ')';
+        if ((info.counts.get(cur.tagName) || 0) > 1) {
+          part += ':nth-of-type(' + info.index.get(cur) + ')';
+        }
       }
       parts.unshift(part);
       cur = parent;
@@ -168,12 +184,15 @@ const SNAPSHOT_JS: &str = r#"
   // new elements continues past the highest existing ref, so a snapshot
   // after an action does not renumber everything the agent already saw.
   let n = 0;
-  for (const el of deepAll(50000)) { if (!el.hasAttribute('data-jx-ref')) continue;
+  for (const el of all) { if (!el.hasAttribute('data-jx-ref')) continue;
     const m = /^e(\d+)$/.exec(el.getAttribute('data-jx-ref') || '');
     if (m) n = Math.max(n, parseInt(m[1], 10));
   }
-  const seenRefs = new Set();
-  const all = deepAll(50000);
+  // Phase 1 (read-only): filter interactive + visible and capture
+  // rects. No DOM mutation here — assigning refs between
+  // checkVisibility/rect reads invalidates style/layout and forces
+  // a recalc per element.
+  const candidates = [];
   for (const el of all) {
     const tag = el.tagName.toLowerCase();
     if (tag === 'option') continue;
@@ -183,6 +202,11 @@ const SNAPSHOT_JS: &str = r#"
     if (!interactive) continue;
     const r = visibleRect(el);
     if (!r) continue;
+    candidates.push({ el, tag, role, r });
+  }
+  // Phase 2: assign stable refs and build result rows.
+  const seenRefs = new Set();
+  for (const { el, tag, role, r } of candidates) {
     let ref = el.getAttribute('data-jx-ref');
     if (!ref || seenRefs.has(ref)) {
       n += 1;
@@ -190,33 +214,52 @@ const SNAPSHOT_JS: &str = r#"
       el.setAttribute('data-jx-ref', ref);
     }
     seenRefs.add(ref);
+    // Past the payload cap, only the ref assignment above matters
+    // (numbering stability); skip label/text/selector work.
+    if (results.length >= 2000) { truncated += 1; continue; }
     const disabled = el.disabled === true || el.getAttribute('aria-disabled') === 'true';
     const rootLabels = labelsByRoot.get(el.getRootNode());
     let labelText = el.id && rootLabels ? rootLabels.get(el.id) : undefined;
-    if (labelText === undefined) {
+    if (labelText === undefined &&
+        ['INPUT','TEXTAREA','SELECT','BUTTON'].includes(el.tagName)) {
       const wrap = closestComposed(el, 'label');
       if (wrap) labelText = deepText(wrap, 500);
     }
     // Composed text (pierces open shadow roots), read once and shared.
     const text = deepText(el, 2000);
-    if (results.length >= 2000) { truncated += 1; continue; }
-    results.push({
+    // Omit null fields and round the box: on a 2000-element page
+    // the CDP returnByValue payload is a real cost, and the Rust
+    // parser defaults absent fields to None.
+    const row = {
       ref,
       element_type: classify(el, tag, role),
       tag,
-      text: text.slice(0, 500) || null,
-      role: role || implicitRoleOf(el, tag) || null,
-      accessible_name: accessibleName(el, text, labelText) || null,
-      label: labelText === undefined ? null : labelText,
-      placeholder: el.getAttribute('placeholder'),
-      name_attr: el.getAttribute('name'),
-      input_type: tag === 'input' ? (el.getAttribute('type') || 'text') : null,
-      href: tag === 'a' ? el.getAttribute('href') : null,
-      selector: cssPath(el),
       visible: true,
       enabled: !disabled,
-      bounding_box: { x: r.x, y: r.y, width: r.width, height: r.height }
-    });
+      selector: cssPath(el),
+      bounding_box: {
+        x: Math.round(r.x * 100) / 100, y: Math.round(r.y * 100) / 100,
+        width: Math.round(r.width * 100) / 100,
+        height: Math.round(r.height * 100) / 100
+      }
+    };
+    const textOut = text.slice(0, 500);
+    if (textOut) row.text = textOut;
+    const roleOut = role || implicitRoleOf(el, tag);
+    if (roleOut) row.role = roleOut;
+    const nameOut = accessibleName(el, text, labelText);
+    if (nameOut) row.accessible_name = nameOut;
+    if (labelText !== undefined) row.label = labelText;
+    const placeholder = el.getAttribute('placeholder');
+    if (placeholder !== null) row.placeholder = placeholder;
+    const nameAttr = el.getAttribute('name');
+    if (nameAttr !== null) row.name_attr = nameAttr;
+    if (tag === 'input') row.input_type = el.getAttribute('type') || 'text';
+    if (tag === 'a') {
+      const href = el.getAttribute('href');
+      if (href !== null) row.href = href;
+    }
+    results.push(row);
   }
   return { url: location.href, title: document.title, elements: results, truncated };
 })()
@@ -488,9 +531,10 @@ fn strategy_js(strategy: &str, value: &str, name: Option<&str>, exact: bool) -> 
         ),
         _ => return Ok("[]".to_string()),
     };
-    Ok(format!(
-        "(() => {{ {DEEP_JS} {LOCATOR_HELPERS_JS} try {{ return dedupe({body}); }} catch (e) {{ return {{ __jx_error: String(e && e.message || e) }}; }} }})()"
-    ))
+    // Body only: the caller embeds it in an expression that already
+    // defines DEEP_JS + LOCATOR_HELPERS_JS, so the ~27 KB helpers
+    // are parsed once per resolve, not twice.
+    Ok(format!("dedupe({body})"))
 }
 
 /// Cap on candidate infos returned per strategy (strict counting uses
@@ -583,10 +627,9 @@ fn resolve_locator_impl(
         // Tag every candidate so the chosen one is addressable, and
         // report visibility/enabled/name for strict counting.
         let expr = format!(
-            "(() => {{ const els = {js}; if (!Array.isArray(els)) return els; const total = els.length; const infos = els.slice(0, {MAX_LOCATOR_CANDIDATES}).map((el, i) => {{ const hit = 'h' + Math.random().toString(36).slice(2) + '-' + i; el.setAttribute('data-jx-hit', hit); const r = el.getBoundingClientRect(); return {{ visible: isVisible(el), ref: el.getAttribute('data-jx-ref'), tag: el.tagName.toLowerCase(), text: norm(deepText(el, 2000)).slice(0, 200), role: implicitRole(el) || null, accessible_name: accName(el) || null, label: labelTextOf(el) || null, placeholder: el.getAttribute('placeholder'), enabled: !el.disabled && el.getAttribute('aria-disabled') !== 'true', input_type: el.getAttribute('type'), selector: '[data-jx-hit=\"' + hit + '\"]', bbox: {{ x: r.x, y: r.y, width: r.width, height: r.height }} }}; }}); return {{ total, infos }}; }})"
+            "(() => {{ const els = {js}; const total = els.length; const infos = els.slice(0, {MAX_LOCATOR_CANDIDATES}).map((el, i) => {{ const hit = 'h' + Math.random().toString(36).slice(2) + '-' + i; el.setAttribute('data-jx-hit', hit); const r = el.getBoundingClientRect(); return {{ visible: isVisible(el), ref: el.getAttribute('data-jx-ref'), tag: el.tagName.toLowerCase(), text: norm(deepText(el, 2000)).slice(0, 200), role: implicitRole(el) || null, accessible_name: accName(el) || null, label: labelTextOf(el) || null, placeholder: el.getAttribute('placeholder'), enabled: !el.disabled && el.getAttribute('aria-disabled') !== 'true', input_type: el.getAttribute('type'), selector: '[data-jx-hit=\"' + hit + '\"]', bbox: {{ x: r.x, y: r.y, width: r.width, height: r.height }} }}; }}); return {{ total, infos }}; }})"
         );
-        // isVisible/accName/etc. are defined inside strategy_js's IIFE;
-        // re-define them here by evaluating helpers + body together.
+        // Helpers + strategy body evaluated together (single parse).
         let expr = format!("(() => {{ {DEEP_JS} {LOCATOR_HELPERS_JS} try {{ return ({expr})(); }} catch (e) {{ return {{ __jx_error: String(e && e.stack || e) }}; }} }})()");
         let v = evaluate_in(conn, &expr, context_id)?;
         if let Some(err) = v.get("__jx_error").and_then(Value::as_str) {
