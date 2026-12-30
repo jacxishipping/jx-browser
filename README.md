@@ -150,7 +150,11 @@ docker run --rm -p 8080:8080 -e JX_API_TOKEN=<redacted> \
   ghcr.io/jacxishipping/jx-browser:latest
 ```
 
-See `docs/deployment/linux.md`.
+See `docs/deployment/linux.md`. New here? Start with
+[`docs/getting-started.md`](docs/getting-started.md) (install →
+Chromium → MCP client config for Claude Code/Cursor/generic clients),
+and see [`examples/`](examples/README.md) for runnable TypeScript and
+Python examples.
 
 ## Build and test
 
