@@ -282,7 +282,7 @@ export class McpClient implements McpTransport {
     await this.request("initialize", {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: {},
-      clientInfo: { name: "@jx-browser/sdk", version: "0.6.0" },
+      clientInfo: { name: "@jx-browser/sdk", version: "0.7.0" },
     });
     this.notify("notifications/initialized");
   }
@@ -394,7 +394,7 @@ export class HttpMcpClient implements McpTransport {
     await this.request("initialize", {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: {},
-      clientInfo: { name: "@jx-browser/sdk", version: "0.6.0" },
+      clientInfo: { name: "@jx-browser/sdk", version: "0.7.0" },
     });
     await this.notify("notifications/initialized");
   }

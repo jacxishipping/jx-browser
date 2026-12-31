@@ -113,7 +113,7 @@ class McpClient:
             {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "jx-browser-python", "version": "0.6.0"},
+                "clientInfo": {"name": "jx-browser-python", "version": "0.7.0"},
             },
         )
         self.notify("notifications/initialized")
@@ -239,7 +239,7 @@ class HttpMcpClient:
             {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "jx-browser-python", "version": "0.6.0"},
+                "clientInfo": {"name": "jx-browser-python", "version": "0.7.0"},
             },
         )
         self.notify("notifications/initialized")

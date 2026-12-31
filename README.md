@@ -116,7 +116,7 @@ Chrome for Testing build only when you explicitly ask.
   own sites
 
 <details>
-<summary><strong>Full capability status (v0.6.0)</strong></summary>
+<summary><strong>Full capability status (v0.7.0)</strong></summary>
 
 Everything below is implemented and tested against a real Chromium on Linux
 (see [`CHANGELOG.md`](CHANGELOG.md)):

@@ -14,7 +14,7 @@ on any mismatch):
 curl -fsSL https://raw.githubusercontent.com/jacxishipping/jx-browser/master/install.sh | sh
 # pinned version / custom dir:
 curl -fsSL https://raw.githubusercontent.com/jacxishipping/jx-browser/master/install.sh \
-  | sh -s -- --version v0.6.0 --install-dir "$HOME/bin"
+  | sh -s -- --version v0.7.0 --install-dir "$HOME/bin"
 ```
 
 Windows PowerShell (installs to `%LOCALAPPDATA%\Programs\jx-browser`,

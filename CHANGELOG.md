@@ -7,6 +7,8 @@ workspace and both SDKs; bump them together (workspace `Cargo.toml`,
 
 ## [Unreleased]
 
+## [0.7.0] - 2027-01-01
+
 Repository design and SEO:
 
 - New JX Browser logo (browser-window JX mark, light/dark lockups,

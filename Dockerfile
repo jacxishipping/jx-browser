@@ -62,6 +62,19 @@ RUN apt-get update \
 
 COPY --from=build /jx-browser /usr/local/bin/jx-browser
 
+# OCI metadata: registries and scanners read these for the package
+# page. VERSION is passed by the release workflow (the git tag);
+# local builds report "dev".
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="JX Browser" \
+      org.opencontainers.image.description="Agent-native Chromium browser runtime in Rust for AI agents — 97 MCP tools (stdio + remote HTTP), REST/WebSocket API, isolated sessions, SSRF-safe by default, TypeScript & Python SDKs." \
+      org.opencontainers.image.url="https://github.com/jacxishipping/jx-browser" \
+      org.opencontainers.image.source="https://github.com/jacxishipping/jx-browser" \
+      org.opencontainers.image.documentation="https://github.com/jacxishipping/jx-browser/tree/master/docs" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.vendor="Jacxi Shipping"
+
 USER jx
 ENV JX_BROWSER_HOME=/opt/jx-browser-home \
     JX_BROWSER_EXECUTABLE=/opt/jx-browser-home/chrome-linux64/chrome \

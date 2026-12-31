@@ -7,3 +7,8 @@ packages/python-sdk/dist
 packages/python-sdk/build
 *.egg-info
 __pycache__
+assets
+docs
+examples
+benchmarks
+.github
