@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="JX Browser logo">
+  <title>JX Browser</title>
+  <defs>
+    <linearGradient id="jx-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d1530"/><stop offset="1" stop-color="#070b1a"/>
+    </linearGradient>
+    <linearGradient id="jx-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#22d3ee"/><stop offset=".55" stop-color="#818cf8"/><stop offset="1" stop-color="#e879f9"/>
+    </linearGradient>
+    <radialGradient id="jx-glow" cx=".78" cy=".12" r=".85">
+      <stop offset="0" stop-color="#6366f1" stop-opacity=".45"/><stop offset="1" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="8" y="8" width="496" height="496" rx="112" fill="url(#jx-bg)"/><rect x="8" y="8" width="496" height="496" rx="112" fill="url(#jx-glow)"/>
+  <!-- browser window -->
+  <rect x="92" y="104" width="328" height="304" rx="40" fill="none" stroke="url(#jx-grad)" stroke-width="26"/>
+  <path d="M92 188h328" stroke="url(#jx-grad)" stroke-width="18"/>
+  <circle cx="140" cy="146" r="13" fill="#22d3ee"/>
+  <circle cx="184" cy="146" r="13" fill="#818cf8"/>
+  <circle cx="228" cy="146" r="13" fill="#e879f9"/>
+  <!-- J -->
+  <path d="M212 238v92q0 42-42 42q-36 0-38-34" fill="none" stroke="#f8fafc" stroke-width="34" stroke-linecap="round"/>
+  <!-- X -->
+  <path d="M262 238l92 134M354 238l-92 134" fill="none" stroke="url(#jx-grad)" stroke-width="34" stroke-linecap="round"/>
+  <!-- agent node -->
+  <circle cx="392" cy="222" r="17" fill="#fbbf24" stroke="#0b1020" stroke-width="8"/>
+</svg>

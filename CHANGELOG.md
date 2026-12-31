@@ -7,6 +7,17 @@ workspace and both SDKs; bump them together (workspace `Cargo.toml`,
 
 ## [Unreleased]
 
+Repository design and SEO:
+
+- New JX Browser logo (browser-window JX mark, light/dark lockups,
+  favicon, 1280x640 social preview) in `assets/`, with brand notes.
+- README rewritten for discoverability: keyword-led title and intro,
+  badges, why/features/use-cases, install and MCP/CLI/TypeScript/Python
+  quick starts, architecture, security model, documentation index and
+  FAQ; full capability status kept in a collapsible section.
+- GitHub issue forms (bug/feature, private security reporting link)
+  and a pull-request template encoding the repo rules.
+
 Session startup race fix:
 
 - Session creation now waits bounded (10 s, backoff) for Chromium's

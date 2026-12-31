@@ -1,0 +1,40 @@
+name: Bug report
+description: Report a reproducible problem with JX Browser
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands, MCP calls, or SDK code. Redact tokens and credentials.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: JX Browser version
+      description: Output of `jx-browser --version`
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform and Chromium
+      description: OS/arch, and the Chromium version from `jx-browser doctor`
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant stderr output (JX_LOG=debug). Never paste API tokens or cookies.
+      render: shell
