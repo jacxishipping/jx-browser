@@ -10,6 +10,8 @@
   <a href="https://github.com/jacxishipping/jx-browser/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jacxishipping/jx-browser/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/jacxishipping/jx-browser/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/jacxishipping/jx-browser?sort=semver"></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg"></a>
+  <a href="https://github.com/jacxishipping/jx-browser/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/jacxishipping/jx-browser?style=social"></a>
+  <a href="https://github.com/jacxishipping/jx-browser/releases"><img alt="GitHub downloads" src="https://img.shields.io/github/downloads/jacxishipping/jx-browser/total"></a>
   <img alt="Rust 1.85+" src="https://img.shields.io/badge/Rust-1.85%2B-orange.svg">
   <img alt="MCP 2025-06-18" src="https://img.shields.io/badge/MCP-2025--06--18-8b5cf6.svg">
   <a href="https://github.com/jacxishipping/jx-browser/pkgs/container/jx-browser"><img alt="Docker image on GHCR" src="https://img.shields.io/badge/Docker-GHCR-2496ed.svg"></a>
@@ -31,6 +33,10 @@ web scraping and extraction, and multi-tenant agent infrastructure.
 > **The web, built for agents.** 97 MCP tools, isolated sessions, SSRF-safe by
 > default, one small Rust binary — no async runtime, three dependencies total
 > (serde, serde_json, libc).
+
+<p align="center">
+  <img alt="JX Browser terminal demo — install, doctor, MCP and serve commands" src="assets/demo.png" width="860">
+</p>
 
 ## Table of contents
 
@@ -68,6 +74,19 @@ share without sharing cookies, storage, or credentials.
 JX Browser drives *your* Chromium — it bundles none, and discovery never
 downloads one implicitly. `jx-browser install --download` fetches a pinned
 Chrome for Testing build only when you explicitly ask.
+
+### How it compares
+
+| | JX Browser | Playwright / Puppeteer | Browserless |
+|---|---|---|---|
+| Built for | AI agents (MCP-native) | Human-written test scripts | Hosted browser fleet |
+| Interface | 97 MCP tools + REST + CLI + TS/Python SDKs | Library API | CDP endpoint |
+| Multi-agent isolation | Per-agent process/context, ownership, quotas | Your code manages it | Per-connection |
+| SSRF policy | Every request, fail-closed | None built in | Deployment-dependent |
+| Permissions | READ/INTERACT/DOWNLOAD/NETWORK/ADMIN grants | None | Token only |
+| Self-hosted | One Rust binary or Docker image | Library + browsers | Docker / cloud |
+| Raw CDP for existing clients | Yes (opt-in endpoint) | Native | Native |
+
 
 ## Features
 
@@ -229,8 +248,11 @@ bearer-token auth identical to REST. Point your MCP client at:
 }
 ```
 
-See [`docs/getting-started.md`](docs/getting-started.md) for client configs
-and [`docs/api/mcp.md`](docs/api/mcp.md) for the full tool list.
+Works with Claude Code, Cursor, VS Code, Windsurf, and any other
+MCP-capable client — the same `mcpServers` block goes in each client's
+MCP configuration. See [`docs/getting-started.md`](docs/getting-started.md)
+for per-client configs and [`docs/api/mcp.md`](docs/api/mcp.md) for the
+full tool list.
 
 ### CLI
 
@@ -444,4 +466,11 @@ runs an existing Chromium-compatible browser on the host; see
 <p align="center">
   <img alt="JX Browser logo" src="assets/logo-mark.svg" width="72"><br>
   <sub><strong>JX Browser</strong> — the web, built for agents.</sub>
+</p>
+
+---
+
+<p align="center">
+  <strong>If JX Browser saves your agent from raw CDP plumbing, consider giving it a ⭐</strong><br>
+  Stars help other agent builders find it — and tell us to keep shipping.
 </p>

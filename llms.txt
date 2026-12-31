@@ -1,0 +1,50 @@
+# JX Browser
+
+> Agent-native Chromium browser runtime in Rust for AI agents. 97 MCP tools
+> over stdio and remote Streamable HTTP, REST/WebSocket API, CLI, and
+> TypeScript/Python SDKs. Isolated session per agent, permissions and
+> ownership, SSRF policy enforced on every request, downloads denied by
+> default. Drives an existing Chromium; bundles none.
+
+## Install
+
+- Linux/macOS: `curl -fsSL https://raw.githubusercontent.com/jacxishipping/jx-browser/master/install.sh | sh`
+- Windows: `irm https://raw.githubusercontent.com/jacxishipping/jx-browser/master/install.ps1 | iex`
+- Docker: `docker run --rm -p 8080:8080 -e JX_API_TOKEN=change-me --cap-add=SYS_ADMIN -v jx-browser-data:/data ghcr.io/jacxishipping/jx-browser:latest`
+- Releases: https://github.com/jacxishipping/jx-browser/releases
+
+## MCP quick start
+
+```json
+{
+  "mcpServers": {
+    "jx-browser": { "command": "jx-browser", "args": ["mcp", "start"] }
+  }
+}
+```
+
+Remote MCP: run `jx-browser serve`, then connect to `POST /mcp`
+(Streamable HTTP, MCP 2025-06-18) with the REST bearer token.
+
+## Documentation
+
+- [README](https://github.com/jacxishipping/jx-browser/blob/master/README.md): features, install, quick starts, FAQ
+- [Getting started](https://github.com/jacxishipping/jx-browser/blob/master/docs/getting-started.md)
+- [MCP API — all 97 tools](https://github.com/jacxishipping/jx-browser/blob/master/docs/api/mcp.md)
+- [REST API](https://github.com/jacxishipping/jx-browser/blob/master/docs/api/rest.md)
+- [TypeScript SDK](https://github.com/jacxishipping/jx-browser/blob/master/docs/sdk/typescript.md)
+- [Python SDK](https://github.com/jacxishipping/jx-browser/blob/master/docs/sdk/python.md)
+- [Security model](https://github.com/jacxishipping/jx-browser/blob/master/docs/security/security-model.md)
+- [Architecture](https://github.com/jacxishipping/jx-browser/blob/master/docs/architecture/overview.md)
+- [Deployment](https://github.com/jacxishipping/jx-browser/blob/master/docs/deployment/linux.md)
+- [Benchmarks](https://github.com/jacxishipping/jx-browser/blob/master/docs/benchmarks.md)
+- [Examples](https://github.com/jacxishipping/jx-browser/blob/master/examples/README.md)
+- [Changelog](https://github.com/jacxishipping/jx-browser/blob/master/CHANGELOG.md)
+
+## Facts
+
+- Language: Rust (no async runtime; serde, serde_json, libc only)
+- License: Apache-2.0
+- Platforms: Linux x64 fully tested against real Chromium; macOS/Windows in CI
+- Measured (dev host, p50): 111 ms lightweight startup, 366 MB idle RSS
+- Repository: https://github.com/jacxishipping/jx-browser

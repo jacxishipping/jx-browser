@@ -23,6 +23,11 @@ edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
 repository = "https://github.com/jacxishipping/jx-browser"
+homepage = "https://github.com/jacxishipping/jx-browser"
+documentation = "https://github.com/jacxishipping/jx-browser/tree/master/docs"
+description = "Agent-native Chromium browser runtime in Rust for AI agents — MCP, REST, isolated sessions, SSRF-safe by default"
+keywords = ["ai-agents", "mcp", "browser-automation", "chromium", "cdp"]
+categories = ["web-programming", "command-line-utilities"]
 publish = false
 
 [workspace.dependencies]

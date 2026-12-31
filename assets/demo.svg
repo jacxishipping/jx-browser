@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 640" role="img" aria-label="JX Browser terminal demo: install, doctor, and MCP configuration">
+  <defs>
+    <linearGradient id="grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#22d3ee"/><stop offset=".55" stop-color="#818cf8"/><stop offset="1" stop-color="#e879f9"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="640" rx="24" fill="#0b1020"/>
+  <rect width="1200" height="64" rx="24" fill="#111a33"/>
+  <rect y="40" width="1200" height="24" fill="#111a33"/>
+  <circle cx="44" cy="32" r="11" fill="#22d3ee"/>
+  <circle cx="84" cy="32" r="11" fill="#818cf8"/>
+  <circle cx="124" cy="32" r="11" fill="#e879f9"/>
+  <text x="600" y="42" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="24" fill="#94a3b8">jx-browser — the web, built for agents</text>
+  <g font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="27">
+    <text x="56" y="132" fill="#fbbf24">$</text>
+    <text x="92" y="132" fill="#f8fafc">curl -fsSL https://raw.githubusercontent.com/jacxishipping/</text>
+    <text x="92" y="172" fill="#f8fafc">jx-browser/master/install.sh | sh</text>
+    <text x="56" y="238" fill="#fbbf24">$</text>
+    <text x="92" y="238" fill="#f8fafc">jx-browser doctor</text>
+    <text x="92" y="292" fill="#cbd5e1">JX Browser doctor</text>
+    <text x="92" y="332" fill="#cbd5e1">  version:    <tspan fill="url(#grad)" font-weight="bold">0.7.0</tspan></text>
+    <text x="92" y="372" fill="#cbd5e1">  platform:   linux (x64)</text>
+    <text x="92" y="412" fill="#cbd5e1">  chromium:   chrome 159 (headless shell ready)</text>
+    <text x="56" y="478" fill="#fbbf24">$</text>
+    <text x="92" y="478" fill="#f8fafc">jx-browser mcp start   <tspan fill="#64748b"># 97 MCP tools over stdio</tspan></text>
+    <text x="56" y="544" fill="#fbbf24">$</text>
+    <text x="92" y="544" fill="#f8fafc">jx-browser serve       <tspan fill="#64748b"># REST + remote MCP + viewer</tspan></text>
+  </g>
+  <rect x="56" y="584" width="1088" height="4" rx="2" fill="url(#grad)"/>
+</svg>

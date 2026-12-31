@@ -1,7 +1,7 @@
 {
   "name": "@jx-browser/sdk",
   "version": "0.7.0",
-  "description": "TypeScript SDK for JX Browser, the agent-native browser runtime",
+  "description": "TypeScript SDK for JX Browser \u2014 agent-native Chromium runtime for AI agents (MCP, REST, isolated sessions, SSRF-safe)",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -40,12 +40,16 @@
   "homepage": "https://github.com/jacxishipping/jx-browser",
   "bugs": "https://github.com/jacxishipping/jx-browser/issues",
   "keywords": [
-    "browser",
-    "automation",
-    "ai-agent",
+    "ai-agents",
     "mcp",
+    "model-context-protocol",
+    "browser-automation",
     "chromium",
-    "cdp"
+    "cdp",
+    "headless-browser",
+    "llm",
+    "web-scraping",
+    "agent-browser"
   ],
   "publishConfig": {
     "access": "public"

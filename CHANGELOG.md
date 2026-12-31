@@ -7,6 +7,14 @@ workspace and both SDKs; bump them together (workspace `Cargo.toml`,
 
 ## [Unreleased]
 
+Discoverability:
+
+- `llms.txt` for AI crawlers, `CITATION.cff`, code of conduct,
+  keyword-rich Cargo/npm/PyPI package metadata, terminal demo image,
+  comparison table and star call-to-action in the README, and a
+  GitHub Pages documentation site (`docs/index.md` + Jekyll config
+  with SEO tag and sitemap).
+
 ## [0.7.0] - 2027-01-01
 
 Repository design and SEO:

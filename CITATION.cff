@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+message: "If you use JX Browser in your research or product, please cite it as below."
+title: "JX Browser — Agent-Native Chromium Browser Runtime for AI Agents"
+abstract: >-
+  Agent-native Chromium browser runtime in Rust for AI agents: 97 MCP tools
+  over stdio and remote Streamable HTTP, REST/WebSocket API, isolated
+  sessions, permissions, and an SSRF policy enforced on every request.
+type: software
+authors:
+  - name: "Jacxi Shipping"
+repository-code: "https://github.com/jacxishipping/jx-browser"
+url: "https://github.com/jacxishipping/jx-browser"
+license: Apache-2.0
+version: 0.7.0
+date-released: 2027-01-01
+keywords:
+  - ai-agents
+  - mcp
+  - model-context-protocol
+  - browser-automation
+  - chromium
+  - cdp
+  - rust
+  - headless-browser
+  - llm

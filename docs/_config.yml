@@ -1,0 +1,16 @@
+title: JX Browser
+description: >-
+  Agent-native Chromium browser runtime in Rust for AI agents — 97 MCP
+  tools (stdio + remote HTTP), REST/WebSocket API, isolated sessions,
+  SSRF-safe by default, TypeScript & Python SDKs.
+url: "https://jacxishipping.github.io"
+baseurl: "/jx-browser"
+repository: jacxishipping/jx-browser
+theme: minima
+plugins:
+  - jekyll-seo-tag
+  - jekyll-sitemap
+  - jekyll-relative-links
+relative_links:
+  enabled: true
+  collections: true
