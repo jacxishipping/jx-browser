@@ -495,37 +495,40 @@ impl Session {
         if self.process.transport() == CdpTransport::Pipe {
             // No /json/list in pipe mode: enumerate targets over CDP
             // and attach flat, like a context-mode page.
-            let mut conn = self.browser_conn()?;
-            let result = conn.call("Target.getTargets", serde_json::json!({}))?;
-            drop(conn);
-            let open: Vec<&str> = self.pages.iter().map(|p| p.target_id.as_str()).collect();
-            let target_id = result
-                .get("targetInfos")
-                .and_then(serde_json::Value::as_array)
-                .and_then(|infos| {
-                    infos
-                        .iter()
-                        .filter(|t| {
-                            t.get("type").and_then(serde_json::Value::as_str) == Some("page")
-                        })
-                        .filter(|t| {
-                            t.get("targetId")
-                                .and_then(serde_json::Value::as_str)
-                                .is_some_and(|id| !open.contains(&id))
-                        })
-                        .min_by_key(|t| {
-                            // Prefer the initial blank page.
-                            usize::from(
-                                t.get("url").and_then(serde_json::Value::as_str)
-                                    != Some("about:blank"),
-                            )
-                        })
-                        .and_then(|t| t.get("targetId").and_then(serde_json::Value::as_str))
-                        .map(str::to_string)
-                })
-                .ok_or_else(|| {
-                    JxError::new(ErrorKind::BrowserUnavailable, "browser has no page target")
-                })?;
+            let open: Vec<String> = self.pages.iter().map(|p| p.target_id.clone()).collect();
+            let process = &self.process;
+            // DevTools answering does not mean the initial page target
+            // is listed yet. Under parallel startup load that listing
+            // can lag, so poll bounded instead of failing the session.
+            let target_id = wait_for_page_target(PAGE_TARGET_TIMEOUT, || {
+                let mut conn = browser_conn_for(process)?;
+                let result = conn.call("Target.getTargets", serde_json::json!({}))?;
+                drop(conn);
+                Ok(result
+                    .get("targetInfos")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|infos| {
+                        infos
+                            .iter()
+                            .filter(|t| {
+                                t.get("type").and_then(serde_json::Value::as_str) == Some("page")
+                            })
+                            .filter(|t| {
+                                t.get("targetId")
+                                    .and_then(serde_json::Value::as_str)
+                                    .is_some_and(|id| !open.iter().any(|o| o == id))
+                            })
+                            .min_by_key(|t| {
+                                // Prefer the initial blank page.
+                                usize::from(
+                                    t.get("url").and_then(serde_json::Value::as_str)
+                                        != Some("about:blank"),
+                                )
+                            })
+                            .and_then(|t| t.get("targetId").and_then(serde_json::Value::as_str))
+                            .map(str::to_string)
+                    }))
+            })?;
             self.attach_target(opts, &target_id)?;
             return Ok(self.pages.last().expect("just pushed"));
         }
@@ -535,15 +538,19 @@ impl Session {
                 "browser has no DevTools address",
             )
         })?;
-        let targets = jx_cdp::http::list(addr, Duration::from_secs(5))?;
-        // Prefer a blank page target; Chromium may already have one.
-        let target = targets
-            .iter()
-            .find(|t| t.target_type == "page" && (t.url == "about:blank" || t.url.is_empty()))
-            .or_else(|| targets.iter().find(|t| t.target_type == "page"))
-            .ok_or_else(|| {
-                JxError::new(ErrorKind::BrowserUnavailable, "browser has no page target")
-            })?;
+        // Same startup race as pipe mode: /json/version can answer
+        // before the initial page appears in /json/list, especially
+        // when many Chromiums start at once. Poll bounded.
+        let target = wait_for_page_target(PAGE_TARGET_TIMEOUT, || {
+            let targets = jx_cdp::http::list(addr, Duration::from_secs(1))?;
+            // Prefer a blank page target; Chromium may already have one.
+            Ok(targets
+                .iter()
+                .find(|t| t.target_type == "page" && (t.url == "about:blank" || t.url.is_empty()))
+                .or_else(|| targets.iter().find(|t| t.target_type == "page"))
+                .cloned())
+        })?;
+        let target = &target;
         let cdp_target = CdpTarget {
             id: target.id.clone(),
             target_type: target.target_type.clone(),
@@ -1325,6 +1332,37 @@ impl Session {
     }
 }
 
+/// How long session creation waits for Chromium's initial page target
+/// to be listed after DevTools starts answering.
+const PAGE_TARGET_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Poll `probe` until it yields a page target or `timeout` passes.
+/// Chromium's DevTools endpoint can answer before its first page
+/// target is listed, and that gap widens when many browsers start in
+/// parallel, so a single listing races startup. Bounded, with the
+/// same backoff shape as the DevTools readiness poll in jx-process.
+fn wait_for_page_target<T>(
+    timeout: Duration,
+    mut probe: impl FnMut() -> JxResult<Option<T>>,
+) -> JxResult<T> {
+    let deadline = Instant::now() + timeout;
+    let mut poll = Duration::from_millis(5);
+    loop {
+        if let Some(target) = probe()? {
+            return Ok(target);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(JxError::new(
+                ErrorKind::BrowserUnavailable,
+                "browser has no page target",
+            ));
+        }
+        std::thread::sleep(poll.min(deadline - now));
+        poll = (poll * 2).min(Duration::from_millis(50));
+    }
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1339,4 +1377,43 @@ pub fn plan_sessions(
 ) -> Vec<jx_resource::Recommendation> {
     let usages: Vec<ResourceUsage> = sessions.iter().map(|s| s.usage()).collect();
     controller.plan(&usages)
+}
+
+#[cfg(test)]
+mod page_target_tests {
+    use super::*;
+
+    #[test]
+    fn waits_for_a_late_page_target() {
+        let mut calls = 0;
+        let target = wait_for_page_target(Duration::from_secs(5), || {
+            calls += 1;
+            Ok(if calls < 4 { None } else { Some("page-1") })
+        })
+        .expect("late target is found");
+        assert_eq!(target, "page-1");
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn gives_up_bounded_without_a_page_target() {
+        let started = Instant::now();
+        let err = wait_for_page_target::<()>(Duration::from_millis(60), || Ok(None))
+            .expect_err("no target ever appears");
+        assert_eq!(err.kind, ErrorKind::BrowserUnavailable);
+        assert!(started.elapsed() >= Duration::from_millis(60));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn probe_errors_propagate_immediately() {
+        let mut calls = 0;
+        let err = wait_for_page_target::<()>(Duration::from_secs(5), || {
+            calls += 1;
+            Err(JxError::new(ErrorKind::Protocol, "boom"))
+        })
+        .expect_err("probe error surfaces");
+        assert_eq!(err.kind, ErrorKind::Protocol);
+        assert_eq!(calls, 1);
+    }
 }

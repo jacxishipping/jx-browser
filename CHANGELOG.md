@@ -7,6 +7,15 @@ workspace and both SDKs; bump them together (workspace `Cargo.toml`,
 
 ## [Unreleased]
 
+Session startup race fix:
+
+- Session creation now waits bounded (10 s, backoff) for Chromium's
+  initial page target to be listed, in both TCP (`/json/list`) and
+  pipe (`Target.getTargets`) modes. DevTools can answer before the
+  first page target appears, and under parallel startup load that
+  gap failed sessions with "browser has no page target" (reproduced
+  2/2 full-suite runs on a 4-core host, 3/3 clean after the fix).
+
 Remote MCP (Streamable HTTP):
 
 - `POST /mcp` on `serve` (and the MCP viewer's HTTP surface)
